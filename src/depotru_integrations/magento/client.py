@@ -50,6 +50,7 @@ class MagentoRestClient:
         body: Optional[Dict[str, Any]] = None,
         *,
         parse_float: Optional[Any] = None,
+        timeout_sec: Optional[float] = None,
     ) -> Any:
         url = f"{self.config.base_url}{path}"
         data = None
@@ -61,8 +62,11 @@ class MagentoRestClient:
         if body is not None:
             data = json.dumps(body).encode("utf-8")
         req = Request(url, data=data, headers=headers, method=method)
+        # Per-call override: a BFF request deadline must bound this optional
+        # enrichment instead of the client-wide ``MAGENTO_TIMEOUT_SEC``.
+        timeout = self.config.timeout_sec if timeout_sec is None else timeout_sec
         try:
-            with urlopen(req, timeout=self.config.timeout_sec) as resp:  # nosec B310
+            with urlopen(req, timeout=timeout) as resp:  # nosec B310
                 raw = resp.read().decode("utf-8")
                 if not raw:
                     return None
@@ -181,12 +185,16 @@ class MagentoRestClient:
         *,
         page_size: int = 5,
         exact_prices: bool = False,
+        timeout_sec: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Search products by name (LIKE) via Magento REST searchCriteria.
 
         ``exact_prices=True`` is an opt-in display-only path: JSON price tokens
         and ``special_price`` text parse as exact ``Decimal`` (never ``float``).
         Default (``False``) keeps float behavior for all other callers.
+
+        ``timeout_sec`` bounds this one request when a caller has a deadline;
+        omitted, the client-wide ``MAGENTO_TIMEOUT_SEC`` applies.
         """
         from urllib.parse import quote
 
@@ -203,10 +211,15 @@ class MagentoRestClient:
             "&searchCriteria[currentPage]=1"
         )
         path = f"/rest/V1/products?{params}"
+        # Only pass the override when it exists: callers (and their fakes) that
+        # never set a deadline keep the original call shape.
+        extra: Dict[str, Any] = (
+            {} if timeout_sec is None else {"timeout_sec": timeout_sec}
+        )
         if exact_prices:
-            data = self._request("GET", path, parse_float=Decimal)
+            data = self._request("GET", path, parse_float=Decimal, **extra)
         else:
-            data = self._request("GET", path)
+            data = self._request("GET", path, **extra)
         if not isinstance(data, dict):
             return []
         items = data.get("items") or []

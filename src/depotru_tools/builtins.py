@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import time
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
 from depotru_kernel.attribution import resolve_seller
 from depotru_kernel.auth import ToolScope
 from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
+from depotru_tools.latency import Deadline, DeadlineExceeded, get_latency_recorder
 from depotru_tools.registry import ToolContext, ToolRegistry, ToolSpec
 from modules.catalog.stock import catalog_stock
 
@@ -438,14 +441,70 @@ _QUOTE_SEARCH_REQUIRED_ALIASES = (
     "website_qty",
 )
 
+# Deadline split inside ``catalog.quote_search`` (BFF-LATENCIA). Magento is
+# display-only enrichment; J3 is the price/IVA/stock authority. Give the
+# optional stage a short sub-budget so it can never consume the authority
+# lookup's time, and refuse to start a J3 statement with less than its
+# expected cost left (a ~2.4 s query; see
+# docs/reference/j3-quote-sku-lookup-explain.md).
+_MAGENTO_MAX_BUDGET_SEC = 2.0
+_J3_RESERVE_SEC = 2.0
+_J3_MIN_BUDGET_SEC = 1.5
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+def _magento_budget_sec(deadline: Optional[Deadline]) -> Optional[float]:
+    """Short sub-budget for the optional Magento enrichment, or ``None``.
+
+    ``None`` means "no deadline on this call": keep the previous client-wide
+    timeout untouched instead of silently changing other callers.
+    """
+    if deadline is None:
+        return None
+    remaining = deadline.remaining()
+    if remaining <= 0:
+        return 0.0
+    cap = _env_seconds("BFF_MAGENTO_BUDGET_SEC", _MAGENTO_MAX_BUDGET_SEC)
+    reserve = _env_seconds("BFF_J3_RESERVE_SEC", _J3_RESERVE_SEC)
+    return float(round(max(0.0, min(cap, remaining - reserve)), 3))
+
+
+def _require_j3_budget(deadline: Optional[Deadline]) -> None:
+    """Refuse to start a J3 statement that cannot finish inside the budget."""
+    if deadline is None:
+        return
+    minimum = _env_seconds("BFF_J3_MIN_BUDGET_SEC", _J3_MIN_BUDGET_SEC)
+    if deadline.remaining() < minimum:
+        get_latency_recorder().count("j3.skipped_deadline")
+        raise DeadlineExceeded("no J3 budget left")
+
 
 def _quote_search_j3_rows(sql: str, params: tuple, *, limit: int) -> list[dict]:
-    """Execute a quote-search SQL and validate required aliases."""
+    """Execute a quote-search SQL and validate required aliases.
+
+    Connect and statement are timed separately: a per-call ``Database`` opens
+    a new connection before the query, and blaming the SQL for that connect
+    was exactly the attribution gap this instrumentation closes.
+    """
     from business_analyzer.core.database import Database
 
     del limit  # limit is already baked into ``sql`` via TOP/LIMIT
+    recorder = get_latency_recorder()
+    recorder.count("j3.statements")
+    started = time.perf_counter()
     with Database(suppress_error_details=True) as db:
-        rows = db.execute_query(sql, params)
+        connected = time.perf_counter()
+        recorder.observe("j3.connect", (connected - started) * 1000.0)
+        try:
+            rows = db.execute_query(sql, params)
+        finally:
+            recorder.observe("j3.query", (time.perf_counter() - connected) * 1000.0)
     if not isinstance(rows, list):
         raise RuntimeError("unreadable result set")
     out: list[dict] = []
@@ -462,13 +521,20 @@ def _quote_search_j3_rows(sql: str, params: tuple, *, limit: int) -> list[dict]:
     return out
 
 
-def _quote_search_j3(query: str, limit: int = 6) -> list[dict]:
+def _quote_search_j3(
+    query: str, limit: int = 6, *, deadline: Optional[Deadline] = None
+) -> list[dict]:
     """Raw J3 rows: list price + IVA rate + website-allowlist stock. No cost.
 
     Raises a fixed internal failure on any J3 connection/query failure or an
     unreadable/malformed result set (missing required alias or a missing/blank
     SKU); the caller maps that to the fixed ``catalog_unavailable`` tool error.
     Driver details are suppressed.
+
+    ``DeadlineExceeded`` is raised instead of starting (or answering with)
+    work that cannot complete inside the caller's budget: a false ``empty``
+    from a skipped token fallback would tell the customer the product does not
+    exist.
 
     Phrase matches satisfy the same material/dimension guards as token matches.
     Suggestions never enter this path or silently rewrite a quote.
@@ -478,11 +544,19 @@ def _quote_search_j3(query: str, limit: int = 6) -> list[dict]:
     tokens = query_tokens(query or "")
     if not tokens:
         return []
+    recorder = get_latency_recorder()
     if len(tokens) >= 2:
+        _require_j3_budget(deadline)
         sql, params = quote_search_statement(query, limit=limit, phrase=True)
         rows = _quote_search_j3_rows(sql, params, limit=limit)
         if rows:
             return rows
+        minimum = _env_seconds("BFF_J3_MIN_BUDGET_SEC", _J3_MIN_BUDGET_SEC)
+        if deadline is not None and deadline.remaining() < minimum:
+            recorder.count("j3.fallback_skipped_deadline")
+            raise DeadlineExceeded("no budget for the token fallback")
+        recorder.count("j3.phrase_fallback")
+    _require_j3_budget(deadline)
     sql, params = quote_search_statement(query, limit=limit)
     return _quote_search_j3_rows(sql, params, limit=limit)
 
@@ -511,27 +585,60 @@ def _tool_quote_search(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
         }
 
     magento_by_sku: dict[str, dict] = {}
+    recorder = get_latency_recorder()
+    deadline = getattr(ctx, "deadline", None)
+    recorder.count("quote_search.calls")
+    magento_started = time.perf_counter()
     try:
         from depotru_integrations.magento.client import MagentoConfig, MagentoRestClient
 
         config = MagentoConfig.from_env()
+        budget = _magento_budget_sec(deadline)
         if config is not None:
-            items = MagentoRestClient(config).search_products(
-                query, page_size=limit, exact_prices=True
-            )
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    sku = str(item.get("sku") or "")
-                    if sku:
-                        magento_by_sku[sku] = item
+            if budget is not None and budget <= 0:
+                # No time for optional enrichment: J3 still answers.
+                recorder.count("quote_search.magento_skipped_deadline")
+            else:
+                extra = (
+                    {}
+                    if deadline is None or budget is None
+                    else {"timeout_sec": budget}
+                )
+                items = MagentoRestClient(config).search_products(
+                    query, page_size=limit, exact_prices=True, **extra
+                )
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        sku = str(item.get("sku") or "")
+                        if sku:
+                            magento_by_sku[sku] = item
     except Exception:  # noqa: BLE001 — fail closed, never fall back to sales history
+        recorder.count("quote_search.magento_error")
         magento_by_sku = {}
+    finally:
+        recorder.observe(
+            "quote_search.magento", (time.perf_counter() - magento_started) * 1000.0
+        )
 
+    j3_started = time.perf_counter()
     try:
-        j3_rows = _quote_search_j3(query, limit=limit)
+        j3_rows = _quote_search_j3(query, limit=limit, deadline=deadline)
+    except DeadlineExceeded:
+        # Fail closed before the caller's own 8 s abort: never a false "empty".
+        recorder.count("quote_search.deadline_exceeded")
+        return {
+            "query": query,
+            "products": [],
+            "count": 0,
+            "source": "none",
+            "search_url": search_url,
+            "status": "error",
+            "reason": "deadline_exceeded",
+        }
     except Exception:  # noqa: BLE001 — map any J3 failure to the fixed reason
+        recorder.count("quote_search.j3_error")
         return {
             "query": query,
             "products": [],
@@ -541,10 +648,13 @@ def _tool_quote_search(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
             "status": "error",
             "reason": "catalog_unavailable",
         }
+    finally:
+        recorder.observe("quote_search.j3", (time.perf_counter() - j3_started) * 1000.0)
 
     from business_analyzer.core.quote_search_iva import build_product
 
     products: list[dict] = []
+    build_started = time.perf_counter()
     try:
         for row in j3_rows:
             sku = str(row.get("sku") or "")
@@ -554,6 +664,7 @@ def _tool_quote_search(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
             for sku, mag in magento_by_sku.items():
                 products.append(build_product(magento=mag))
     except Exception:  # noqa: BLE001 — unexpected validation/Decimal failure
+        recorder.count("quote_search.build_error")
         return {
             "query": query,
             "products": [],
@@ -563,7 +674,12 @@ def _tool_quote_search(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
             "status": "error",
             "reason": "catalog_unavailable",
         }
+    finally:
+        recorder.observe(
+            "quote_search.build", (time.perf_counter() - build_started) * 1000.0
+        )
 
+    recorder.count("quote_search.ok" if products else "quote_search.empty")
     return {
         "query": query,
         "products": products,
@@ -590,9 +706,12 @@ def _tool_quote_skus(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
     ``ArticulosVenta`` before IVA, website-allowlist qty); no cost, no
     writes, Magento not consulted.
     """
-    del ctx  # audience is enforced by the registry before this handler runs
     from depotru_tools.catalog_query import quote_skus_statement
     from depotru_tools.quote_cache import get_quote_sku_cache
+
+    recorder = get_latency_recorder()
+    deadline = getattr(ctx, "deadline", None)
+    recorder.count("quote_skus.calls")
 
     def _error(reason: str, skus: list[str]) -> dict:
         return {
@@ -637,8 +756,12 @@ def _tool_quote_skus(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
         # None without a TTL), i.e. N round trips — the exact profile this
         # tool removes.
         try:
+            _require_j3_budget(deadline)
             sql, sql_params = quote_skus_statement(lower_skus)
             rows = _quote_search_j3_rows(sql, sql_params, limit=len(lower_skus))
+        except DeadlineExceeded:
+            recorder.count("quote_skus.deadline_exceeded")
+            return _error("deadline_exceeded", cleaned)
         except Exception:  # noqa: BLE001 — map any J3 failure to the fixed reason
             return _error("catalog_unavailable", cleaned)
         grouped: dict[str, list[dict]] = {}
@@ -655,6 +778,7 @@ def _tool_quote_skus(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
             missing_now = [k for k in lower_skus if cache.peek(k) is None]
             if not missing_now:
                 return cache.peek(sku_key) or []
+            _require_j3_budget(deadline)
             sql, sql_params = quote_skus_statement(missing_now)
             rows = _quote_search_j3_rows(sql, sql_params, limit=len(missing_now))
             grouped: dict[str, list[dict]] = {}
@@ -666,9 +790,16 @@ def _tool_quote_skus(ctx: ToolContext, params: Mapping[str, Any]) -> dict:
 
         try:
             rows_by_key = {
-                sku_key: cache.resolve(sku_key, _batch_compute)
+                sku_key: cache.resolve(
+                    sku_key,
+                    _batch_compute,
+                    wait_timeout=None if deadline is None else deadline.remaining(),
+                )
                 for sku_key in lower_skus
             }
+        except DeadlineExceeded:
+            recorder.count("quote_skus.deadline_exceeded")
+            return _error("deadline_exceeded", cleaned)
         except Exception:  # noqa: BLE001 — map any J3 failure to the fixed reason
             return _error("catalog_unavailable", cleaned)
 
@@ -714,12 +845,17 @@ def _tool_quote_for_customer(ctx: ToolContext, params: Mapping[str, Any]) -> dic
 
     request, error = parse_quote_request(params)
     if error is not None:
-        return error
+        # ``parse_quote_request`` is untyped (Any); annotate for mypy.
+        invalid: dict = error
+        return invalid
     try:
         from business_analyzer.core.database import Database
 
         with Database() as db:
-            return fetch_customer_quote(db, request)
+            # Explicit annotation: the customer-quote module is untyped here
+            # (pyproject ignores it), so mypy would flag the Any return.
+            quoted: dict = fetch_customer_quote(db, request)
+            return quoted
     except Exception:  # noqa: BLE001 — fail closed; do not leak the driver message
         return {
             "status": "error",
@@ -740,12 +876,15 @@ def _tool_resolve_customer_phone(ctx: ToolContext, params: Mapping[str, Any]) ->
     )
 
     if isinstance(phone_keys(params.get("phone")), str):
-        return fetch_customer_by_phone(None, params.get("phone"))
+        # Explicit annotation: the customer-phone module is untyped (Any).
+        direct: dict = fetch_customer_by_phone(None, params.get("phone"))
+        return direct
     try:
         from business_analyzer.core.database import Database
 
         with Database() as db:
-            return fetch_customer_by_phone(db, params.get("phone"))
+            resolved: dict = fetch_customer_by_phone(db, params.get("phone"))
+            return resolved
     except Exception:  # noqa: BLE001 — fail closed; do not leak the driver message
         return {"status": "error", "reason": "erp_unavailable"}
 

@@ -27,6 +27,8 @@ import time
 from collections import OrderedDict
 from typing import Callable, Sequence
 
+from depotru_tools.latency import DeadlineExceeded
+
 
 def _ttl_from_env() -> float:
     raw = os.getenv("QUOTE_SKU_CACHE_TTL_SECONDS")
@@ -81,13 +83,23 @@ class QuoteSkuCache:
             return None
         return rows
 
-    def resolve(self, key: str, compute: Callable[[str], Sequence[dict]]) -> list[dict]:
+    def resolve(
+        self,
+        key: str,
+        compute: Callable[[str], Sequence[dict]],
+        *,
+        wait_timeout: float | None = None,
+    ) -> list[dict]:
         """Return cached rows for ``key`` or compute them exactly once.
 
         Concurrent ``resolve`` calls for the same key block on one
         ``compute``; the first exception propagates to every waiter, is not
         cached, and the failed flight is discarded so the next ``resolve``
         retries ``compute`` instead of replaying the stale error.
+
+        ``wait_timeout`` bounds how long a waiter may block on someone else's
+        flight (a BFF request deadline); on expiry it raises
+        ``DeadlineExceeded`` without touching the in-flight computation.
         """
         if self.ttl_seconds <= 0:
             return list(compute(key))
@@ -105,7 +117,10 @@ class QuoteSkuCache:
             else:
                 owner = False
         if not owner:
-            flight.event.wait()
+            if wait_timeout is None:
+                flight.event.wait()
+            elif not flight.event.wait(max(0.0, wait_timeout)):
+                raise DeadlineExceeded("sku flight wait exceeded the request budget")
             if flight.error is not None:
                 raise flight.error
             assert flight.rows is not None

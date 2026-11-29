@@ -6,12 +6,14 @@ Mounted alongside legacy ``/analyze`` routes in ``api.py``.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from depotru_kernel.auth import Audience
+from depotru_tools.latency import get_latency_recorder, make_deadline, snapshot_latency
 from depotru_tools.registry import (
     ToolContext,
     ToolNotFoundError,
@@ -21,6 +23,10 @@ from depotru_tools.registry import (
 from modules.assistant.chat import ChatRequest, run_assistant_turn
 
 router = APIRouter(prefix="/v1", tags=["platform-v1"])
+
+# Aggregate latency/counter snapshots expose internal timings only, so they
+# never leave the service for storefront-facing audiences.
+_METRICS_AUDIENCES = frozenset({Audience.SERVICE, Audience.ADMIN})
 
 
 def _parse_audience(raw: Optional[str]) -> Audience:
@@ -97,6 +103,14 @@ class AssistantChatResponse(BaseModel):
     product_query: Optional[str] = None
 
 
+def _request_started(request: Request) -> float:
+    """Monotonic instant the ASGI middleware saw this request, else now."""
+    started = getattr(request.state, "depotru_request_started", None)
+    if isinstance(started, (int, float)):
+        return float(started)
+    return time.perf_counter()
+
+
 @router.get("/health")
 async def v1_health(audience: Audience = Depends(require_scoped_api_key)):
     reg = get_default_registry()
@@ -117,30 +131,70 @@ async def list_tools(audience: Audience = Depends(require_scoped_api_key)):
     }
 
 
+@router.get("/metrics/latency")
+async def latency_metrics(audience: Audience = Depends(require_scoped_api_key)):
+    """Aggregate stage timings/counters (no labels from request content).
+
+    Attribution for BFF-LATENCIA: per-stage quote_search durations, J3
+    connect vs query, admission delay, deadlines. Read-only, in-process.
+    """
+    if audience not in _METRICS_AUDIENCES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Latency metrics require a service or admin key",
+        )
+    return {"audience": audience.value, **snapshot_latency()}
+
+
 @router.post("/tools/call", response_model=ToolCallResponse)
 def call_tool(
     # Sync on purpose: reg.call runs blocking ERP/J3 queries, and an async
     # def endpoint would execute them on the event loop, serializing every
     # concurrent request behind the slowest tool call (t_ffbf9522).
+    request: Request,
     body: ToolCallBody,
     audience: Audience = Depends(require_scoped_api_key),
 ):
+    started = _request_started(request)
+    recorder = get_latency_recorder()
+    recorder.observe("tools.admission", (time.perf_counter() - started) * 1000.0)
     reg = get_default_registry()
-    ctx = ToolContext(audience=audience)
+    label = "tool.unknown"
+    try:
+        reg.get(body.name)
+        label = f"tool.{body.name}"
+    except ToolNotFoundError:
+        pass
+    # Per-call budget anchored at request receipt: the inbox client aborts at
+    # 8 s, so a handler must stop before that wall clock, not after it.
+    ctx = ToolContext(
+        audience=audience, deadline=make_deadline(body.name, started_at=started)
+    )
+    recorder.gauge_inc("tools.active")
+    handler_started = time.perf_counter()
     try:
         result = reg.call(body.name, body.params, context=ctx)
     except ToolNotFoundError:
         raise HTTPException(status_code=404, detail=f"Unknown tool: {body.name}")
     except ToolPermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    finally:
+        recorder.gauge_dec("tools.active")
+        recorder.observe(label, (time.perf_counter() - handler_started) * 1000.0)
     return ToolCallResponse(name=body.name, result=result, audience=audience.value)
 
 
 @router.post("/assistant/chat", response_model=AssistantChatResponse)
-async def assistant_chat(
+def assistant_chat(
+    # Sync on purpose: run_assistant_turn is blocking (deterministic routing,
+    # optional synchronous LLM call, JSONL logging). As an ``async def`` it ran
+    # that work on the single event loop, so a chat turn starved concurrent
+    # /v1/tools/call requests and pushed them past the client's 8 s budget
+    # (BFF-LATENCIA; diagnosis in docs/reference/bff-concurrency-diagnosis.md).
+    # A plain ``def`` endpoint is executed by FastAPI in the worker threadpool.
     body: AssistantChatBody,
     audience: Audience = Depends(require_scoped_api_key),
-):
+) -> AssistantChatResponse:
     # Clamp elevated keys: if service/admin call chat, allow; public via key map.
     chat_audience = audience
     if audience in (Audience.SERVICE, Audience.ADMIN, Audience.AGENT):
