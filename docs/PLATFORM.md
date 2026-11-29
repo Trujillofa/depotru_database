@@ -59,6 +59,7 @@ Or systemd: `depotru-bff.service`
 | `GET /v1/health` | Kernel + exclusions |
 | `GET /v1/tools` | Tools allowed for audience |
 | `POST /v1/tools/call` | Invoke a tool |
+| `GET /v1/metrics/latency` | Aggregate stage timings/counters (service/admin only) |
 | `POST /v1/assistant/chat` | Storefront assistant BFF (tool stub) |
 | `GET /v1/affinity/contract` | Versioned Magento CSV contract |
 | `POST /v1/tools/call` `catalog.quote_search` | Agent quote: J3 list price + website-allowlist stock + storefront URL |
@@ -76,6 +77,66 @@ Or systemd: `depotru-bff.service`
 ```bash
 export PLATFORM_API_KEYS="storefront-secret:public,ops-secret:service"
 ```
+
+### Latency attribution and per-call deadlines
+
+A `catalog.quote_search` call runs three sequential stages (optional Magento
+display lookup, J3 price/IVA/stock authority with a phrase→token fallback, and
+product building) behind one HTTP call, so the end-to-end number cannot say
+which stage ate the caller's budget.
+`GET /v1/metrics/latency` exposes in-process aggregates for exactly that:
+
+| Stage | What it measures |
+|-------|------------------|
+| `quote_search.magento` | optional display enrichment (`search_products`) |
+| `quote_search.j3` | J3 price/IVA/stock lookup (both attempts, if any) |
+| `j3.connect` | opening the per-request `Database` connection |
+| `j3.query` | the J3 statement itself |
+| `quote_search.build` | `build_product` validation / Decimal conversion |
+| `tools.admission` | wait between request receipt and handler start |
+| `http.tools_call`, `http.assistant_chat` | end-to-end request time |
+
+Counters: `quote_search.calls|ok|empty|j3_error|magento_error|deadline_exceeded`,
+`quote_search.magento_skipped_deadline`, `j3.statements`,
+`j3.phrase_fallback`, `j3.fallback_skipped_deadline`, `j3.skipped_deadline`,
+`quote_skus.calls|deadline_exceeded`; gauges `tools.active`, `http.active`
+(current + peak).
+
+Guarantees: labels are fixed stage names written by this repository (never
+query text, SKU, customer, session or header values), storage is bounded per
+stage (`BFF_LATENCY_SAMPLES`, default 512), recording never raises into a
+request, and the endpoint requires a `service` or `admin` key.
+
+Deadlines: a tool with a published client timeout (`catalog.quote_search`,
+`catalog.quote_skus` — the inbox client aborts at 8 s per tool) receives an
+absolute budget anchored at request receipt:
+
+```bash
+BFF_TOOL_DEADLINE_SEC=8      # client wall clock
+BFF_DEADLINE_MARGIN_SEC=0.25 # answer before the client aborts
+BFF_MAGENTO_BUDGET_SEC=2     # cap for the optional enrichment
+BFF_J3_RESERVE_SEC=2         # time kept for the J3 authority
+BFF_J3_MIN_BUDGET_SEC=1.5    # minimum to start a J3 statement
+```
+
+Spending the budget fails closed with `{"status":"error","reason":"deadline_exceeded"}`
+instead of a false `empty`: telling a customer a product does not exist because
+the server ran out of time is worse than a retry. Tools outside that list, and
+callers that pass `deadline=None`, keep their previous unbounded behavior.
+
+Reproduce the acceptance measurement offline (fake downstreams, no DB, no
+network, no server):
+
+```bash
+PYTHONPATH=src BFF_LATENCIA_BATCHES=100 \
+  pytest tests/platform/test_bff_chat_offload.py -q -s
+# LATENCY_MEASUREMENTS={"baseline":{...},"mixed":{...},"ratio_p95":1.01,...}
+```
+
+`/v1/assistant/chat` is a sync endpoint on purpose: FastAPI runs it in the
+worker threadpool, so a chat turn (deterministic routing, optional synchronous
+LLM call, JSONL logging) can no longer starve concurrent `/v1/tools/call`
+requests. See `docs/reference/bff-concurrency-diagnosis.md`.
 
 ### Storefront assistant contract
 

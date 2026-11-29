@@ -5,6 +5,14 @@ Task: `t_3c13e368` / BFF-CONCURRENCIA. Source baseline:
 Local measurements: 2026-11-28 (America/Bogota), Python 3.12.12,
 pytest 9.0.3, AnyIO 4.13.0. This PR changes documentation only.
 
+> **Implemented afterwards** in the follow-up card BFF-LATENCIA (`t_4ddbc1fc`):
+> `/v1/assistant/chat` is now a sync endpoint (threadpool), `catalog.*` calls
+> carry an absolute per-call deadline, and `catalog.quote_search` records stage
+> attribution exposed by `GET /v1/metrics/latency`. See
+> [docs/PLATFORM.md § Latency attribution and per-call deadlines](../PLATFORM.md#latency-attribution-and-per-call-deadlines)
+> and `tests/platform/test_bff_chat_offload.py` for the re-measurement.
+> Diagnosis numbers below are unchanged history.
+
 ## Decision summary
 
 **The checked-in `/v1/tools/call` route does NOT serialize three calls on the

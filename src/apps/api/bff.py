@@ -18,6 +18,7 @@ import os
 
 from fastapi import FastAPI
 
+from apps.api.observability import LatencyMiddleware
 from apps.api.v1 import router as platform_v1_router
 
 B2B_AUDIENCE = "b2b"
@@ -73,6 +74,7 @@ def create_app() -> FastAPI:
         description="Platform v1 surface for Magento (b2b.quote and friends).",
         version="1.0.0",
     )
+    app.add_middleware(LatencyMiddleware)
     app.include_router(platform_v1_router)
 
     @app.get("/healthz")

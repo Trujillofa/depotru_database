@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
 
 from depotru_kernel.auth import Audience, ToolScope, audience_may_use
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import cycle
+    from depotru_tools.latency import Deadline
 
 ToolHandler = Callable[["ToolContext", Mapping[str, Any]], Any]
 
@@ -38,6 +41,10 @@ class ToolContext:
     audience: Audience = Audience.SERVICE
     request_id: Optional[str] = None
     extras: Dict[str, Any] = field(default_factory=dict)
+    # Absolute budget for this call when the caller publishes a fixed client
+    # timeout (``depotru_tools.latency.CATALOG_TOOLS``). ``None`` keeps the
+    # tool's previous unbounded behaviour.
+    deadline: Optional["Deadline"] = None
 
 
 class ToolRegistry:

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
+from apps.api.observability import LatencyMiddleware
 from apps.api.v1 import router as platform_v1_router
 from business_analyzer.ai.circuit_breaker import breakers
 from business_analyzer.analysis import UnifiedAnalyzer
@@ -29,6 +30,7 @@ app = FastAPI(
 )
 
 app.include_router(platform_v1_router)
+app.add_middleware(LatencyMiddleware)
 
 _auth = [Depends(require_api_key)]
 
