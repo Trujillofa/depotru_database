@@ -246,6 +246,7 @@ def test_quote_skus_short_ttl_cache(_fake_db, monkeypatch: pytest.MonkeyPatch):
     out1 = _tool_quote_skus(ctx, {"skus": ["0020090002"]})
     assert out1["status"] == "ok"
     out2 = _tool_quote_skus(ctx, {"skus": ["0020090002"]})
+    assert out1["status"] == "ok"
     assert out2["status"] == "ok"
     assert len(_FakeDB.calls) == 1  # warm hit inside the TTL window
     time.sleep(0.08)  # TTL expires
