@@ -28,7 +28,9 @@ portable relational metric SELECT; SQLite in-memory synthetic specification.
 
 Reuse [D3](crm-wcx-import.md), without renaming or extending its stored tables:
 
-- `wcx_customers(source, source_customer_id, phone_e164, contact_id, link_state)`;
+- `wcx_customers(source, source_customer_id, phone_e164, phone_shared)` — the installed
+  D3 schema; see the addendum above. The old draft's `contact_id`/`link_state` were
+  never installed columns.
 - `wcx_cases(source, source_case_id, source_customer_id, source_status,
   source_channel, source_agent_id, created_at, source_timezone)`;
 - `wcx_messages(source, source_case_id, source_message_id, actor, source_type,
@@ -36,8 +38,9 @@ Reuse [D3](crm-wcx-import.md), without renaming or extending its stored tables:
 - `depotru_integrations.wcx_import.normalize_phone`, unmodified. A validated
   Colombian E.164 candidate is not a verified owner or an ERP identity.
 
-D3's `contact_id`/`link_state` concern the inbox, **not ERP authorization**. Do not
-reuse `approved` as an ERP link merely because the inbox link was approved.
+The inbox link is resolved at read time by normalized phone, and `phone_shared`
+flags recycled numbers; that concerns the inbox, **not ERP authorization**. Do not
+reuse an inbox phone match as an ERP link. `approved` is not an ERP link state.
 D4's logical `case_facts.link_state` below means a separate reviewed ERP bridge.
 WCX customer IDs, inbox contact IDs, J3 `TercerosID` and SmartBusiness identity
 values are different namespaces. Never equate their numeric/string values.
