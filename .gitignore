@@ -82,9 +82,11 @@ business_reports/
 *.jpg
 *.jpeg
 *.pdf
-# Generated report dumps (HTML/PDF). Keep generators/templates/README tracked.
+# Generated report dumps (HTML/PDF/JSON/TXT). Keep generators/templates/README tracked.
 reports/**/*.html
 reports/**/*.pdf
+reports/report_*.json
+reports/report_*.txt
 # Ignore analysis JSONs in root only, not in reports/data/
 /*.json
 /analysis_*.json
