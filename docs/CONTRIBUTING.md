@@ -159,7 +159,10 @@ The project uses the following hooks (configured in `.pre-commit-config.yaml`):
 - **isort** (v5.13.2) - Import sorting (black profile)
 - **flake8** (v7.0.0) - Linting with pyproject.toml support
 - **mypy** (v1.8.0) - Static type checking (Python 3.11)
-- **bandit** (v1.7.7) - Security vulnerability scanning
+
+**Secrets:**
+- **gitleaks** (v8.30.1) - Blocks new credential literals before commit
+  (`pre-commit run gitleaks --all-files`). See [SECURITY.md](../SECURITY.md).
 
 All tool configurations are synchronized with `pyproject.toml` settings.
 
