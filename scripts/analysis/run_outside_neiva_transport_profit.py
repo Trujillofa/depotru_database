@@ -31,7 +31,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
+import dotenv
 
 from business_analyzer.analysis.manager_report.helpers import (
     EXCLUDED_CUSTOMERS,
@@ -1566,7 +1566,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    load_dotenv(REPO_ROOT / ".env")
+    dotenv.load_dotenv(REPO_ROOT / ".env")
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = "OUTSIDE_NEIVA_TRANSPORT_PROFIT"
@@ -1657,7 +1657,7 @@ def main() -> int:
         ),
         "default_price_priority": [
             "AdmPrecios.PreciosValor CURRENT for tercero TarifasID (Cantidad=0, MAX if dup), "
-            "excluding TarifasID=6 AL COSTO — NO as-of history",
+            + "excluding TarifasID=6 AL COSTO — NO as-of history",
             "fallback ArticulosVenta as-of via HistoriaAdmArticulos.PrecioVenta_New when Fecha parses",
             "else current AdmArticulos.ArticulosVenta",
         ],
@@ -1703,19 +1703,19 @@ def main() -> int:
     caveats = [
         "Exceso vs default incluye markup, negociación, redondeo y errores UoM/SKU — no es flete contable.",
         "AdmPrecios no tiene fecha: defaults de tarifa son del catálogo actual. "
-        "Comparaciones YoY del exceso implícito NO son tendencias de transporte.",
+        + "Comparaciones YoY del exceso implícito NO son tendencias de transporte.",
         "HistoriaAdmArticulos solo cubre ArticulosVenta (fallback); la mayoría de líneas usa tarifa actual.",
         "Placebo-ajustado controla la tasa Neiva agregada (o por vendedor), no distancia real ni modalidad de entrega. "
-        "Placebo por vendedor es ruidoso si el vendedor tiene poco volumen Neiva (p.ej. 035/163).",
+        + "Placebo por vendedor es ruidoso si el vendedor tiene poco volumen Neiva (p.ej. 035/163).",
         "placebo_adjusted_net > 0 puede deberse a que Neiva descuenta más vs default — no interpretar como flete embebido.",
         "Geografía = ciudad del maestro; Huila cercano diluye “fuera” como proxy de flete.",
         "Costo real de transportadoras no está en banco_datos; utilidad de flete explícito ≈ ingreso bruto.",
         "Sensibilidad manager-report (cemento/bolsas/corte/propios) se reporta en results.manager_filter_sensitivity; "
-        "el bloque principal sigue sin excluirlos.",
+        + "el bloque principal sigue sin excluirlos.",
         "PreciosIncremento no se aplica (alineado con quote tool); semántica POS no validada aquí — "
-        "prevalencia en methodology.precios_incremento.",
+        + "prevalencia en methodology.precios_incremento.",
         "Muestreo operativo de despachos (InvHistoricoEntregas) y costo contable de transportadoras "
-        "siguen pendientes — no hay P&L económico de flete.",
+        + "siguen pendientes — no hay P&L económico de flete.",
     ]
 
     payload = {
