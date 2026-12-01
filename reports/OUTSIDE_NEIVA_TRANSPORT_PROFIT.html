@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Fuera de Neiva — flete y utilidad</title>
+<style>
+:root {
+  --bg: #f7f6f2; --ink: #1a1a1a; --muted: #5c5c5c; --line: #d9d6ce;
+  --card: #fff; --ok: #1b6b3a; --warn: #8a5a00; --bad: #8b1e1e; --accent: #0b4f6c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: "Segoe UI", system-ui, sans-serif; color: var(--ink);
+  background: var(--bg); line-height: 1.45;
+}
+main { max-width: 980px; margin: 0 auto; padding: 28px 20px 64px; }
+h1 { font-size: 1.75rem; margin: 0 0 6px; font-weight: 650; }
+h2 { font-size: 1.2rem; margin: 28px 0 10px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+h3 { font-size: 1rem; margin: 18px 0 8px; }
+.sub { color: var(--muted); font-size: 0.95rem; margin-bottom: 14px; }
+.pills { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 18px; }
+.pill {
+  font-size: 0.8rem; padding: 4px 10px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--card);
+}
+.pill.ok { border-color: var(--ok); color: var(--ok); }
+.pill.warn { border-color: var(--warn); color: var(--warn); }
+.callout {
+  background: var(--card); border-left: 4px solid var(--ok); padding: 12px 14px;
+  margin: 12px 0 20px; border-radius: 0 8px 8px 0;
+}
+.callout.warn { border-left-color: var(--warn); }
+.callout.bad { border-left-color: var(--bad); }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+@media (max-width: 800px) { .grid { grid-template-columns: 1fr 1fr; } }
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px 14px;
+}
+.card .label { color: var(--muted); font-size: 0.8rem; }
+.card .value { font-size: 1.25rem; font-weight: 650; margin-top: 4px; }
+.card.ok .value { color: var(--ok); }
+table { width: 100%; border-collapse: collapse; background: var(--card); font-size: 0.92rem; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+th { font-weight: 600; background: #efece4; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.bars { display: grid; gap: 8px; margin: 10px 0 16px; }
+.bar-row { display: grid; grid-template-columns: 110px 1fr 90px; gap: 8px; align-items: center; }
+.bar-track { height: 10px; background: #e8e4da; border-radius: 6px; overflow: hidden; }
+.bar-fill { height: 100%; background: var(--accent); }
+.bar-fill.warn { background: var(--warn); }
+.muted { color: var(--muted); font-size: 0.88rem; }
+ul { padding-left: 1.2rem; }
+footer { margin-top: 28px; color: var(--muted); font-size: 0.82rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Fuera de Neiva — flete y utilidad</h1>
+  <p class="sub">2025, 2026 · metodología v2.1 · ciudad del cliente · excluye XY, AS, TS, YX, ISC · generado 2026-11-28T17:34:28</p>
+  <div class="pills">
+    <span class="pill ok">Cifra defendible: flete explícito</span>
+    <span class="pill warn">v1 $1,96 B descartado</span>
+    <span class="pill">Costo transportadora desconocido</span>
+  </div>
+
+  <div class="callout">
+    La única cifra de transporte que se sostiene hoy es el <strong>flete facturado</strong>
+    (líneas TRANSPORTE/FLETE): <strong>$583,4 M</strong> fuera de Neiva.
+    El costo real de la transportadora no está en banco_datos — la “utilidad” de esos SKU (~100%) es ingreso bruto.
+  </div>
+
+  <div class="grid">
+    <div class="card ok"><div class="label">Flete explícito fuera</div><div class="value">$583,4 M</div></div>
+    <div class="card"><div class="label">Ventas fuera</div><div class="value">$86.854.184.263</div></div>
+    <div class="card"><div class="label">Utilidad contable</div><div class="value">$11.494.344.497</div></div>
+    <div class="card"><div class="label">Margen bruto</div><div class="value">13.23%</div></div>
+  </div>
+
+  <h2>Qué medir y qué no</h2>
+  <div class="grid" style="grid-template-columns: repeat(3, 1fr);">
+    <div class="card ok"><div class="label">Usar — flete explícito</div><div class="value">$583,4 M</div>
+      <p class="muted">También $81,1 M a clientes Neiva.</p></div>
+    <div class="card"><div class="label">Techo — placebo Neiva (+)</div><div class="value">$417,7 M</div>
+      <p class="muted">Diferencial de precio vs Neiva, no ingreso de flete.</p></div>
+    <div class="card"><div class="label">No es flete — exceso neto</div><div class="value">-$2.104,1 M</div>
+      <p class="muted">Cola + $1.296,1 M · cola − -$3.400,1 M.</p></div>
+  </div>
+  <div class="callout warn">
+    Estimador pareado SKU×tarifa×mes: <strong>-$43,7 M</strong>
+    (27705 celdas). No sostiene recargo geográfico sistemático.
+    No usar YoY de exceso como tendencia de flete (AdmPrecios = catálogo actual).
+  </div>
+
+  <h2>Flete explícito por departamento (fuera)</h2>
+  <div class="bars">
+    <div class='bar-row'><div>HUILA</div><div class='bar-track'><div class='bar-fill' style='width:100.0%'></div></div><div class='n muted'>$279,6 M</div></div><div class='bar-row'><div>CAQUETÁ</div><div class='bar-track'><div class='bar-fill' style='width:66.2%'></div></div><div class='n muted'>$185,1 M</div></div><div class='bar-row'><div>TOLIMA</div><div class='bar-track'><div class='bar-fill' style='width:34.5%'></div></div><div class='n muted'>$96,5 M</div></div><div class='bar-row'><div>META</div><div class='bar-track'><div class='bar-fill' style='width:0.4%'></div></div><div class='n muted'>$1,1 M</div></div><div class='bar-row'><div>BOGOTÁ D.C.</div><div class='bar-track'><div class='bar-fill' style='width:2.1%'></div></div><div class='n muted'>$5,9 M</div></div><div class='bar-row'><div>CAUCA</div><div class='bar-track'><div class='bar-fill' style='width:0.9%'></div></div><div class='n muted'>$2,6 M</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Departamento</th><th class="n">Ventas</th><th class="n">Flete</th><th class="n">% ventas</th></tr></thead>
+    <tbody><tr><td>HUILA</td><td class='n'>$50.313.084.994</td><td class='n'>$279.561.868</td><td class='n'>0.56%</td></tr>
+<tr><td>CAQUETÁ</td><td class='n'>$15.331.183.825</td><td class='n'>$185.061.702</td><td class='n'>1.21%</td></tr>
+<tr><td>TOLIMA</td><td class='n'>$9.829.967.562</td><td class='n'>$96.496.519</td><td class='n'>0.98%</td></tr>
+<tr><td>META</td><td class='n'>$3.244.299.686</td><td class='n'>$1.118.065</td><td class='n'>0.03%</td></tr>
+<tr><td>BOGOTÁ D.C.</td><td class='n'>$2.060.842.633</td><td class='n'>$5.893.489</td><td class='n'>0.29%</td></tr>
+<tr><td>CAUCA</td><td class='n'>$2.060.135.841</td><td class='n'>$2.639.421</td><td class='n'>0.13%</td></tr>
+</tbody>
+  </table>
+
+  <h2>Vendedores de fuera</h2>
+  <p class="muted">Juntos $48.914.880.197 (56.32% del fuera) · flete $482,2 M</p>
+  <table>
+    <thead><tr><th>Vendedor</th><th class="n">Ventas</th><th class="n">Flete expl.</th><th class="n">% ventas</th><th class="n">Placebo +</th><th class="n">Exceso neto</th></tr></thead>
+    <tbody><tr><td>035 Óscar Iván</td><td class='n'>$17.050.186.239</td><td class='n'>$220.045.602</td><td class='n'>1.29%</td><td class='n'>$55.400.119</td><td class='n'>-$529.365.944</td></tr>
+<tr><td>095 Daniel</td><td class='n'>$14.730.373.080</td><td class='n'>$161.604.842</td><td class='n'>1.1%</td><td class='n'>$140.066.540</td><td class='n'>-$334.097.525</td></tr>
+<tr><td>116 Felipe</td><td class='n'>$10.278.779.984</td><td class='n'>$19.584.048</td><td class='n'>0.19%</td><td class='n'>$44.571.437</td><td class='n'>-$135.950.651</td></tr>
+<tr><td>163 Betsy</td><td class='n'>$6.855.540.895</td><td class='n'>$80.998.196</td><td class='n'>1.18%</td><td class='n'>$102.312.296</td><td class='n'>-$205.098.642</td></tr>
+</tbody>
+  </table>
+
+  <div class="callout bad">
+    <h3 style="margin-top:0">Felipe (116) — “flete embebido” no se sostiene</h3>
+    <p>Flete explícito bajo: $19,6 M
+    (0.19% ventas). Placebo + solo
+    $44,6 M.</p>
+    <ul>
+      <li>Corredor cercano (CAMPOALEGRE, HOBO, PALERMO, RIVERA, SANTA MARIA):
+        $7.737.531.208 (75.28% de su fuera) ·
+        flete $0,0 M</li>
+      <li>Pereira: exceso + $43,9 M
+        (17.99% de su exceso +)</li>
+      <li>Buckets &gt;30% sobre default: $40,2 M
+        (16.51% del exceso +; sospecha UoM/SKU)</li>
+    </ul>
+  </div>
+
+  <h2>Placebo Neiva</h2>
+  <p>Tasa exceso + fuera 1.5023% vs Neiva 1.0182%
+  (Δ 0.4841 pp → $417,7 M).</p>
+  <p class="muted">Neiva también facturó flete $81,1 M. Margen producto sin flete:
+  12.65% (vs total 13.23%).</p>
+
+  <h2>Sensibilidades</h2>
+  <ul>
+    <li>Filtros manager-report: flete fuera $583,4 M · placebo+ $374,3 M</li>
+    <li>Vendedores no-externos: tasa + 1.4838% vs 1.3294% ·
+      placebo+ $23,1 M</li>
+    <li>PreciosIncremento ≠ 0 en 82.17% de filas Cantidad=0 — no aplicado aquí</li>
+  </ul>
+
+  <h2>Caveats</h2>
+  <ul><li>Exceso vs default incluye markup, negociación, redondeo y errores UoM/SKU — no es flete contable.</li><li>AdmPrecios no tiene fecha: defaults de tarifa son del catálogo actual. Comparaciones YoY del exceso implícito NO son tendencias de transporte.</li><li>HistoriaAdmArticulos solo cubre ArticulosVenta (fallback); la mayoría de líneas usa tarifa actual.</li><li>Placebo-ajustado controla la tasa Neiva agregada (o por vendedor), no distancia real ni modalidad de entrega. Placebo por vendedor es ruidoso si el vendedor tiene poco volumen Neiva (p.ej. 035/163).</li><li>placebo_adjusted_net &gt; 0 puede deberse a que Neiva descuenta más vs default — no interpretar como flete embebido.</li><li>Geografía = ciudad del maestro; Huila cercano diluye “fuera” como proxy de flete.</li><li>Costo real de transportadoras no está en banco_datos; utilidad de flete explícito ≈ ingreso bruto.</li><li>Sensibilidad manager-report (cemento/bolsas/corte/propios) se reporta en results.manager_filter_sensitivity; el bloque principal sigue sin excluirlos.</li><li>PreciosIncremento no se aplica (alineado con quote tool); semántica POS no validada aquí — prevalencia en methodology.precios_incremento.</li><li>Muestreo operativo de despachos (InvHistoricoEntregas) y costo contable de transportadoras siguen pendientes — no hay P&amp;L económico de flete.</li></ul>
+
+  <footer>
+    Fuente: reports/OUTSIDE_NEIVA_TRANSPORT_PROFIT.json ·
+    script scripts/analysis/run_outside_neiva_transport_profit.py ·
+    revisión adversarial reports/OUTSIDE_NEIVA_TRANSPORT_PROFIT_ADVERSARIAL_REVIEW.md
+  </footer>
+</main>
+</body>
+</html>
