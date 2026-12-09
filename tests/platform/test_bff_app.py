@@ -83,3 +83,27 @@ def test_b2b_key_reaches_b2b_stock_over_http(monkeypatch: pytest.MonkeyPatch) ->
         headers={"X-API-Key": "bi"},
     )
     assert denied.status_code == 403
+
+
+def test_health_denies_b2b_with_403_not_500(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scope miss is a client error, not an opaque server failure.
+
+    ``platform.health`` requires ``public_info``; the ``b2b`` audience does not
+    have it. Before #136 the endpoint let ``ToolPermissionError`` escape, so the
+    BFF answered 500 and a monitor using the b2b key saw a dead service.
+    """
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("PLATFORM_API_KEYS", "store:b2b,bi:public")
+    client = TestClient(create_app())
+
+    denied = client.get("/v1/health", headers={"X-API-Key": "store"})
+    assert denied.status_code == 403, denied.text
+    assert "platform.health" in denied.text
+    assert "public_info" in denied.text
+
+    allowed = client.get("/v1/health", headers={"X-API-Key": "bi"})
+    assert allowed.status_code == 200, allowed.text
+    body = allowed.json()
+    assert body["audience"] == "public"
+    assert body["detail"]["platform"] == "depotru"

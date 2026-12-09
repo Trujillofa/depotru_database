@@ -111,14 +111,24 @@ def _request_started(request: Request) -> float:
     return time.perf_counter()
 
 
+def _call_tool(name: str, params: Dict[str, Any], ctx: ToolContext) -> Any:
+    """Invoke a registry tool, mapping registry failures onto HTTP status codes.
+
+    ``ToolPermissionError`` is not an ``HTTPException``, so an unwrapped call
+    surfaces as an opaque 500. Every endpoint that reaches the registry goes
+    through here so a scope miss answers 403 instead.
+    """
+    try:
+        return get_default_registry().call(name, params, context=ctx)
+    except ToolNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Unknown tool: {name}")
+    except ToolPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
 @router.get("/health")
 async def v1_health(audience: Audience = Depends(require_scoped_api_key)):
-    reg = get_default_registry()
-    result = reg.call(
-        "platform.health",
-        {},
-        context=ToolContext(audience=audience),
-    )
+    result = _call_tool("platform.health", {}, ToolContext(audience=audience))
     return {"status": "ok", "audience": audience.value, "detail": result}
 
 
@@ -173,11 +183,7 @@ def call_tool(
     recorder.gauge_inc("tools.active")
     handler_started = time.perf_counter()
     try:
-        result = reg.call(body.name, body.params, context=ctx)
-    except ToolNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Unknown tool: {body.name}")
-    except ToolPermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+        result = _call_tool(body.name, body.params, ctx)
     finally:
         recorder.gauge_dec("tools.active")
         recorder.observe(label, (time.perf_counter() - handler_started) * 1000.0)
