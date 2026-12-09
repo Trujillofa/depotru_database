@@ -87,8 +87,6 @@ coding_omarchy/
 ├── .env.example                # Template for environment variables
 ├── pyproject.toml              # Dependency source of truth
 ├── uv.lock                     # Locked versions
-├── requirements.txt            # Thin shim → pyproject.toml
-├── environment.yml             # Thin conda shim → pyproject.toml
 └── README.md                   # Project overview
 ```
 

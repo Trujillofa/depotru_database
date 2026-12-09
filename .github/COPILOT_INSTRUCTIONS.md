@@ -261,7 +261,7 @@ The repository has multiple workflows:
 
 ### Adding New Dependencies
 
-1. Add to `requirements.txt` with version
+1. Add to `[project.dependencies]` in `pyproject.toml`, then `uv lock`
 2. Document in README.md if it's a major dependency
 3. Update `.github/workflows/` if new system dependencies are needed
 4. Add appropriate `pytest.mark.skipif` for optional dependencies
