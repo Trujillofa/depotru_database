@@ -158,6 +158,7 @@ depotru-akzonobel-core-lines = "business_analyzer.jobs.akzonobel_core_lines:main
 depotru-mine-chat-guides = "business_analyzer.jobs.chat_log_guides:main"
 depotru-cross-sell-affinity = "business_analyzer.jobs.cross_sell_affinity:main"
 depotru-tsol-export = "business_analyzer.reports.tsol_export:main"
+depotru-freight-analysis = "business_analyzer.core.freight_analysis_cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Trujillofa/depotru_database"
@@ -369,6 +370,8 @@ module = [
     "src.business_analyzer.ai.insights",
     "src.business_analyzer.ai.providers.*",
     "src.business_analyzer.core.database",
+    "src.business_analyzer.reports.*",
+    "src.business_analyzer.core.freight_analysis_cli",
 ]
 ignore_errors = true
 
