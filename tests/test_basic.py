@@ -20,12 +20,12 @@ class TestRepositoryStructure:
         assert readme.exists(), "README.md should exist"
         assert readme.is_file(), "README.md should be a file"
 
-    def test_requirements_exists(self):
-        """Test that requirements.txt exists."""
+    def test_pyproject_exists(self):
+        """Test that pyproject.toml, the single dependency source, exists."""
         repo_root = Path(__file__).parent.parent
-        requirements = repo_root / "requirements.txt"
-        assert requirements.exists(), "requirements.txt should exist"
-        assert requirements.is_file(), "requirements.txt should be a file"
+        pyproject = repo_root / "pyproject.toml"
+        assert pyproject.exists(), "pyproject.toml should exist"
+        assert pyproject.is_file(), "pyproject.toml should be a file"
 
     def test_src_directory_exists(self):
         """Test that src directory exists."""

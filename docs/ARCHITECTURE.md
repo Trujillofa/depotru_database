@@ -106,7 +106,6 @@ depotru_database/
 ├── .env.example                            # Environment template
 ├── pyproject.toml                          # Dependency source of truth
 ├── uv.lock                                 # Locked dependency versions
-├── requirements.txt                        # Thin shim → pyproject.toml
 ├── pytest.ini                              # Test configuration
 └── README.md                               # Main documentation
 ```

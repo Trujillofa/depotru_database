@@ -172,11 +172,11 @@ Legacy or non-canonical: `src/vanna_chat.py` and `src/vanna_integration/` were r
 ## Runtime/Tooling Preferences
 
 - **Python:** declared `>=3.11`; CI 3.11/3.12; local `.venv` is 3.12; production `.venv-production` is 3.14. Keep new syntax 3.11-compatible.
-- **Packaging:** setuptools + PEP 621. `pip install -e` and `uv` (via `uv.lock`) are both supported; no Poetry. `setup.py` and `requirements.txt` are legacy and narrower/stale relative to `pyproject.toml`.
+- **Packaging:** setuptools + PEP 621. `pip install -e` and `uv` (via `uv.lock`) are both supported; no Poetry. `pyproject.toml` + `uv.lock` are the only dependency sources — `setup.py`, `requirements.txt` and `environment.yml` are gone.
 - **Tools:** black 23.12.1 (88 cols), isort 5.13.2 in CI/pre-commit (`profile=black`, `known_first_party=["src"]`), flake8 (88 cols, ignores `E203,W503`), mypy 1.x (`>=1.8,<2`) targeting 3.11 with `ignore_errors` for most of `business_analyzer`. `uv.lock` resolves isort 8.x, which sorts differently — use the pinned 5.13.2 for `--check-only` parity with CI.
 - **Config ownership:** `pytest.ini` is the only pytest config; `.flake8` is the only flake8 config; coverage lives in `pyproject.toml`.
 - **Ports:** Vanna UI `8084`; API/BFF `8000`; MSSQL `1433`.
-- **Containers/ops:** only `Containerfile` (Podman), no compose. It uses `requirements.txt`, lacks a `.dockerignore`, runs as root, and does not install the project; systemd units under `deploy/` and root `*.service` assume specific paths. Treat them as deployment artifacts, not development entry points.
+- **Containers/ops:** only `Containerfile` (Podman), no compose. It installs the project with `pip install -e .`, lacks a `.dockerignore`, and runs as root; systemd units under `deploy/` assume specific paths. Treat them as deployment artifacts, not development entry points.
 
 Required environment for the main app: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, plus the selected provider key (`GROK_API_KEY` by default, which must start with `xai-`). The README and `.env.example` say `DB_SERVER`; the main app does not read it. `DB_PORT` and `DB_NAME` are required at import by `ai/base.py`, even though `src/config.py` has defaults. `NCX_FILE_PATH` does not replace direct DB vars for the Vanna app.
 
