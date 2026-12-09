@@ -7,6 +7,7 @@ credentials.json
 secrets.yaml
 config.local.py
 deploy/bff/env.bff
+deploy/bff/env.bff.bak-*
 deploy/bff/last_tunnel_url.txt
 .tools/
 
@@ -78,6 +79,8 @@ dmypy.json
 
 # Output files
 business_reports/
+# Local inventory workbooks (physical counts, never part of the codebase)
+INVENTATIOS/
 *.png
 *.jpg
 *.jpeg
