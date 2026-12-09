@@ -34,6 +34,35 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+from business_analyzer.analysis.metrics.category_metrics import (
+    analyze_categories as analyze_categories_core,
+)
+from business_analyzer.analysis.metrics.customer_metrics import (
+    analyze_customers as analyze_customers_core,
+)
+from business_analyzer.analysis.metrics.financial_metrics import (
+    calculate_financial_metrics as calculate_financial_metrics_core,
+)
+from business_analyzer.analysis.metrics.inventory_metrics import (
+    analyze_inventory as analyze_inventory_core,
+)
+from business_analyzer.analysis.metrics.product_metrics import (
+    analyze_products as analyze_products_core,
+)
+from business_analyzer.analysis.metrics.profitability_metrics import (
+    analyze_profitability as analyze_profitability_core,
+)
+from business_analyzer.analysis.metrics.risk_efficiency_metrics import (
+    calculate_operational_efficiency as calculate_operational_efficiency_core,
+)
+from business_analyzer.analysis.metrics.risk_efficiency_metrics import (
+    calculate_risk_metrics as calculate_risk_metrics_core,
+)
+from business_analyzer.analysis.metrics.trend_metrics import (
+    analyze_trends as analyze_trends_core,
+)
+from business_analyzer.core.banco_datos import fetch_banco_datos
+
 # Import configuration
 from business_analyzer.core.config import (
     Config,
@@ -41,30 +70,12 @@ from business_analyzer.core.config import (
     InventoryConfig,
     ProfitabilityConfig,
 )
-
-from .analytics.category_metrics import analyze_categories as analyze_categories_core
-from .analytics.customer_metrics import analyze_customers as analyze_customers_core
-from .analytics.financial_metrics import (
-    calculate_financial_metrics as calculate_financial_metrics_core,
-)
-from .analytics.inventory_metrics import analyze_inventory as analyze_inventory_core
-from .analytics.product_metrics import analyze_products as analyze_products_core
-from .analytics.profitability_metrics import (
-    analyze_profitability as analyze_profitability_core,
-)
-from .analytics.risk_efficiency_metrics import (
-    calculate_operational_efficiency as calculate_operational_efficiency_core,
-)
-from .analytics.risk_efficiency_metrics import (
-    calculate_risk_metrics as calculate_risk_metrics_core,
-)
-from .analytics.trend_metrics import analyze_trends as analyze_trends_core
-from .contracts.row_contracts import extract_row_value
-from .data_access import fetch_banco_datos, resolve_connection_details
-from .reporting import MATPLOTLIB_AVAILABLE
-from .reporting import (
+from business_analyzer.core.connection_resolver import resolve_connection_details
+from business_analyzer.reports.visualization import MATPLOTLIB_AVAILABLE
+from business_analyzer.reports.visualization import (
     generate_visualization_report as generate_visualization_report_core,
 )
+from depotru_kernel.rows import extract_row_value
 
 # Configure logging
 logging.basicConfig(

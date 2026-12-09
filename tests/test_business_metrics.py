@@ -423,17 +423,21 @@ def test_business_metrics_calculator_top_level_shape(sample_data):
 
 
 def test_extracted_analytics_outputs_match_facade_methods(sample_data):
-    from src.analytics.category_metrics import analyze_categories
-    from src.analytics.customer_metrics import analyze_customers
-    from src.analytics.financial_metrics import calculate_financial_metrics
-    from src.analytics.inventory_metrics import analyze_inventory
-    from src.analytics.product_metrics import analyze_products
-    from src.analytics.profitability_metrics import analyze_profitability
-    from src.analytics.risk_efficiency_metrics import (
+    from business_analyzer.analysis.metrics.category_metrics import analyze_categories
+    from business_analyzer.analysis.metrics.customer_metrics import analyze_customers
+    from business_analyzer.analysis.metrics.financial_metrics import (
+        calculate_financial_metrics,
+    )
+    from business_analyzer.analysis.metrics.inventory_metrics import analyze_inventory
+    from business_analyzer.analysis.metrics.product_metrics import analyze_products
+    from business_analyzer.analysis.metrics.profitability_metrics import (
+        analyze_profitability,
+    )
+    from business_analyzer.analysis.metrics.risk_efficiency_metrics import (
         calculate_operational_efficiency,
         calculate_risk_metrics,
     )
-    from src.analytics.trend_metrics import analyze_trends
+    from business_analyzer.analysis.metrics.trend_metrics import analyze_trends
     from src.business_analyzer_combined import BusinessMetricsCalculator, safe_divide
     from src.config import InventoryConfig, ProfitabilityConfig
 

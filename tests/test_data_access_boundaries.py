@@ -2,11 +2,14 @@ from typing import Any, Optional
 
 import pytest
 
-import src.data_access.banco_datos as banco_datos_module
-import src.data_access.connection_resolver as connection_resolver_module
+import business_analyzer.core.banco_datos as banco_datos_module
+import business_analyzer.core.connection_resolver as connection_resolver_module
+from business_analyzer.core.banco_datos import (
+    build_banco_datos_query,
+    fetch_banco_datos,
+)
+from business_analyzer.core.connection_resolver import resolve_connection_details
 from src.config import Config
-from src.data_access.banco_datos import build_banco_datos_query, fetch_banco_datos
-from src.data_access.connection_resolver import resolve_connection_details
 
 
 def test_resolve_connection_details_prefers_direct_env_config(monkeypatch):
