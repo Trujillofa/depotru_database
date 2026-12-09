@@ -2306,6 +2306,12 @@ _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _CODE_RE = re.compile(r"`([^`]+)`")
 
 
+def _inline_markup(val: Any) -> str:
+    """Escape text, then render ``**bold**`` and ``code`` as inline HTML."""
+    escaped = _BOLD_RE.sub(r"<strong>\1</strong>", _esc(val))
+    return _CODE_RE.sub(r"<code>\1</code>", escaped)
+
+
 def render_html(report: dict[str, Any]) -> str:
     """Render self-contained editorial HTML matching Depotru report aesthetic."""
     s = report["summary"]
@@ -2457,8 +2463,7 @@ def render_html(report: dict[str, Any]) -> str:
         )
 
     recs_html = "".join(
-        f"<li>{_CODE_RE.sub(r'<code>\1</code>', _BOLD_RE.sub(r'<strong>\1</strong>', _esc(r)))}</li>"
-        for r in report["recommendations"]
+        f"<li>{_inline_markup(r)}</li>" for r in report["recommendations"]
     )
     ts_html = ""
     if cov["excluded_transfer_docs"]:
