@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from business_analyzer.reports import visualization
 from src import business_analyzer_combined as analyzer
 from src.config import Config
-from src.reporting import visualization
 
 
 @pytest.fixture

@@ -5,7 +5,7 @@ from typing import TypedDict, TypeVar, cast, overload
 
 from typing_extensions import TypeAlias
 
-from .value_coercion import NormalizedMetricValue, coerce_metric_value
+from depotru_kernel.values import NormalizedMetricValue, coerce_metric_value
 
 
 class RowContractError(ValueError):

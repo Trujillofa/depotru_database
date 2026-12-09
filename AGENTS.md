@@ -50,15 +50,14 @@ flowchart LR
 | Path | Purpose |
 |---|---|
 | `src/business_analyzer/ai/` | Vanna runtime (`base.py`), training, provider clients, Colombian formatting, charts, insights, Flask app, circuit breakers. |
-| `src/business_analyzer/core/` | `Database`, `db_factory`, query cache, paths, J3 runners, warehouse policies, `*_cli.py` report CLIs. |
-| `src/business_analyzer/analysis/` | Metric analyzers, manager report package, affinity engines, anomaly/predictive/OTIF logic. |
-| `src/business_analyzer/reports/` | Monthly report CLI, HTML/PDF/matplotlib renderers, AI narratives, cartera/rotación/KPI/TSOL builders. |
-| `src/depotru_kernel/` | Stable contracts: documents, money, auth audiences, models, attribution. |
+| `src/business_analyzer/core/` | `Database`, `db_factory`, query cache, paths, J3 runners, warehouse policies, `banco_datos`/`connection_resolver` fetch path, `*_cli.py` report CLIs. |
+| `src/business_analyzer/analysis/` | Metric analyzers (incl. `metrics/` from the retired `src/analytics/`), manager report package, affinity engines, anomaly/predictive/OTIF logic. |
+| `src/business_analyzer/reports/` | Monthly report CLI, HTML/PDF/matplotlib renderers (`visualization.py`), AI narratives, cartera/rotación/KPI/TSOL/freight builders. |
+| `src/depotru_kernel/` | Stable contracts: documents, money, auth audiences, models, attribution, SQL row contracts (`rows`, `values`). |
 | `src/depotru_tools/` | `ToolRegistry`, scope enforcement, builtin tools. |
 | `src/depotru_integrations/` | Magento REST client and affinity CSV contract. |
 | `src/modules/assistant/` | Storefront assistant routing, problem guides, optional LLM loop, JSONL logging. |
 | `src/apps/api/v1.py` | FastAPI `/v1` adapter. |
-| `src/analytics/`, `src/contracts/`, `src/data_access/`, `src/reporting/` | Extracted helpers used by the legacy `business_analyzer_combined.py`; do not treat as canonical for new code. |
 | `tests/` | pytest suite, split by domain (`ai`, `analysis`, `core`, `platform`, `reports`, `utils`, `mcp`, `integration`). |
 | `scripts/{analysis,reports,utils,ops}/` | Production report wrappers, KPI automation, Vanna maintenance, BFF/Magento ops. |
 | `data/sql/` | Index/mart DDL. Other `*.sql` is gitignored. |
@@ -168,7 +167,7 @@ pre-commit run --all-files
 | `pytest.ini` | Effective pytest config (shadows `pyproject.toml`). |
 | `.flake8` | Effective flake8 config (shadows `[tool.flake8]`). |
 
-Legacy or non-canonical: `src/vanna_chat.py` and `src/vanna_integration/` import the pre-2.x Vanna namespace (`vanna.flask`, `vanna.openai`, `vanna.chromadb`, ...), which is absent from the locked Vanna 2.x install; the packaged `vanna-chat` entry actually maps to `vanna_grok:main`. `src/business_analyzer_combined.py` is runnable as `python -m src.business_analyzer_combined` from the repo root. `dist/` wheels are stale. Do not use `src/config.py` being labeled "legacy" in the README as a reason to remove it — it is imported across core and reports.
+Legacy or non-canonical: `src/vanna_chat.py` and `src/vanna_integration/` were removed — they imported the pre-2.x Vanna namespace (`vanna.flask`, `vanna.openai`, `vanna.chromadb`, ...), which is absent from the locked Vanna 2.x install, and the packaged `vanna-chat` entry maps to `vanna_grok:main`. `src/business_analyzer_combined.py` is runnable as `python -m src.business_analyzer_combined` from the repo root. `dist/` wheels are stale. Do not use `src/config.py` being labeled "legacy" in the README as a reason to remove it — it is a re-export shim over `business_analyzer.core.config`, imported across core and reports.
 
 ## Runtime/Tooling Preferences
 

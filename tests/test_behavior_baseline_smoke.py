@@ -23,28 +23,6 @@ def test_analyzer_cli_help_surface():
     assert "--end-date" in result.stdout
 
 
-def test_vanna_public_import_surface():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "from src.vanna_chat import create_vanna_instance, connect_to_database; "
-                "assert callable(create_vanna_instance); "
-                "assert callable(connect_to_database); "
-                "print('ok')"
-            ),
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().endswith("ok")
-
-
 def test_pandas_example_smoke_with_stubbed_optional_deps(monkeypatch, capsys):
     pandas_module = types.ModuleType("pandas")
 

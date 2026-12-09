@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from ..contracts.row_contracts import ExtractedRowValue, extract_row_value
+from depotru_kernel.rows import ExtractedRowValue, extract_row_value
 
 
 class FinancialRowValues(TypedDict):

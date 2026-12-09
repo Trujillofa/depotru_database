@@ -3,9 +3,11 @@ from typing import Union
 
 import pytest
 
-from src.analytics.financial_rows import extract_financial_row_values
-from src.contracts.row_contracts import RowContractError, extract_row_value
-from src.contracts.value_coercion import coerce_metric_value
+from business_analyzer.analysis.metrics.financial_rows import (
+    extract_financial_row_values,
+)
+from depotru_kernel.rows import RowContractError, extract_row_value
+from depotru_kernel.values import coerce_metric_value
 
 
 @pytest.mark.parametrize(

@@ -32,7 +32,7 @@ def decrypt_navicat_password(encrypted_password: str) -> str:
         try:
             crypto = _navicat_crypto_ctor()
             decrypted = crypto.DecryptStringForNCX(encrypted_password)
-            return decrypted
+            return str(decrypted)
         except Exception as exc:
             logger.warning(f"NavicatCipher decryption failed: {exc}")
 
@@ -43,7 +43,7 @@ def decrypt_navicat_password(encrypted_password: str) -> str:
             encrypted_bytes = bytes.fromhex(encrypted_password)
             cipher = _aes_module.new(key, _aes_module.MODE_CBC, iv)
             decrypted = _unpad(cipher.decrypt(encrypted_bytes), _aes_module.block_size)
-            return decrypted.decode("utf-8")
+            return str(decrypted.decode("utf-8"))
         except Exception as exc:
             logger.warning(f"AES decryption failed: {exc}")
 
@@ -61,7 +61,7 @@ def load_connections(file_path: str) -> list[dict[str, Any]]:
             user = conn.get("UserName")
             encrypted_password = conn.get("Password")
 
-            if not all([host, user, encrypted_password]):
+            if host is None or user is None or encrypted_password is None:
                 continue
 
             try:

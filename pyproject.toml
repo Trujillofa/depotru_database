@@ -182,11 +182,6 @@ include = [
     "depotru_integrations*",
     "modules*",
     "apps*",
-    "analytics*",
-    "contracts*",
-    "data_access*",
-    "reporting*",
-    "vanna_integration*",
 ]
 exclude = ["tests*"]
 
@@ -327,7 +322,8 @@ ignore_missing_imports = true
 module = [
     "api",
     "vanna_grok",
-    "vanna_integration.*",
+    "business_analyzer_combined",
+    "src.business_analyzer_combined",
     "business_analyzer.analysis.affinity",
     "business_analyzer.analysis.affinity_mart",
     "business_analyzer.analysis.blender",
