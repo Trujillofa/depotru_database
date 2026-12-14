@@ -1330,3 +1330,78 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             },
         )
     )
+    from depotru_tools.bi_erp import (
+        customer_ar_summary,
+        customer_last_price,
+        customer_orders,
+        order_lookup,
+    )
+
+    registry.register(
+        ToolSpec(
+            name="bi.customer_last_price",
+            description=(
+                "Last billed unit prices (net, before IVA) for a resolved "
+                "TercerosID from banco_datos. Optional sku or producto name. "
+                "Read-only; excludes non-commercial document codes."
+            ),
+            scope=ToolScope.BI_INTERNAL,
+            handler=customer_last_price,
+            public_safe=False,
+            parameters_schema={
+                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "sku": "optional exact ArticulosCodigo",
+                "producto": "optional product name fragment when sku absent",
+            },
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="bi.customer_ar_summary",
+            description=(
+                "Open accounts-receivable summary for one TercerosID (J3 "
+                "VCarCarteraCliente). Sales-facing alias of b2b.cartera_detail. "
+                "Read-only; amounts as fixed-point strings."
+            ),
+            scope=ToolScope.BI_INTERNAL,
+            handler=customer_ar_summary,
+            public_safe=False,
+            parameters_schema={
+                "terceros_id": "AdmTerceros.TercerosID already resolved",
+            },
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="bi.customer_orders",
+            description=(
+                "Recent sales documents for one TercerosID from banco_datos "
+                "(grouped by DocumentosCodigo + NumeroDocumento). Read-only."
+            ),
+            scope=ToolScope.BI_INTERNAL,
+            handler=customer_orders,
+            public_safe=False,
+            parameters_schema={
+                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "limit": "max documents (default 20, cap 50)",
+                "periodo": "optional YYYY-MM or YYYY filter",
+            },
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="bi.order_lookup",
+            description=(
+                "Line detail for one sales document (DocumentosCodigo + "
+                "NumeroDocumento) belonging to a TercerosID. Read-only."
+            ),
+            scope=ToolScope.BI_INTERNAL,
+            handler=order_lookup,
+            public_safe=False,
+            parameters_schema={
+                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "documento": "e.g. FED-12345 (or pass documentos_codigo + numero_documento)",
+                "vendedor_codigo": "optional seller filter",
+            },
+        )
+    )

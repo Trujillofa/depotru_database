@@ -10,9 +10,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from depotru_kernel.auth import Audience
+from depotru_kernel.auth import Audience, ToolScope, audience_may_use
 from depotru_tools.latency import get_latency_recorder, make_deadline, snapshot_latency
 from depotru_tools.registry import (
     ToolContext,
@@ -74,6 +75,18 @@ def require_scoped_api_key(
                 detail="Invalid or missing API key",
             )
     return _parse_audience(x_audience)
+
+
+def require_bi_internal(
+    audience: Audience = Depends(require_scoped_api_key),
+) -> Audience:
+    """BI report/NL routes require ``BI_INTERNAL`` (sales/admin/service/agent)."""
+    if not audience_may_use(audience, ToolScope.BI_INTERNAL):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="BI endpoints require an audience with bi_internal scope",
+        )
+    return audience
 
 
 class ToolCallBody(BaseModel):
@@ -263,3 +276,215 @@ async def affinity_contract(audience: Audience = Depends(require_scoped_api_key)
         "manifest": MANIFEST_SCHEMA,
         "audience": audience.value,
     }
+
+
+# ---------------------------------------------------------------------------
+# BI surface for DT Inbox (admin desk → sales BFF key)
+# ---------------------------------------------------------------------------
+
+
+class BiAskBody(BaseModel):
+    question: str
+    row_limit: int = Field(default=100, ge=1, le=500)
+
+
+class BiManagerBody(BaseModel):
+    year: Optional[int] = None
+    month: Optional[int] = None
+    format: str = "html"
+    branch: Optional[str] = None
+    question: Optional[str] = None
+
+
+class BiKpiBody(BaseModel):
+    iso_year: int
+    iso_week: int
+
+
+class BiRotacionBody(BaseModel):
+    as_of_date: str
+    top_n: int = 50
+    demand_mode: str = "warehouse"
+    format: str = "html"
+
+
+class BiCarteraBody(BaseModel):
+    as_of_date: str
+    top_n: int = 25
+    dso_days: int = 30
+    format: str = "html"
+
+
+class BiInvoiceBody(BaseModel):
+    invoices: Any
+    document_code: Optional[str] = None
+    format: str = "html"
+
+
+class BiBrandBody(BaseModel):
+    brand: str
+    year: Optional[int] = None
+    as_of: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    format: str = "html"
+
+
+@router.get("/bi/reports/recommended")
+def bi_recommended_reports(audience: Audience = Depends(require_bi_internal)):
+    from business_analyzer.ai import bi_api
+
+    return {"audience": audience.value, "reports": bi_api.list_recommended_reports()}
+
+
+@router.post("/bi/reports/manager")
+def bi_manager_report(
+    body: BiManagerBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_manager_report(
+            year=body.year,
+            month=body.month,
+            fmt=body.format,
+            branch=body.branch,
+            question=body.question,
+        ),
+    }
+
+
+@router.post("/bi/reports/kpi")
+def bi_kpi_board(
+    body: BiKpiBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_kpi_board(iso_year=body.iso_year, iso_week=body.iso_week),
+    }
+
+
+@router.post("/bi/reports/rotacion")
+def bi_rotacion(
+    body: BiRotacionBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_rotacion(
+            as_of_date=body.as_of_date,
+            top_n=body.top_n,
+            demand_mode=body.demand_mode,
+            fmt=body.format,
+        ),
+    }
+
+
+@router.post("/bi/reports/cartera")
+def bi_cartera(
+    body: BiCarteraBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_cartera(
+            as_of_date=body.as_of_date,
+            top_n=body.top_n,
+            dso_days=body.dso_days,
+            fmt=body.format,
+        ),
+    }
+
+
+@router.post("/bi/reports/invoice")
+def bi_invoice(
+    body: BiInvoiceBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_invoice_summary(
+            invoices=body.invoices,
+            document_code=body.document_code,
+            fmt=body.format,
+        ),
+    }
+
+
+@router.post("/bi/reports/brand")
+def bi_brand(
+    body: BiBrandBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_brand_report(
+            brand=body.brand,
+            year=body.year,
+            as_of=body.as_of,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            fmt=body.format,
+        ),
+    }
+
+
+@router.post("/bi/ask")
+def bi_ask(
+    body: BiAskBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.ask_nl(body.question, row_limit=body.row_limit),
+    }
+
+
+@router.get("/bi/reports/files/{filename}")
+def bi_report_file(
+    filename: str,
+    audience: Audience = Depends(require_bi_internal),
+):
+    """Serve a generated HTML/PDF/markdown report from OUTPUT_DIR (read-only)."""
+    from business_analyzer.ai import bi_api
+
+    del audience  # gated by require_bi_internal
+    try:
+        target = bi_api.resolve_report_file(filename)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Ruta de informe no permitida")
+
+    media = "application/octet-stream"
+    lower = target.name.lower()
+    if lower.endswith(".html") or lower.endswith(".htm"):
+        media = "text/html; charset=utf-8"
+    elif lower.endswith(".pdf"):
+        media = "application/pdf"
+    elif lower.endswith(".md") or lower.endswith(".markdown"):
+        media = "text/markdown; charset=utf-8"
+    elif lower.endswith(".json"):
+        media = "application/json"
+
+    return FileResponse(
+        path=str(target),
+        media_type=media,
+        filename=target.name,
+        content_disposition_type="inline",
+    )
