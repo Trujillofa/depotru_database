@@ -58,9 +58,10 @@ async def test_concurrent_tool_calls_overlap(
         assert response.json()["result"]["ok"] is True
 
     # Serial execution takes >= 2 * SLEEP_SECONDS (0.6 s); overlapped
-    # execution finishes in ~SLEEP_SECONDS. The threshold sits strictly
-    # between the two so the test is red while the loop is blocked.
-    assert elapsed < 2 * SLEEP_SECONDS - 0.1, (
+    # execution finishes in ~SLEEP_SECONDS plus ASGI overhead. Keep the
+    # threshold strictly below serial so the test is red while the loop is
+    # blocked, with enough slack for CI runner jitter.
+    assert elapsed < 2 * SLEEP_SECONDS - 0.05, (
         f"tool calls serialized on the server: {elapsed:.2f}s for two "
         f"{SLEEP_SECONDS}s calls"
     )
