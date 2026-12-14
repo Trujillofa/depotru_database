@@ -22,7 +22,7 @@ import pytest
 import modules.b2b.register as reg_mod
 from apps.api.bff import create_app
 
-SLEEP_SECONDS = 0.3
+SLEEP_SECONDS = 0.5
 
 
 def _slow_catalog_stock(ctx: Any, params: Mapping[str, Any]) -> dict:
@@ -57,11 +57,10 @@ async def test_concurrent_tool_calls_overlap(
         assert response.status_code == 200, response.text
         assert response.json()["result"]["ok"] is True
 
-    # Serial execution takes >= 2 * SLEEP_SECONDS (0.6 s); overlapped
-    # execution finishes in ~SLEEP_SECONDS plus ASGI overhead. Keep the
-    # threshold strictly below serial so the test is red while the loop is
-    # blocked, with enough slack for CI runner jitter.
-    assert elapsed < 2 * SLEEP_SECONDS - 0.05, (
+    # Serial execution takes >= 2 * SLEEP_SECONDS (1.0 s); overlapped
+    # finishes near SLEEP_SECONDS plus ASGI/threadpool jitter. Use a long
+    # sleep so CI noise cannot close the gap between overlap and serial.
+    assert elapsed < 2 * SLEEP_SECONDS - 0.2, (
         f"tool calls serialized on the server: {elapsed:.2f}s for two "
         f"{SLEEP_SECONDS}s calls"
     )
