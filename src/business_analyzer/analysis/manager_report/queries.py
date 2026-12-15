@@ -110,8 +110,8 @@ class SalesQueryRunner:
             f"ON {alias}.ArticulosCodigo = pa.producto_codigo "
             f"WHERE {alias}.Fecha BETWEEN %s AND %s "
             f"AND {alias}.DocumentosCodigo NOT IN ({placeholders})"
-            f"{self._branch_filter_sql(alias)}"
-            f"{self._product_exclusion_sql(alias)}"
+            f"{self._branch_filter_sql(alias + '.')}"
+            f"{self._product_exclusion_sql(alias + '.')}"
         )
 
     @staticmethod
@@ -220,7 +220,7 @@ class SalesQueryRunner:
                     Fecha, TotalMasIva, TotalSinIva, ValorCosto,
                     Cantidad, TercerosNombres, ArticulosNombre,
                     ArticulosCodigo, categoria, subcategoria, marca,
-                    DocumentosCodigo, proveedor
+                    DocumentosCodigo, NumeroDocumento, proveedor
                 {self._sales_from_clause()}
                 ORDER BY Fecha
             """  # nosec B608
@@ -269,7 +269,7 @@ class SalesQueryRunner:
                     SUM(TotalSinIva) AS total_without_iva,
                     SUM(ValorCosto) AS total_cost,
                     SUM(Cantidad) AS total_quantity,
-                    COUNT(*) AS order_count
+                    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS order_count
                 {from_clause}
                 """,  # nosec B608
                 params,
@@ -283,7 +283,7 @@ class SalesQueryRunner:
                     SUM(TotalSinIva) AS total_revenue,
                     SUM(ValorCosto) AS total_cost,
                     SUM(Cantidad) AS total_quantity,
-                    COUNT(*) AS transactions
+                    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS transactions
                 {from_clause}
                 GROUP BY ArticulosNombre
                 ORDER BY SUM(TotalSinIva) DESC
@@ -298,7 +298,7 @@ class SalesQueryRunner:
                     SUM(TotalMasIva) AS total_revenue,
                     SUM(ValorCosto) AS total_cost,
                     SUM(Cantidad) AS total_quantity,
-                    COUNT(*) AS total_orders
+                    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS total_orders
                 {from_clause}
                   AND UPPER(LTRIM(RTRIM(TercerosNombres))) NOT IN ({cust_placeholders})
                 GROUP BY TercerosNombres
@@ -315,7 +315,7 @@ class SalesQueryRunner:
                     SUM(TotalSinIva) AS total_revenue,
                     SUM(ValorCosto) AS total_cost,
                     SUM(Cantidad) AS total_quantity,
-                    COUNT(*) AS transactions
+                    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS transactions
                 {from_clause}
                 GROUP BY categoria, subcategoria
                 ORDER BY SUM(TotalSinIva) DESC
@@ -331,7 +331,7 @@ class SalesQueryRunner:
                     SUM(TotalSinIva) AS revenue_without_iva,
                     SUM(ValorCosto) AS cost,
                     SUM(Cantidad) AS quantity,
-                    COUNT(*) AS orders
+                    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS orders
                 {from_clause}
                 GROUP BY CONVERT(date, Fecha)
                 ORDER BY sale_date
@@ -350,7 +350,7 @@ class SalesQueryRunner:
                     SUM(bd.TotalSinIva) AS total_revenue,
                     SUM(bd.ValorCosto) AS total_cost,
                     SUM(bd.Cantidad) AS total_quantity,
-                    COUNT(*) AS transactions
+                    COUNT(DISTINCT CONCAT(bd.DocumentosCodigo, ':', bd.NumeroDocumento)) AS transactions
                 {enriched_from}
                   AND {prov_expr} IS NOT NULL
                 GROUP BY {prov_expr}
@@ -366,7 +366,7 @@ class SalesQueryRunner:
                     SUM(bd.TotalSinIva) AS total_revenue,
                     SUM(bd.ValorCosto) AS total_cost,
                     SUM(bd.Cantidad) AS total_quantity,
-                    COUNT(*) AS transactions
+                    COUNT(DISTINCT CONCAT(bd.DocumentosCodigo, ':', bd.NumeroDocumento)) AS transactions
                 {enriched_from}
                   AND {marca_expr} IS NOT NULL
                 GROUP BY {marca_expr}
@@ -381,7 +381,7 @@ class SalesQueryRunner:
                     bd.TercerosNombres AS customer_name,
                     {prov_expr} AS vendor_name,
                     SUM(bd.TotalSinIva) AS revenue,
-                    COUNT(*) AS transactions
+                    COUNT(DISTINCT CONCAT(bd.DocumentosCodigo, ':', bd.NumeroDocumento)) AS transactions
                 {enriched_from}
                   AND {prov_expr} IS NOT NULL
                   AND UPPER(LTRIM(RTRIM(bd.TercerosNombres))) NOT IN ({cust_placeholders})
@@ -815,7 +815,7 @@ class SalesQueryRunner:
                         MAX(bd.VendedorFactura) AS vendedor_nombre,
                         SUM(bd.TotalSinIva) AS ventas_reales,
                         SUM(bd.TotalMasIva) AS facturacion_con_iva,
-                        COUNT(*) AS transacciones
+                        COUNT(DISTINCT CONCAT(bd.DocumentosCodigo, ':', bd.NumeroDocumento)) AS transacciones
                     FROM [{db_name}].[dbo].[{table_name}] bd
                     WHERE bd.periodo = %s
                       AND bd.Fecha BETWEEN %s AND %s

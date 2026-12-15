@@ -37,9 +37,21 @@ def summary_from_sql(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _new_document(seen: set, row: Dict[str, Any], group: Any = None) -> int:
+    """Count a document once per group, retaining legacy rows without identifiers."""
+    if row.get("NumeroDocumento") is None:
+        return 1
+    key = (group, row.get("DocumentosCodigo"), row["NumeroDocumento"])
+    if key in seen:
+        return 0
+    seen.add(key)
+    return 1
+
+
 def summary_from_rows(sales_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     total_with_iva = total_without_iva = total_cost = 0.0
     total_quantity = order_count = 0
+    seen: set = set()
     for row in sales_data:
         riva = extract_row_value(row, ["TotalMasIva", "PrecioTotal"])
         rniva = extract_row_value(row, ["TotalSinIva", "PrecioUnitario"])
@@ -53,7 +65,7 @@ def summary_from_rows(sales_data: List[Dict[str, Any]]) -> Dict[str, Any]:
             total_cost += cost
         if qty is not None:
             total_quantity += int(qty)
-        order_count += 1
+        order_count += _new_document(seen, row, None)
     gross_profit = total_without_iva - total_cost
     return {
         "total_revenue_with_iva": round(total_with_iva, 2),
@@ -106,6 +118,7 @@ def top_products_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, A
             "transactions": 0,
         }
     )
+    seen: set = set()
     for row in sales_data:
         name = row.get("ArticulosNombre") or "Unknown"
         if is_excluded_product(name):
@@ -118,7 +131,7 @@ def top_products_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, A
         products[name]["total_revenue"] += revenue
         products[name]["total_cost"] += cost
         products[name]["total_quantity"] += int(qty)
-        products[name]["transactions"] += 1
+        products[name]["transactions"] += _new_document(seen, row, name)
     plist = []
     for name, d in products.items():
         profit = d["total_revenue"] - d["total_cost"]
@@ -170,6 +183,7 @@ def top_customers_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, 
             "total_cost": 0.0,
         }
     )
+    seen: set = set()
     for row in sales_data:
         name = row.get("TercerosNombres") or "Unknown"
         if name.upper() in EXCLUDED_CUSTOMERS:
@@ -178,7 +192,7 @@ def top_customers_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, 
         cost = extract_row_value(row, ["ValorCosto"]) or 0.0
         qty = extract_row_value(row, ["Cantidad"]) or 0
         customers[name]["total_revenue"] += revenue
-        customers[name]["total_orders"] += 1
+        customers[name]["total_orders"] += _new_document(seen, row, name)
         customers[name]["total_quantity"] += int(qty)
         customers[name]["total_cost"] += cost
     clist = []
@@ -236,6 +250,7 @@ def category_breakdown_from_rows(
             "transactions": 0,
         }
     )
+    seen: set = set()
     for row in sales_data:
         key = f"{row.get('categoria', 'Sin Categoría')} > {row.get('subcategoria', 'Sin Subcategoría')}"
         rev = extract_row_value(row, ["TotalSinIva"]) or 0.0
@@ -244,7 +259,7 @@ def category_breakdown_from_rows(
         cats[key]["total_revenue"] += rev
         cats[key]["total_cost"] += cost
         cats[key]["total_quantity"] += int(qty)
-        cats[key]["transactions"] += 1
+        cats[key]["transactions"] += _new_document(seen, row, key)
     result = []
     for key, d in cats.items():
         profit = d["total_revenue"] - d["total_cost"]
@@ -305,6 +320,7 @@ def daily_trend_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, An
             "orders": 0,
         }
     )
+    seen: set = set()
     for row in sales_data:
         fecha = row.get("Fecha")
         if fecha is None:
@@ -322,7 +338,7 @@ def daily_trend_from_rows(sales_data: List[Dict[str, Any]]) -> List[Dict[str, An
         daily[date_key]["revenue_without_iva"] += rniva
         daily[date_key]["cost"] += cost
         daily[date_key]["quantity"] += int(qty)
-        daily[date_key]["orders"] += 1
+        daily[date_key]["orders"] += _new_document(seen, row, date_key)
     trend = []
     for dk in sorted(daily.keys()):
         d = daily[dk]
