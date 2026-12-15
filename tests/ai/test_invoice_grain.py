@@ -57,3 +57,22 @@ def test_document_training_uses_the_live_template():
     assert examples["Comparación de ventas por tipo de documento"] == (
         AIVanna._document_type_sales_sql_template()
     )
+
+
+def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
+    from business_analyzer.core import database
+
+    monkeypatch.setattr(database, "PYMSSQL_AVAILABLE", True)
+    db = MagicMock()
+    conn = db._open_ephemeral_connection.return_value
+    cursor = conn.cursor.return_value
+    cursor.description = [("",), ("resultado_1",), ("saldo",), ("saldo",)]
+    cursor.__iter__.return_value = [(-85, 2, 3, 4)]
+    query = "SELECT SUM(TotalMasIva), 2 AS resultado_1, 3 AS saldo, 4 AS saldo FROM banco_datos"
+    assert database.Database.execute_readonly_query(db, query, timeout=10) == [
+        {"resultado_1_": -85, "resultado_1": 2, "saldo": 3, "resultado_4": 4}
+    ]
+    conn.cursor.assert_called_once_with()
+    cursor.execute.assert_called_once_with(query, None)
+    conn.rollback.assert_called_once()
+    conn.close.assert_called_once()
