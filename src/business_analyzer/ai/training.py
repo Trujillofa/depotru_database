@@ -33,8 +33,12 @@ from business_analyzer.core.j3system_sales_warehouse import (
     build_sales_by_warehouse_sql,
     build_sales_warehouse_detail_sql,
 )
+from depotru_kernel.documents import (
+    CANONICAL_EXCLUDED_DOCUMENT_CODES,
+    excluded_document_sql_in_list,
+)
 
-DOC_EXCLUSION_FILTER = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
+DOC_EXCLUSION_FILTER = f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})"
 
 
 def _insert_before_tail(sql: str, fragment: str) -> str:
@@ -62,19 +66,53 @@ def _insert_before_tail(sql: str, fragment: str) -> str:
 
 
 def _ensure_document_exclusion(sql: str) -> str:
-    """Ensure critical test/cancelled document filter for banco_datos queries."""
-    normalized_sql = re.sub(
-        r"DocumentosCodigo\s+NOT\s+IN\s*\([^\)]*\)",
-        DOC_EXCLUSION_FILTER,
-        sql,
+    """Ensure canonical exclusions without wiping other DocumentosCodigo filters."""
+    if not sql:
+        return sql
+
+    not_in_re = re.compile(
+        r"(?P<col>(?:[\w\[\]\"]+\.)?DocumentosCodigo)\s+NOT\s+IN\s*"
+        r"\((?P<inner>[^)]*)\)",
         flags=re.IGNORECASE,
     )
+    required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
 
-    lower = normalized_sql.lower()
-    if "from banco_datos" not in lower or "documentoscodigo" in lower:
+    def _merge_not_in(match: re.Match) -> str:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for part in match.group("inner").split(","):
+            code = part.strip().strip("'\"").upper()
+            if code and code not in seen:
+                seen.add(code)
+                merged.append(code)
+        for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+            cu = code.upper()
+            if cu not in seen:
+                seen.add(cu)
+                merged.append(cu)
+        rendered = ", ".join(f"'{c}'" for c in merged)
+        return f"{match.group('col')} NOT IN ({rendered})"
+
+    normalized_sql = not_in_re.sub(_merge_not_in, sql)
+
+    if not re.search(r"\bbanco_datos\b", sql, flags=re.IGNORECASE):
         return normalized_sql
 
-    if " where " in lower:
+    def _has_full_canonical(text: str) -> bool:
+        for match in not_in_re.finditer(text):
+            found = {
+                p.strip().strip("'\"").upper()
+                for p in match.group("inner").split(",")
+                if p.strip().strip("'\"")
+            }
+            if required.issubset(found):
+                return True
+        return False
+
+    if _has_full_canonical(normalized_sql):
+        return normalized_sql
+
+    if re.search(r"\bwhere\b", normalized_sql, flags=re.IGNORECASE):
         return _insert_before_tail(normalized_sql, f"AND {DOC_EXCLUSION_FILTER}")
 
     return _insert_before_tail(normalized_sql, f"WHERE {DOC_EXCLUSION_FILTER}")

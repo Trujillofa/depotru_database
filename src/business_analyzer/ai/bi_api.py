@@ -50,21 +50,24 @@ _DANGEROUS_SQL = (
 )
 
 _BANCO_DATOS_RE = re.compile(r"\bbanco_datos\b", flags=re.IGNORECASE)
-# Naked FROM/JOIN/comma table refs (optional dbo / brackets / alias).
-# Comma covers MSSQL ``FROM a, banco_datos b`` multi-table lists.
+# FROM/JOIN/comma table sources only — not ``banco_datos.Column`` in SELECT.
+# Handles ``[banco_datos]``, ``"banco_datos"``, optional dbo schema, aliases.
 _BANCO_TABLE_REF_RE = re.compile(
     r"(?:"
     r"(?P<kw>\b(?:from|join))\s+"
     r"|"
     r"(?P<comma>,)\s*"
     r")"
-    r"(?:\[?dbo\]?\.)?\[?banco_datos\]?"
+    r"(?:(?:\[dbo\]|\"dbo\"|dbo)\s*\.\s*)?"
+    r"(?P<table>\[banco_datos\]|\"banco_datos\"|`banco_datos`|banco_datos)"
+    r"(?!\s*\.)"
     r"(?:\s+(?:as\s+)?(?P<alias>[A-Za-z_][\w]*))?",
     flags=re.IGNORECASE,
 )
 # Safe wrap produced by apply_canonical_document_exclusion.
 _SAFE_BANCO_WRAP_RE = re.compile(
-    r"\(\s*SELECT\s+\*\s+FROM\s+(?:\[?dbo\]?\.)?\[?banco_datos\]?\s+"
+    r"\(\s*SELECT\s+\*\s+FROM\s+(?:(?:\[dbo\]|\"dbo\"|dbo)\s*\.\s*)?"
+    r"(?:\[banco_datos\]|\"banco_datos\"|`banco_datos`|banco_datos)\s+"
     r"WHERE\s+DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)\s*\)",
     flags=re.IGNORECASE,
 )
@@ -418,6 +421,114 @@ def _not_in_codes(fragment: str) -> set[str]:
     return codes
 
 
+def _safe_banco_wrap_spans(sql: str) -> list[tuple[int, int]]:
+    """Spans of source wraps that include every canonical exclusion code."""
+    required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
+    spans: list[tuple[int, int]] = []
+    for match in _SAFE_BANCO_WRAP_RE.finditer(str(sql)):
+        if required.issubset(_not_in_codes(match.group(1))):
+            spans.append(match.span())
+    return spans
+
+
+def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= pos < end for start, end in spans)
+
+
+def _sqlparse_banco_table_source_count(sql: str) -> Optional[int]:
+    """Count FROM/JOIN/comma ``banco_datos`` sources via sqlparse when possible.
+
+    Returns ``None`` when parsing is inconclusive so callers can fail closed
+    rather than trust a partial walk. SELECT-list ``banco_datos.Column`` refs
+    are not counted as table sources.
+    """
+    try:
+        import sqlparse
+        from sqlparse import tokens as T
+        from sqlparse.sql import Identifier, IdentifierList, Parenthesis, TokenList
+    except Exception:
+        return None
+
+    def _strip_ident(name: str) -> str:
+        text = (name or "").strip()
+        if len(text) >= 2 and (
+            (text[0] == "[" and text[-1] == "]")
+            or (text[0] == '"' and text[-1] == '"')
+            or (text[0] == "`" and text[-1] == "`")
+        ):
+            return text[1:-1]
+        return text
+
+    def _is_banco_name(name: str) -> bool:
+        return _strip_ident(name).lower() == "banco_datos"
+
+    count = 0
+    seen_ids: set[int] = set()
+
+    def _collect_ident(ident: Identifier) -> None:
+        nonlocal count
+        ident_id = id(ident)
+        if ident_id in seen_ids:
+            return
+        seen_ids.add(ident_id)
+        for tok in ident.tokens:
+            if isinstance(tok, Parenthesis):
+                _walk(tok)
+                return
+        real = ident.get_real_name() or ""
+        first = str(ident.tokens[0]) if ident.tokens else ""
+        if _is_banco_name(real) or _is_banco_name(first):
+            count += 1
+
+    def _collect_source(src: object) -> None:
+        if isinstance(src, IdentifierList):
+            for item in src.get_identifiers():
+                if isinstance(item, Identifier):
+                    _collect_ident(item)
+        elif isinstance(src, Identifier):
+            _collect_ident(src)
+        elif isinstance(src, Parenthesis):
+            _walk(src)
+
+    def _walk(token: object) -> None:
+        if not isinstance(token, TokenList):
+            return
+        tokens = list(token.tokens)
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            val = (tok.value or "").upper() if getattr(tok, "value", None) else ""
+            is_from_join = False
+            if tok.ttype in (T.Keyword, T.Keyword.DML) or tok.ttype is T.Keyword:
+                if val == "FROM" or val == "JOIN" or val.endswith(" JOIN"):
+                    is_from_join = True
+            if is_from_join:
+                j = i + 1
+                while j < len(tokens) and tokens[j].is_whitespace:
+                    j += 1
+                if j < len(tokens):
+                    _collect_source(tokens[j])
+                    # Skip re-walking the source token; still walk nested parens
+                    # via _collect_ident / Parenthesis paths.
+                    i = j + 1
+                    continue
+            if isinstance(tok, Parenthesis):
+                _walk(tok)
+            elif isinstance(tok, TokenList) and not isinstance(tok, Identifier):
+                _walk(tok)
+            i += 1
+
+    try:
+        statements = sqlparse.parse(str(sql))
+    except Exception:
+        return None
+    if not statements:
+        return None
+    for stmt in statements:
+        _walk(stmt)
+    return count
+
+
 def verify_canonical_document_exclusions(sql: str) -> bool:
     """Return True when every ``banco_datos`` table ref is source-filtered.
 
@@ -426,29 +537,28 @@ def verify_canonical_document_exclusions(sql: str) -> bool:
     a ``(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN (<canonical>))``
     wrap — presence of some other ``NOT IN`` list alone is not enough (OR and
     business filters must not be able to bypass exclusions). Fail-closed when
-    any bare table ref remains outside a verified wrap.
+    any bare table ref remains outside a verified wrap, when only SELECT-list
+    ``banco_datos.Column`` refs exist (no table source), or when structural
+    parsing finds more table sources than verified wraps.
     """
     if not sql_requires_document_exclusion(sql):
         return True
     text = str(sql)
-    required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
-    safe_spans: list[tuple[int, int]] = []
-    for match in _SAFE_BANCO_WRAP_RE.finditer(text):
-        found = _not_in_codes(match.group(1))
-        if not required.issubset(found):
-            return False
-        safe_spans.append(match.span())
+    safe_spans = _safe_banco_wrap_spans(text)
     if not safe_spans:
         return False
 
-    def _inside_safe(pos: int) -> bool:
-        return any(start <= pos < end for start, end in safe_spans)
-
     for match in _BANCO_TABLE_REF_RE.finditer(text):
-        # Keyword/comma starts the ref; bare comma-list refs must not slip past
-        # a verifier that only understood FROM/JOIN.
-        if not _inside_safe(match.start()):
+        if not _inside_spans(match.start(), safe_spans):
             return False
+
+    # Structural cross-check: SELECT-list qualifiers must not count as sources,
+    # but every real FROM/JOIN/comma source must be covered by a safe wrap.
+    structural = _sqlparse_banco_table_source_count(text)
+    if structural is None:
+        return False
+    if structural > len(safe_spans):
+        return False
     return True
 
 
@@ -457,16 +567,20 @@ def apply_canonical_document_exclusion(sql: str) -> str:
 
     Preserves existing business predicates (e.g. ``DocumentosCodigo NOT IN
     ('FV')``). Does **not** rewrite or clobber other ``DocumentosCodigo``
-    filters. Nested/join/comma-list/OR queries get a filtered subquery per
-    table ref so excluded codes cannot leak through operator precedence.
+    filters. Does **not** treat ``banco_datos.Column`` in the SELECT list as a
+    table source. Nested/join/comma-list/OR/quoted queries get a filtered
+    subquery per table ref so excluded codes cannot leak through operator
+    precedence. Refs already inside a verified wrap are left untouched.
     """
     if not sql or not sql_requires_document_exclusion(sql):
         return sql
 
+    text = str(sql)
     codes = excluded_document_sql_in_list()
     wrap_core = f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes}))"
+    safe_spans = _safe_banco_wrap_spans(text)
 
-    def _replace(match: re.Match[str]) -> str:
+    def _replacement(match: re.Match[str]) -> str:
         keyword = match.group("kw")
         comma = match.group("comma")
         alias_raw = match.group("alias")
@@ -478,9 +592,16 @@ def apply_canonical_document_exclusion(sql: str) -> str:
         alias = alias_raw or "banco_datos"
         return f"{prefix}{wrap_core} AS {alias}"
 
-    # One-pass sub: replacement text is not re-scanned, so the inner
-    # ``FROM banco_datos`` inside the wrap stays as the source table.
-    return _BANCO_TABLE_REF_RE.sub(_replace, str(sql))
+    # Replace outside existing safe wraps, right-to-left, so inner wrap sources
+    # stay bare and offsets remain valid.
+    matches = [
+        m
+        for m in _BANCO_TABLE_REF_RE.finditer(text)
+        if not _inside_spans(m.start(), safe_spans)
+    ]
+    for match in reversed(matches):
+        text = text[: match.start()] + _replacement(match) + text[match.end() :]
+    return text
 
 
 def prepare_ask_sql(sql: str, *, engine: Any = None) -> str:
@@ -488,11 +609,11 @@ def prepare_ask_sql(sql: str, *, engine: Any = None) -> str:
 
     Fail-closed: document queries without a verifiable source-level canonical
     exclusion raise ``DocumentExclusionError``. Engine
-    ``_ensure_document_exclusion`` is intentionally skipped — it rewrites
-    every ``DocumentosCodigo NOT IN (...)`` and can clobber business filters
-    like ``FV``.
+    ``_ensure_document_exclusion`` is intentionally skipped here — BI ask uses
+    source-level wraps so OR/precedence cannot bypass exclusions (legacy repair
+    now merges business codes, but WHERE-only filters are still insufficient).
     """
-    del engine  # kept for call-site compatibility; must not clobber filters
+    del engine  # kept for call-site compatibility; ask uses source wraps
     text = str(sql).strip()
     if not sql_requires_document_exclusion(text):
         return text

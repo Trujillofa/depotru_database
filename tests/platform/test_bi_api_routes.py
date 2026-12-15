@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 
 import pandas as pd
 import pytest
@@ -70,6 +71,39 @@ def _simulate_wrapped_banco_rows(
         df = df[df["DocumentosCodigo"].astype(str).str.upper() != code]
 
     return df
+
+
+def _seed_synth_banco_sqlite() -> sqlite3.Connection:
+    """In-memory banco_datos fixture for executing transformed SQL."""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE banco_datos ("
+        "DocumentosCodigo TEXT, TotalMasIva INT, ano INT, x INT, "
+        "ArticulosCodigo TEXT)"
+    )
+    conn.execute("CREATE TABLE productos_adicional (producto_codigo TEXT, x INT)")
+    conn.executemany(
+        "INSERT INTO banco_datos VALUES (?, ?, ?, ?, ?)",
+        [
+            ("XY", 10, 2026, 1, "A1"),
+            ("AS", 20, 2026, 1, "A1"),
+            ("TS", 21, 2026, 1, "A1"),
+            ("YX", 22, 2026, 1, "A1"),
+            ("ISC", 23, 2026, 1, "A1"),
+            ("FV", 30, 2026, 1, "A1"),
+            ("FE", 40, 2026, 1, "A1"),
+            ("FE", 50, 2025, 1, "A1"),
+        ],
+    )
+    conn.execute("INSERT INTO productos_adicional VALUES ('A1', 1)")
+    conn.commit()
+    return conn
+
+
+def _exec_sql_codes(conn: sqlite3.Connection, sql: str) -> set[str]:
+    rows = conn.execute(sql).fetchall()
+    return {str(r["DocumentosCodigo"]).upper() for r in rows}
 
 
 @pytest.mark.unit
@@ -451,6 +485,115 @@ def test_full_init_execution_uses_readonly_preserves_fv(monkeypatch):
     codes = {r["DocumentosCodigo"] for r in out["rows"]}
     assert "XY" not in codes
     assert "FV" not in codes
+    assert "FE" in codes
+
+
+@pytest.mark.unit
+def test_vanna_ensure_document_exclusion_preserves_fv_on_exec():
+    """Actual generation repair must merge canonical codes without wiping FV."""
+    from business_analyzer.ai.vanna import AIVanna
+
+    raw = (
+        "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+        "WHERE DocumentosCodigo NOT IN ('FV') AND ano = 2026"
+    )
+    repaired = AIVanna._ensure_document_exclusion(raw)
+    assert "'FV'" in repaired
+    for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+        assert f"'{code}'" in repaired
+    # Must not replace the business list with canonical-only.
+    assert re.search(r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*'FV'", repaired, flags=re.I)
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        codes = _exec_sql_codes(conn, repaired)
+    finally:
+        conn.close()
+    assert "FV" not in codes
+    assert "XY" not in codes
+    assert "AS" not in codes
+    assert "TS" not in codes
+    assert "YX" not in codes
+    assert "ISC" not in codes
+    assert "FE" in codes
+
+    ne_raw = (
+        "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+        "WHERE DocumentosCodigo <> 'FV'"
+    )
+    ne_repaired = AIVanna._ensure_document_exclusion(ne_raw)
+    assert "<> 'FV'" in ne_repaired or "<>'FV'" in ne_repaired.replace(" ", "")
+    for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+        assert f"'{code}'" in ne_repaired
+    conn = _seed_synth_banco_sqlite()
+    try:
+        ne_codes = _exec_sql_codes(conn, ne_repaired)
+    finally:
+        conn.close()
+    assert "FV" not in ne_codes
+    assert "XY" not in ne_codes
+    assert "FE" in ne_codes
+
+
+@pytest.mark.unit
+def test_mixed_quoted_banco_refs_exclude_xy_on_exec():
+    """Quoted + unquoted table sources must all wrap; XY must not leak."""
+    from business_analyzer.ai import bi_api
+
+    mixed = (
+        "SELECT a.DocumentosCodigo AS DocumentosCodigo, a.TotalMasIva "
+        'FROM banco_datos a JOIN "banco_datos" b ON a.x = b.x '
+        "WHERE a.ano = 2026"
+    )
+    bracketed = (
+        "SELECT DocumentosCodigo, TotalMasIva " "FROM [banco_datos] " "WHERE ano = 2026"
+    )
+    conn = _seed_synth_banco_sqlite()
+    try:
+        for raw in (mixed, bracketed):
+            prepared = bi_api.prepare_ask_sql(raw)
+            assert bi_api.verify_canonical_document_exclusions(prepared)
+            codes = _exec_sql_codes(conn, prepared)
+            assert "XY" not in codes
+            assert "AS" not in codes
+            assert "FE" in codes
+            assert "FV" in codes
+    finally:
+        conn.close()
+
+
+@pytest.mark.unit
+def test_select_list_banco_column_not_rewritten_as_table():
+    """``banco_datos.Column`` in SELECT must not become a subquery wrap."""
+    from business_analyzer.ai import bi_api
+
+    select_only = "SELECT a.x, banco_datos.DocumentosCodigo FROM productos_adicional a"
+    applied = bi_api.apply_canonical_document_exclusion(select_only)
+    assert "AS banco_datos.DocumentosCodigo" not in applied
+    assert applied == select_only
+    with pytest.raises(bi_api.DocumentExclusionError):
+        bi_api.prepare_ask_sql(select_only)
+
+    # Real table source still wraps; SELECT qualifier left intact.
+    with_from = (
+        "SELECT TOP 5 banco_datos.TotalMasIva AS TotalMasIva, "
+        "banco_datos.DocumentosCodigo AS DocumentosCodigo "
+        "FROM productos_adicional pa, banco_datos "
+        "WHERE banco_datos.ano = 2026"
+    )
+    prepared = bi_api.prepare_ask_sql(with_from)
+    assert "AS banco_datos.TotalMasIva" not in prepared
+    assert "AS banco_datos.DocumentosCodigo" not in prepared
+    assert bi_api.verify_canonical_document_exclusions(prepared)
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        # SQLite has no TOP — normalize for execution while keeping wrap semantics.
+        exec_sql = re.sub(r"(?i)^SELECT\s+TOP\s+\d+\s+", "SELECT ", prepared, count=1)
+        codes = _exec_sql_codes(conn, exec_sql)
+    finally:
+        conn.close()
+    assert "XY" not in codes
     assert "FE" in codes
 
 
