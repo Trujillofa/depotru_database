@@ -931,6 +931,157 @@ def test_quoted_table_aliases_preserved_structurally():
 
 
 @pytest.mark.unit
+def test_exclusion_predicate_must_belong_to_physical_source():
+    """Outer / unrelated DocumentosCodigo refs cannot establish source safety.
+
+    Asserts aggregate counts and returned records — not only verifier booleans.
+    Seed: XY/AS/TS/YX/ISC + FV(30) + FE(40@2026) + FE(50@2025) → eligible n=3, Σ=120.
+    """
+    from business_analyzer.ai import bi_api
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    codes = excluded_document_sql_in_list()
+    eligible_n = 3
+    eligible_sum = 120  # 30+40+50
+
+    # --- Ordinary canonical wrap (unqualified, unambiguous) ---
+    ordinary = (
+        f"SELECT DocumentosCodigo, SUM(TotalMasIva) AS total, COUNT(*) AS cnt "
+        f"FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes})) AS b "
+        f"GROUP BY DocumentosCodigo ORDER BY DocumentosCodigo"
+    )
+    assert bi_api.verify_canonical_document_exclusions(ordinary) is True
+    ordinary_prepared = bi_api.prepare_ask_sql(ordinary)
+    assert bi_api.verify_canonical_document_exclusions(ordinary_prepared) is True
+
+    # --- Matching alias on the same physical source ---
+    matching = (
+        f"SELECT DocumentosCodigo, TotalMasIva, COUNT(*) OVER() AS n FROM ("
+        f"SELECT * FROM banco_datos AS b "
+        f"WHERE b.DocumentosCodigo NOT IN ({codes})) AS x"
+    )
+    assert bi_api.verify_canonical_document_exclusions(matching) is True
+    matching_prepared = bi_api.prepare_ask_sql(matching)
+
+    # --- Unrelated alias: must not be trusted; independent wrap applied ---
+    unrelated = (
+        f"SELECT DocumentosCodigo FROM ("
+        f"SELECT * FROM banco_datos AS b "
+        f"WHERE other.DocumentosCodigo NOT IN ({codes})) AS x"
+    )
+    assert bi_api.verify_canonical_document_exclusions(unrelated) is False
+    unrelated_prepared = bi_api.prepare_ask_sql(unrelated)
+    assert bi_api.verify_canonical_document_exclusions(unrelated_prepared) is True
+    assert (
+        unrelated_prepared.count(
+            "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+        )
+        >= 1
+    )
+
+    # --- Outer reference (bare source, foreign qualifier) ---
+    outer_ref = (
+        f"SELECT DocumentosCodigo FROM ("
+        f"SELECT * FROM banco_datos "
+        f"WHERE o.DocumentosCodigo NOT IN ({codes})) AS x"
+    )
+    assert bi_api.verify_canonical_document_exclusions(outer_ref) is False
+    outer_prepared = bi_api.prepare_ask_sql(outer_ref)
+    assert bi_api.verify_canonical_document_exclusions(outer_prepared) is True
+    assert (
+        outer_prepared.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN")
+        >= 1
+    )
+
+    # --- Correlated scalar subquery: outer alias must not seal the inner source ---
+    correlated = f"""
+    SELECT a.DocumentosCodigo AS DocumentosCodigo,
+      (SELECT SUM(TotalMasIva) FROM (
+         SELECT * FROM banco_datos
+         WHERE a.DocumentosCodigo NOT IN ({codes})
+       ) AS b) AS total,
+      (SELECT COUNT(*) FROM (
+         SELECT * FROM banco_datos
+         WHERE a.DocumentosCodigo NOT IN ({codes})
+       ) AS b2) AS cnt
+    FROM banco_datos a
+    WHERE a.DocumentosCodigo = 'FE' AND a.ano = 2026
+    """.strip()
+    assert bi_api.verify_canonical_document_exclusions(correlated) is False
+    correlated_prepared = bi_api.prepare_ask_sql(correlated)
+    assert bi_api.verify_canonical_document_exclusions(correlated_prepared) is True
+    # Outer + both scalar inners independently wrapped.
+    assert (
+        correlated_prepared.count(
+            "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+        )
+        >= 3
+    )
+
+    # --- Correlated with mismatched inner alias (z vs b) ---
+    mismatched = f"""
+    SELECT z.DocumentosCodigo AS DocumentosCodigo,
+      (SELECT SUM(TotalMasIva) FROM (
+         SELECT * FROM banco_datos AS b
+         WHERE z.DocumentosCodigo NOT IN ({codes})
+       ) AS s) AS total,
+      (SELECT COUNT(*) FROM (
+         SELECT * FROM banco_datos AS b
+         WHERE z.DocumentosCodigo NOT IN ({codes})
+       ) AS s2) AS cnt
+    FROM banco_datos z
+    WHERE z.DocumentosCodigo = 'FE' AND z.ano = 2026
+    """.strip()
+    assert bi_api.verify_canonical_document_exclusions(mismatched) is False
+    mismatched_prepared = bi_api.prepare_ask_sql(mismatched)
+    assert bi_api.verify_canonical_document_exclusions(mismatched_prepared) is True
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        ordinary_rows = conn.execute(ordinary_prepared).fetchall()
+        ordinary_codes = {str(r["DocumentosCodigo"]).upper() for r in ordinary_rows}
+        assert ordinary_codes == {"FE", "FV"}
+        assert sum(int(r["total"]) for r in ordinary_rows) == eligible_sum
+        assert sum(int(r["cnt"]) for r in ordinary_rows) == eligible_n
+        for bad in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+            assert bad not in ordinary_codes
+
+        matching_rows = conn.execute(matching_prepared).fetchall()
+        matching_codes = {str(r["DocumentosCodigo"]).upper() for r in matching_rows}
+        assert "XY" not in matching_codes
+        assert "AS" not in matching_codes
+        assert "FE" in matching_codes and "FV" in matching_codes
+        assert int(matching_rows[0]["n"]) == eligible_n
+        assert sum(int(r["TotalMasIva"]) for r in matching_rows) == eligible_sum
+
+        corr_rows = conn.execute(correlated_prepared).fetchall()
+        assert len(corr_rows) == 1
+        assert str(corr_rows[0]["DocumentosCodigo"]).upper() == "FE"
+        assert int(corr_rows[0]["total"]) == eligible_sum
+        assert int(corr_rows[0]["cnt"]) == eligible_n
+
+        mis_rows = conn.execute(mismatched_prepared).fetchall()
+        assert len(mis_rows) == 1
+        assert str(mis_rows[0]["DocumentosCodigo"]).upper() == "FE"
+        assert int(mis_rows[0]["total"]) == eligible_sum
+        assert int(mis_rows[0]["cnt"]) == eligible_n
+
+        # Business FV exclusion preserved alongside ownership-driven wraps.
+        biz = (
+            "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+            "WHERE DocumentosCodigo NOT IN ('FV')"
+        )
+        biz_prepared = bi_api.prepare_ask_sql(biz)
+        assert "NOT IN ('FV')" in biz_prepared or 'NOT IN ("FV")' in biz_prepared
+        biz_codes = _exec_sql_codes(conn, biz_prepared)
+        assert "FV" not in biz_codes
+        assert "XY" not in biz_codes
+        assert "FE" in biz_codes
+    finally:
+        conn.close()
+
+
+@pytest.mark.unit
 def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     from business_analyzer.ai import bi_api
 

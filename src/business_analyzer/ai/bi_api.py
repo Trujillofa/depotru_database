@@ -431,13 +431,46 @@ def _direct_string_values(in_expr: Any) -> set[str] | None:
     return values
 
 
+def _banco_source_qualifier(table_node: Any) -> str:
+    """Effective alias used to qualify columns for this physical ``banco_datos``.
+
+    Explicit ``AS`` aliases win; otherwise the bare table name is the qualifier.
+    """
+    alias = (getattr(table_node, "alias", None) or "").strip()
+    if alias:
+        return alias
+    return (getattr(table_node, "name", None) or "banco_datos").strip()
+
+
+def _documentos_column_owned_by_source(column: Any, table_node: Any) -> bool:
+    """True when ``DocumentosCodigo`` refers to ``table_node``, not an outer alias.
+
+    Qualified columns must match the source's effective alias. Unqualified
+    columns are accepted only for the single-table, join-free wrap shape the
+    caller already requires — local ownership is then unambiguous.
+    """
+    from sqlglot import exp
+
+    if not isinstance(column, exp.Column):
+        return False
+    name = (getattr(column, "name", None) or "").lower()
+    if name != "documentoscodigo":
+        return False
+    qualifier = (getattr(column, "table", None) or "").strip()
+    if not qualifier:
+        return True
+    expected = _banco_source_qualifier(table_node)
+    return bool(expected) and qualifier.lower() == expected.lower()
+
+
 def _is_safe_banco_wrap_source(node: Any) -> bool:
     """True when ``node`` is the FROM source of a canonical exclusion wrap.
 
     Trust only an immediate top-level ``DocumentosCodigo NOT IN (...)`` conjunct
-    whose exclusion list is entirely string literals covering every canonical
-    code. Nested expressions (functions, parens, subqueries) are never trusted
-    via recursive literal search — financial correctness fails closed.
+    that belongs to this exact physical source, whose exclusion list is entirely
+    string literals covering every canonical code. Outer / unrelated aliases,
+    nested expressions, functions, and subqueries are never trusted — financial
+    correctness fails closed.
     """
     from sqlglot import exp
 
@@ -486,10 +519,7 @@ def _is_safe_banco_wrap_source(node: Any) -> bool:
             continue
         in_expr = conj.this
         target = in_expr.this
-        if not isinstance(target, exp.Column):
-            continue
-        name = (getattr(target, "name", None) or "").lower()
-        if name != "documentoscodigo":
+        if not _documentos_column_owned_by_source(target, node):
             continue
         # Reject subquery form inside the wrap itself; wrap uses literals.
         if in_expr.args.get("query") is not None:
