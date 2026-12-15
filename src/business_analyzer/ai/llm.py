@@ -108,6 +108,9 @@ def create_ai_client(provider: str = None):
             base_url=Config.GROQ_BASE_URL,
         )
         config = {
+            # Vanna estimates DDL and documentation at four characters/token.
+            # Reserve room under Groq's 7k TPM for examples and the response.
+            "max_tokens": 2200,
             "model": Config.GROQ_MODEL,
             "base_url": Config.GROQ_BASE_URL,
         }
@@ -218,7 +221,9 @@ class LLMMixin:
         )
 
         # 1. ChromaDB for RAG (local, private, fast)
-        ChromaDB_VectorStore.__init__(self, config={})
+        # Vanna adds SQL examples outside the DDL/documentation budget.
+        retrieval = {"n_results_sql": 2} if self.provider == "groq" else {}
+        ChromaDB_VectorStore.__init__(self, config=retrieval)
 
         # 2. Initialize based on provider type
         if provider_type == "openai":
