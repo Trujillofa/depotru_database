@@ -2,6 +2,11 @@
 
 Date: 2026-12-15. This report covers the hardening worktree, not a production deploy. Nothing in this change set was merged or restarted onto the live listeners.
 
+Pull requests, open for review and not merged:
+
+- Database: https://github.com/Trujillofa/depotru_database/pull/157 (`12d17c80af78207f2fe21bd97527ea920a20399e` on `feat/bi-harden-platform`)
+- Inbox: https://github.com/Trujillofa/depotru-inbox/pull/146 (`fcc5beceb9f475fa0afeafb3f4c006fd27b6625d` on `feat/bi-harden-e2e`)
+
 ## Result
 
 Offline hardening is implemented and tested. One isolated live failover comparison matched an independent November 2026 total. One manager data profile measured 79.5 seconds before AI or HTML. Authenticated Inbox report execution is blocked on real admin credentials. The full 100-question live sample was not run.

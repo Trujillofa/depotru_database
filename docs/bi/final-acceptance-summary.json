@@ -15,5 +15,13 @@
     "playwright_skipped": 2
   },
   "report": "docs/bi/final-acceptance-report.md",
-  "status": "docs/bi/production-hardening-status.json"
+  "status": "docs/bi/production-hardening-status.json",
+  "pull_requests": {
+    "database": "https://github.com/Trujillofa/depotru_database/pull/157",
+    "inbox": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+  },
+  "commits": {
+    "database": "12d17c80af78207f2fe21bd97527ea920a20399e",
+    "inbox": "fcc5beceb9f475fa0afeafb3f4c006fd27b6625d"
+  }
 }
