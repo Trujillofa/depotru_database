@@ -76,3 +76,19 @@ def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
     cursor.execute.assert_called_once_with(query, None)
     conn.rollback.assert_called_once()
     conn.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "branch", ["Almacén principal", "Almacen principal", "sede Almacén"]
+)
+def test_named_store_routes_to_fed_unless_j3_explicit(branch):
+    question = f"Ventas por mes de {branch} en 2026"
+    vn = object.__new__(AIVanna)
+    vn._query_cache = MagicMock()
+    vn._query_cache.get.return_value = "SELECT VentaID FROM InvVentas"
+    sql = vn.generate_sql(question)
+    assert "DocumentosCodigo = 'FED'" in sql
+    assert "COUNT(DISTINCT NumeroDocumento)" in sql
+    assert "YEAR(Fecha) = 2026" in sql
+    assert vn._is_j3system_warehouse_question("J3System " + question)
+    assert vn._is_j3system_warehouse_question("Ventas por bodega")

@@ -361,6 +361,13 @@ def is_j3system_warehouse_question(question: str) -> bool:
     has_warehouse = _has_warehouse_context(question)
     has_sale = _has_sale_context(question)
     if has_warehouse and has_sale:
+        # Named invoice branches have dedicated sales templates. Explicit
+        # J3 requests above still select warehouse details.
+        if re.search(
+            r"\b(?:almac[eé]n (?:principal|depotru|trujillo)|(?:sede|tienda|sucursal) almac[eé]n)\b",
+            lower,
+        ):
+            return False
         if "sika center" in lower or "calle 5" in lower:
             return False
         if _has_vendor_brand_context(question) and _is_branch_breakdown_question(
