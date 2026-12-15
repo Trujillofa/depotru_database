@@ -17,6 +17,7 @@ from business_analyzer.core.j3system_sales_warehouse import (
     qualified_j3_table,
     warehouse_display_name_sql,
 )
+from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
 
 # Late-bound by business_analyzer.ai.vanna after AIVanna is composed.
 AIVanna = None
@@ -638,32 +639,33 @@ ORDER BY Ventas_Totales DESC
 
     @staticmethod
     def _ensure_document_exclusion(sql: str) -> str:
-        """Guarantee exclusion filter for banco_datos queries."""
+        """Guarantee canonical exclusions via source wraps (never mangle NOT INs).
+
+        Business predicates — including subquery ``NOT IN (SELECT ...)``,
+        literal ``NOT IN ('FV')``, and ``<>`` — stay intact. Canonical codes
+        attach independently by wrapping each ``banco_datos`` table source.
+        Unsupported / unverifiable shapes raise ``DocumentExclusionError``.
+        """
         if not sql:
             return sql
 
-        canonical_filter = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
-        normalized_sql = re.sub(
-            r"DocumentosCodigo\s+NOT\s+IN\s*\([^\)]*\)",
-            canonical_filter,
-            sql,
-            flags=re.IGNORECASE,
+        from business_analyzer.ai.bi_api import (
+            DocumentExclusionError,
+            apply_canonical_document_exclusion,
+            sql_requires_document_exclusion,
+            verify_canonical_document_exclusions,
         )
 
-        lower = sql.lower()
-        normalized_lower = normalized_sql.lower()
-        if "from banco_datos" not in lower:
-            return normalized_sql
+        if not sql_requires_document_exclusion(sql):
+            return sql
 
-        if "documentoscodigo" in normalized_lower:
-            return normalized_sql
-
-        if " where " in lower:
-            return AIVanna._insert_before_tail(
-                normalized_sql, f"AND {canonical_filter}"
+        repaired = apply_canonical_document_exclusion(sql)
+        if not verify_canonical_document_exclusions(repaired):
+            raise DocumentExclusionError(
+                "La consulta toca banco_datos sin exclusiones canónicas "
+                f"verificadas ({', '.join(CANONICAL_EXCLUDED_DOCUMENT_CODES)})."
             )
-
-        return AIVanna._insert_before_tail(normalized_sql, f"WHERE {canonical_filter}")
+        return repaired
 
     @staticmethod
     def _repair_j3system_impresion_factura_sql(sql: str) -> str:

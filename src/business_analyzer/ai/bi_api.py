@@ -8,6 +8,7 @@ dedicated Vanna accessor (not the Flask request cache).
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import uuid
@@ -23,10 +24,15 @@ from business_analyzer.ai.flask_app import (
     rotacion_api_payload,
 )
 from business_analyzer.ai.recommended_reports import recommended_reports_payload
+from depotru_kernel.documents import (
+    CANONICAL_EXCLUDED_DOCUMENT_CODES,
+    excluded_document_sql_in_list,
+)
 
 logger = logging.getLogger(__name__)
 
 _ASK_ROW_CAP = 100
+_DEFAULT_ASK_QUERY_TIMEOUT_SEC = 60
 _DANGEROUS_SQL = (
     "drop ",
     "delete ",
@@ -42,6 +48,14 @@ _DANGEROUS_SQL = (
     "xp_",
     "sp_configure",
 )
+
+_BANCO_DATOS_RE = re.compile(r"\bbanco_datos\b", flags=re.IGNORECASE)
+_TSQL_DIALECT = "tsql"
+
+
+class DocumentExclusionError(ValueError):
+    """Raised when a document/sales query cannot verify canonical exclusions."""
+
 
 _vanna_lock = threading.Lock()
 _vanna_instance: Any = None
@@ -344,35 +358,482 @@ def is_read_only_sql(sql: str) -> bool:
     return lowered.startswith("select") or lowered.startswith("with")
 
 
+def sql_requires_document_exclusion(sql: str) -> bool:
+    """True when SQL touches ``banco_datos`` (document/sales fact table)."""
+    return bool(sql and _BANCO_DATOS_RE.search(str(sql)))
+
+
+def canonical_document_filter_sql() -> str:
+    """``DocumentosCodigo NOT IN (...)`` using kernel canonical codes."""
+    return f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})"
+
+
+def _tsql_not_in_generator():
+    """TSQL generator that emits ``col NOT IN (...)`` (incl. subquery form)."""
+    from sqlglot import exp
+    from sqlglot.dialects.tsql import TSQL
+
+    class _TsqlNotInGenerator(TSQL.Generator):
+        def not_sql(self, expression: exp.Not) -> str:
+            this = expression.this
+            if isinstance(this, exp.In):
+                lhs = str(self.sql(this, "this"))
+                query = this.args.get("query")
+                if query is not None:
+                    return f"{lhs} NOT IN {self.sql(query)}"
+                return f"{lhs} NOT IN ({self.expressions(this, flat=True)})"
+            return str(super().not_sql(expression))
+
+    return _TsqlNotInGenerator()
+
+
+def _render_tsql(node: Any) -> str:
+    return str(_tsql_not_in_generator().generate(node))
+
+
+def _parse_tsql(sql: str) -> Any:
+    import sqlglot
+
+    return sqlglot.parse_one(str(sql), read=_TSQL_DIALECT)
+
+
+def _is_banco_table(node: Any) -> bool:
+    from sqlglot import exp
+
+    return isinstance(node, exp.Table) and (node.name or "").lower() == "banco_datos"
+
+
+def _banco_table_nodes(tree: Any) -> list[Any]:
+    from sqlglot import exp
+
+    return [node for node in tree.find_all(exp.Table) if _is_banco_table(node)]
+
+
+def _direct_string_values(in_expr: Any) -> set[str] | None:
+    """Immediate ``IN`` list string literals, or ``None`` if any element is not.
+
+    Only top-level list elements count — nested functions, parens, or other
+    expressions are rejected even when they contain string literals inside.
+    Case-sensitive: values are taken exactly as written (no collation folding).
+    """
+    from sqlglot import exp
+
+    if in_expr.args.get("query") is not None:
+        return None
+    expressions = list(in_expr.expressions or [])
+    if not expressions:
+        return None
+    values: set[str] = set()
+    for item in expressions:
+        if not isinstance(item, exp.Literal) or not item.is_string:
+            return None
+        values.add(item.this)
+    return values
+
+
+def _sqlglot_ident_key(node: Any) -> tuple[str, bool] | None:
+    """Exact sqlglot identifier key ``(this, quoted)`` — no strip/lower/casefold.
+
+    Ownership compares identifiers as sqlglot represents them so quoting and
+    case are preserved. ``TableAlias`` unwraps to its ``Identifier``.
+    """
+    from sqlglot import exp
+
+    if node is None:
+        return None
+    if isinstance(node, exp.Identifier):
+        return (node.this, bool(node.args.get("quoted")))
+    if isinstance(node, exp.TableAlias):
+        return _sqlglot_ident_key(node.this)
+    return None
+
+
+def _banco_source_qualifier_key(table_node: Any) -> tuple[str, bool] | None:
+    """Effective alias key for this physical ``banco_datos`` source.
+
+    Explicit ``AS`` aliases win; otherwise the bare table Identifier is used.
+    """
+    alias = table_node.args.get("alias")
+    if alias is not None:
+        key = _sqlglot_ident_key(alias)
+        if key is not None:
+            return key
+    key = _sqlglot_ident_key(table_node.this)
+    if key is not None:
+        return key
+    name = getattr(table_node, "name", None)
+    if isinstance(name, str) and name:
+        return (name, False)
+    return ("banco_datos", False)
+
+
+def _documentos_column_owned_by_source(column: Any, table_node: Any) -> bool:
+    """True when ``DocumentosCodigo`` refers to ``table_node``, not an outer alias.
+
+    Qualified columns must match the source's effective alias Identifier exactly
+    (same ``this`` and ``quoted``). Unqualified columns are accepted only for
+    the single-table, join-free wrap shape the caller already requires — local
+    ownership is then unambiguous. Never trusts outer/unrelated aliases.
+    """
+    from sqlglot import exp
+
+    if not isinstance(column, exp.Column):
+        return False
+    name_node = column.this
+    if isinstance(name_node, exp.Identifier):
+        if name_node.this != "DocumentosCodigo":
+            return False
+    elif (getattr(column, "name", None) or "") != "DocumentosCodigo":
+        return False
+    qualifier_node = column.args.get("table")
+    if qualifier_node is None:
+        return True
+    expected = _banco_source_qualifier_key(table_node)
+    actual = _sqlglot_ident_key(qualifier_node)
+    return expected is not None and actual is not None and expected == actual
+
+
+def _is_safe_banco_wrap_source(node: Any) -> bool:
+    """True when ``node`` is the FROM source of a canonical exclusion wrap.
+
+    Trust only an immediate top-level ``DocumentosCodigo NOT IN (...)`` conjunct
+    that belongs to this exact physical source, whose exclusion list is entirely
+    string literals covering every canonical code. Outer / unrelated aliases,
+    nested expressions, functions, and subqueries are never trusted — financial
+    correctness fails closed.
+    """
+    from sqlglot import exp
+
+    if not _is_banco_table(node):
+        return False
+    if node.db or node.catalog:
+        return False
+    parent = node.parent
+    if not isinstance(parent, exp.From):
+        return False
+    select = parent.parent
+    if not isinstance(select, exp.Select):
+        return False
+    # Must be a derived-table wrap, not an outer WHERE-only filter (OR can leak).
+    select_parent = select.parent
+    if not isinstance(select_parent, (exp.Subquery, exp.Paren, exp.Alias)):
+        return False
+
+    exprs = select.expressions
+    if not (len(exprs) == 1 and isinstance(exprs[0], exp.Star)):
+        return False
+    if select.args.get("joins"):
+        return False
+    where = select.args.get("where")
+    if where is None:
+        return False
+
+    required = set(CANONICAL_EXCLUDED_DOCUMENT_CODES)
+
+    # Require DocumentosCodigo NOT IN (...) as a top-level AND conjunct — not
+    # buried under OR that could bypass the exclusion.
+    where_this = where.this
+    conjuncts: list[Any] = []
+
+    def _collect_and(part: Any) -> None:
+        if isinstance(part, exp.And):
+            _collect_and(part.left)
+            _collect_and(part.right)
+        else:
+            conjuncts.append(part)
+
+    _collect_and(where_this)
+
+    for conj in conjuncts:
+        if not (isinstance(conj, exp.Not) and isinstance(conj.this, exp.In)):
+            continue
+        in_expr = conj.this
+        target = in_expr.this
+        if not _documentos_column_owned_by_source(target, node):
+            continue
+        # Reject subquery form inside the wrap itself; wrap uses literals.
+        if in_expr.args.get("query") is not None:
+            continue
+        lit_codes = _direct_string_values(in_expr)
+        if lit_codes is not None and required.issubset(lit_codes):
+            return True
+    return False
+
+
+def _make_banco_exclusion_wrap(table_alias: Any | None = None) -> Any:
+    """Build a canonical exclusion derived table with a structural alias.
+
+    ``table_alias`` is an ``exp.TableAlias`` copied onto the wrap, or ``None``
+    for the default ``banco_datos`` alias. Alias text is never interpolated into
+    SQL strings (quoted / bracketed / reserved aliases would ParseError).
+    """
+    import sqlglot
+    from sqlglot import exp
+
+    codes = excluded_document_sql_in_list()
+    wrap = sqlglot.parse_one(
+        f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes})) "
+        f"AS banco_datos",
+        read=_TSQL_DIALECT,
+    )
+    if table_alias is not None:
+        wrap.set("alias", table_alias.copy())
+    else:
+        wrap.set("alias", exp.TableAlias(this=exp.to_identifier("banco_datos")))
+    return wrap
+
+
+def verify_canonical_document_exclusions(sql: str) -> bool:
+    """Return True when every ``banco_datos`` table source is wrap-filtered.
+
+    Uses a T-SQL AST (sqlglot): comments are ignored, SELECT-list
+    ``banco_datos.Column`` refs are not table sources, and each physical
+    ``banco_datos`` table must individually sit inside a canonical
+    ``(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN (...))`` wrap.
+    Database-qualified names and unparseable SQL fail closed.
+    """
+    if not sql_requires_document_exclusion(sql):
+        return True
+    try:
+        tree = _parse_tsql(sql)
+    except Exception:
+        return False
+
+    tables = _banco_table_nodes(tree)
+    if not tables:
+        # Word match without a real table source (comment / SELECT qualifier).
+        return False
+    for table in tables:
+        if table.db or table.catalog:
+            return False
+        if not _is_safe_banco_wrap_source(table):
+            return False
+    return True
+
+
+def apply_canonical_document_exclusion(sql: str) -> str:
+    """Wrap every ``banco_datos`` table source with canonical exclusions.
+
+    T-SQL AST rewrite: preserves business predicates (literal ``NOT IN``,
+    subquery ``NOT IN (SELECT ...)``, ``<>``, AND/OR trees) unchanged aside
+    from dialect-normal formatting. Comments are not treated as sources.
+    Database-qualified ``banco_datos`` refs are left untouched so verification
+    fails closed. SELECT-list ``banco_datos.Column`` refs are not wrapped.
+    Quoted / bracketed table aliases are preserved structurally via
+    ``exp.TableAlias.copy()`` — never string-interpolated.
+    """
+    if not sql or not sql_requires_document_exclusion(sql):
+        return sql
+
+    try:
+        tree = _parse_tsql(sql)
+    except Exception:
+        return str(sql)
+
+    tables = _banco_table_nodes(tree)
+    if any(table.db or table.catalog for table in tables):
+        # Unsupported shape — do not partially rewrite.
+        return str(sql)
+
+    targets = [t for t in tables if not _is_safe_banco_wrap_source(t)]
+    if not targets:
+        return str(sql)
+
+    for table in targets:
+        table.replace(_make_banco_exclusion_wrap(table.args.get("alias")))
+    return _render_tsql(tree)
+
+
+def prepare_ask_sql(sql: str, *, engine: Any = None) -> str:
+    """Apply and verify document exclusions before any ask execution.
+
+    Fail-closed: document queries without a verifiable per-source canonical
+    wrap raise ``DocumentExclusionError``. Canonical exclusions attach at the
+    table source; business predicates are never merged/rewritten into literal
+    code lists.
+    """
+    del engine  # kept for call-site compatibility; ask uses source wraps
+    text = str(sql).strip()
+    if not sql_requires_document_exclusion(text):
+        return text
+
+    repaired = apply_canonical_document_exclusion(text)
+    if not verify_canonical_document_exclusions(repaired):
+        raise DocumentExclusionError(
+            "La consulta toca banco_datos sin exclusiones canónicas "
+            f"verificadas ({', '.join(CANONICAL_EXCLUDED_DOCUMENT_CODES)})."
+        )
+    return repaired
+
+
+def ask_query_timeout_seconds() -> int:
+    """Query timeout for BI NL ask (isolated from default report DB timeout)."""
+    raw = os.getenv("BI_ASK_QUERY_TIMEOUT", str(_DEFAULT_ASK_QUERY_TIMEOUT_SEC))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = _DEFAULT_ASK_QUERY_TIMEOUT_SEC
+    return max(1, value)
+
+
+def bi_ask_readonly_enforced() -> bool:
+    """Ask path always enforces read-only SQL (not configurable)."""
+    return True
+
+
+def _find_outer_select_index(sql: str) -> Optional[int]:
+    """Index of the outermost SELECT (after CTE defs when present)."""
+    text = str(sql)
+    lower = text.lower()
+    if lower.lstrip().startswith("select"):
+        return len(text) - len(text.lstrip())
+    if not lower.lstrip().startswith("with"):
+        return None
+
+    i = 0
+    n = len(text)
+    depth = 0
+    in_str: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == in_str:
+                # SQL Server doubled quotes escape inside strings.
+                if i + 1 < n and text[i + 1] == in_str:
+                    i += 2
+                    continue
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and lower.startswith("select", i):
+            # Word boundary: previous char non-identifier.
+            prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+            end = i + 6
+            next_ok = end >= n or not (text[end].isalnum() or text[end] == "_")
+            if prev_ok and next_ok:
+                return i
+        i += 1
+    return None
+
+
+def inject_select_top(sql: str, limit: int) -> str:
+    """Inject/replace TOP on the outermost SELECT (MSSQL-safe with DISTINCT/CTE).
+
+    Preserves an existing outer TOP when it is already at or below the
+    configured cap: ``effective = min(requested_top, cap)``. Larger TOP
+    values (and missing TOP) are clamped to ``cap``.
+    """
+    cap = max(1, int(limit))
+    text = str(sql).strip()
+    outer = _find_outer_select_index(text)
+    if outer is None:
+        return text
+
+    head = text[:outer]
+    rest = text[outer:]
+    existing_top: Optional[int] = None
+    top_match = re.match(
+        r"(?is)^select(\s+distinct)?\s+top\s*\(?\s*(\d+)\s*\)?\s*",
+        rest,
+    )
+    if top_match:
+        existing_top = int(top_match.group(2))
+    effective = min(existing_top, cap) if existing_top is not None else cap
+    # Strip any existing TOP n / TOP (n) so CTEs and large TOP cannot bypass cap.
+    rest = re.sub(
+        r"(?is)^select(\s+distinct)?\s+top\s*\(?\s*\d+\s*\)?\s*",
+        lambda m: f"SELECT{m.group(1) or ''} ",
+        rest,
+        count=1,
+    )
+    if re.match(r"(?is)^select\s+distinct\b", rest):
+        rest = re.sub(
+            r"(?is)^select\s+distinct\b",
+            f"SELECT DISTINCT TOP {effective}",
+            rest,
+            count=1,
+        )
+    elif re.match(r"(?is)^select\b", rest):
+        rest = re.sub(r"(?is)^select\b", f"SELECT TOP {effective}", rest, count=1)
+    return head + rest
+
+
+def _run_ask_sql(engine: Any, sql: str) -> Any:
+    """Execute ask SQL via Database.execute_readonly_query only (no run_sql)."""
+    if not is_read_only_sql(sql):
+        raise PermissionError("BI ask only allows SELECT/WITH statements.")
+
+    timeout = ask_query_timeout_seconds()
+    db = getattr(engine, "db", None) or getattr(engine, "_db", None)
+    if db is None or not hasattr(db, "execute_readonly_query"):
+        raise RuntimeError(
+            "BI ask requires Database.execute_readonly_query on the Vanna "
+            "engine (engine.db); unrestricted run_sql fallback is disabled."
+        )
+
+    rows = db.execute_readonly_query(sql, timeout=timeout)
+    try:
+        import pandas as pd
+
+        return pd.DataFrame(rows or [])
+    except Exception:  # noqa: BLE001
+        return rows
+
+
+def _attach_database_to_vanna(vn: Any, db: Any) -> None:
+    """Wire the shared Database onto a Vanna engine for the BI ask path."""
+    if db is None:
+        raise RuntimeError("BI ask: get_database() returned None")
+    if not hasattr(db, "execute_readonly_query"):
+        raise RuntimeError(
+            "BI ask: Database missing execute_readonly_query; "
+            "cannot enforce read-only execution"
+        )
+    vn.db = db
+    vn._db = db
+    # Keep project run_sql bound for non-ask callers; ask never uses it.
+    if hasattr(vn, "_ensure_project_run_sql"):
+        vn._ensure_project_run_sql()
+    elif not getattr(vn, "run_sql_is_set", False):
+
+        def _run(sql: str, **_kwargs: Any) -> Any:
+            return db.execute_query(sql)
+
+        vn.run_sql = _run
+        vn.run_sql_is_set = True
+
+
 def _get_vanna() -> Any:
     global _vanna_instance
     with _vanna_lock:
         if _vanna_instance is not None:
             return _vanna_instance
         if _vanna_factory is not None:
+            # Test/prod hook: factory must attach engine.db with
+            # execute_readonly_query (ask refuses unrestricted run_sql).
             _vanna_instance = _vanna_factory()
             return _vanna_instance
         # Lazy import of the live EnhancedAIVanna entry (heavy).
         from vanna_grok import EnhancedAIVanna
 
         vn = EnhancedAIVanna()
-        # Connect + train are owned by vanna_grok.main; for BFF we only need
-        # generate_sql + run_sql when the process already has DB env.
-        try:
-            from business_analyzer.core.db_factory import get_database
+        # Connect + train are owned by vanna_grok.main; for BFF ask we wire
+        # Database explicitly so _run_ask_sql can require read-only execution.
+        from business_analyzer.core.db_factory import get_database
 
-            db = get_database(reuse=True)
-            if hasattr(vn, "_ensure_project_run_sql"):
-                vn._ensure_project_run_sql()
-            elif not getattr(vn, "run_sql_is_set", False):
-
-                def _run(sql: str, **_kwargs: Any) -> Any:
-                    return db.execute_query(sql)
-
-                vn.run_sql = _run
-                vn.run_sql_is_set = True
-        except Exception:  # noqa: BLE001
-            logger.exception("bi ask: could not wire Database into Vanna")
+        _attach_database_to_vanna(vn, get_database(reuse=True))
         _vanna_instance = vn
         return _vanna_instance
 
@@ -478,12 +939,19 @@ def ask_nl(
             "row_count": 0,
         }
 
-    if hasattr(engine, "_ensure_document_exclusion"):
-        try:
-            sql = engine._ensure_document_exclusion(sql)
-        except Exception:  # noqa: BLE001
-            logger.exception("bi ask document exclusion failed")
+    try:
+        sql = prepare_ask_sql(sql, engine=engine)
+    except DocumentExclusionError as exc:
+        logger.warning("bi ask document exclusion rejected: %s", exc)
+        return {
+            "type": "error",
+            "id": ask_id,
+            "error": str(exc),
+            "ok": False,
+            "sql": sql,
+        }
 
+    # Mandatory app-level read-only gate (cannot be disabled via env/config).
     if not is_read_only_sql(sql):
         return {
             "type": "error",
@@ -496,12 +964,10 @@ def ask_nl(
             "sql": sql,
         }
 
+    sql = inject_select_top(sql, row_limit)
+
     try:
-        if hasattr(engine, "_ensure_project_run_sql"):
-            engine._ensure_project_run_sql()
-        df = engine.run_sql(sql=sql)
-    except TypeError:
-        df = engine.run_sql(sql)
+        df = _run_ask_sql(engine, sql)
     except Exception as exc:  # noqa: BLE001
         logger.exception("bi ask run_sql failed")
         return {

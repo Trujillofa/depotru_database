@@ -495,6 +495,130 @@ class Database:
             raise QueryError(f"Query failed: {last_error}") from last_error
         raise ConnectionError("Not connected. Call connect() first.")
 
+    def _open_ephemeral_connection(self, *, timeout: int, readonly: bool = False):
+        """Open a short-lived connection with an explicit query timeout.
+
+        Does not mutate global ``Config.DB_TIMEOUT``. When ``readonly`` is set and
+        pyodbc is used, adds ``ApplicationIntent=ReadOnly`` so the driver/session
+        refuses write intent on capable servers.
+        """
+        details = self._get_connection_details()
+        host, port, db = (
+            details.get("Host"),
+            details.get("Port"),
+            details.get("Database", Config.DB_NAME),
+        )
+        user, password = details.get("UserName"), details.get("Password")
+        query_timeout = max(1, int(timeout))
+
+        if PYMSSQL_AVAILABLE:
+            return pymssql.connect(
+                server=host,
+                user=user,
+                password=password,
+                database=db,
+                port=str(port) if port else "1433",
+                login_timeout=Config.DB_LOGIN_TIMEOUT,
+                timeout=query_timeout,
+                tds_version=Config.DB_TDS_VERSION,
+            )
+        if PYODBC_AVAILABLE:
+            pyodbc.pooling = False
+            intent = "ApplicationIntent=ReadOnly;" if readonly else ""
+            connection_string = (
+                "DRIVER={ODBC Driver 17 for SQL Server};"
+                f"SERVER={host},{port};"
+                f"DATABASE={db};"
+                f"UID={user};"
+                f"PWD={password};"
+                f"TrustServerCertificate=yes;"
+                f"Encrypt=yes;"
+                f"Connection Timeout={Config.DB_LOGIN_TIMEOUT};"
+                f"Query Timeout={query_timeout};"
+                f"{intent}"
+            )
+            return pyodbc.connect(connection_string, autocommit=False)
+        raise ConnectionError("No database driver available")
+
+    def execute_readonly_query(
+        self,
+        query: str,
+        params: Optional[tuple] = None,
+        *,
+        timeout: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Run a SELECT/WITH on an ephemeral read-intent connection and roll back.
+
+        Blocks DML/DDL at the application layer, opens a connection with
+        per-call timeout (and ApplicationIntent=ReadOnly for ODBC), fetches
+        rows, then always rolls back so accidental writes cannot commit.
+        """
+        text = (query or "").strip()
+        lowered = text.lower()
+        dangerous = (
+            "drop ",
+            "delete ",
+            "update ",
+            "insert ",
+            "alter ",
+            "create ",
+            "truncate ",
+            "grant ",
+            "revoke ",
+            "exec ",
+            "execute ",
+            "xp_",
+            "sp_configure",
+        )
+        if any(token in lowered for token in dangerous):
+            raise QueryError("Read-only query rejected: dangerous SQL token")
+        stripped = text.rstrip(";").strip()
+        if ";" in stripped:
+            raise QueryError("Read-only query rejected: stacked statements")
+        if not (lowered.startswith("select") or lowered.startswith("with")):
+            raise QueryError("Read-only query rejected: not SELECT/WITH")
+
+        query_timeout = int(timeout) if timeout is not None else int(Config.DB_TIMEOUT)
+        conn = self._open_ephemeral_connection(timeout=query_timeout, readonly=True)
+        try:
+            cursor_method = getattr(conn, "cursor")
+            cursor = (
+                cursor_method(as_dict=True) if PYMSSQL_AVAILABLE else cursor_method()
+            )
+            try:
+                # Explicit transaction so any write attempt is rolled back below.
+                if not PYMSSQL_AVAILABLE:
+                    cursor.execute("BEGIN TRANSACTION")
+                cursor.execute(query, params)
+                if PYMSSQL_AVAILABLE:
+                    results = list(cursor)
+                else:
+                    results = [
+                        dict(zip([d[0] for d in cursor.description], row))
+                        for row in cursor.fetchall()
+                    ]
+                return results
+            finally:
+                try:
+                    cursor.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+        except QueryError:
+            raise
+        except Exception as e:
+            if self._suppress_error_details:
+                raise QueryError("Query failed") from None
+            raise QueryError(f"Query failed: {e}") from e
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def fetch_data(
         self,
         table: Optional[str] = None,

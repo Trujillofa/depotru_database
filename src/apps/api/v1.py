@@ -80,7 +80,7 @@ def require_scoped_api_key(
 def require_bi_internal(
     audience: Audience = Depends(require_scoped_api_key),
 ) -> Audience:
-    """BI report/NL routes require ``BI_INTERNAL`` (sales/admin/service/agent)."""
+    """BI report/NL routes require ``BI_INTERNAL`` (bi/admin/service/agent)."""
     if not audience_may_use(audience, ToolScope.BI_INTERNAL):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

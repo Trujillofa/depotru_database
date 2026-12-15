@@ -208,8 +208,9 @@ class Settings(BaseSettings):
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-v4-flash"
     PORT: int = 8084
-    # nosec B104: Binding to 0.0.0.0 is intentional for the web server
-    HOST: str = "0.0.0.0"  # nosec B104
+    HOST: str = (
+        "127.0.0.1"  # loopback-only; Tailscale proxies :8085 → :8084  # nosec B104
+    )
     ENABLE_AI_INSIGHTS: bool = True
     INSIGHTS_MAX_ROWS: int = 15
     MAX_DISPLAY_ROWS: int = 100
@@ -549,7 +550,8 @@ def hydrate_ai_config() -> None:
     # Fail-fast on missing production DB, same as historical ai/base.py Config.
     Config._DB_SETTINGS = resolve_database_settings()
     Config.PORT = int(os.getenv("PORT", "8084"))
-    Config.HOST = os.getenv("HOST", "0.0.0.0")  # nosec B104
+    # Default loopback-only (BI-02). Override with HOST=0.0.0.0 only if needed.
+    Config.HOST = os.getenv("HOST", "127.0.0.1")
     Config.ENABLE_AI_INSIGHTS = (
         os.getenv("ENABLE_AI_INSIGHTS", "true").lower() == "true"
     )

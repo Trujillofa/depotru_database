@@ -120,7 +120,7 @@ def test_settings_defaults_without_env(isolated_config_env):
     assert settings.DEEPSEEK_BASE_URL == "https://api.deepseek.com"
     assert settings.DEEPSEEK_MODEL == "deepseek-v4-flash"
     assert settings.PORT == 8084
-    assert settings.HOST == "0.0.0.0"
+    assert settings.HOST == "127.0.0.1"
     assert settings.ENABLE_AI_INSIGHTS is True
     assert settings.INSIGHTS_MAX_ROWS == 15
     assert settings.MAX_DISPLAY_ROWS == 100

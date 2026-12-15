@@ -43,8 +43,9 @@ def _fresh_registry():
 
 
 @pytest.mark.unit
-def test_bi_tools_registered_for_sales_not_public():
+def test_bi_tools_registered_for_bi_and_sales_not_public():
     reg = get_default_registry()
+    bi = {t["name"] for t in reg.list_tools(audience=Audience.BI)}
     sales = {t["name"] for t in reg.list_tools(audience=Audience.SALES)}
     public = {t["name"] for t in reg.list_tools(audience=Audience.PUBLIC)}
     for name in (
@@ -53,7 +54,8 @@ def test_bi_tools_registered_for_sales_not_public():
         "bi.customer_orders",
         "bi.order_lookup",
     ):
-        assert name in sales
+        assert name in bi
+        assert name in sales  # transitional until Inbox BI key is deployed
         assert name not in public
         assert reg.get(name).scope == ToolScope.BI_INTERNAL
 
@@ -88,7 +90,7 @@ def test_customer_last_price_ok():
         ]
     )
     out = customer_last_price(
-        ToolContext(audience=Audience.SALES),
+        ToolContext(audience=Audience.BI),
         {"terceros_id": 7710, "sku": "0020090002"},
         db_factory=lambda: db,
     )
@@ -103,7 +105,7 @@ def test_customer_last_price_ok():
 @pytest.mark.unit
 def test_customer_last_price_requires_product():
     out = customer_last_price(
-        ToolContext(audience=Audience.SALES),
+        ToolContext(audience=Audience.BI),
         {"terceros_id": 7710},
         db_factory=lambda: FakeDb([]),
     )
@@ -128,7 +130,7 @@ def test_customer_ar_summary_wraps_cartera(monkeypatch):
 
     monkeypatch.setenv("B2B_ERP_MODE", "j3")
     out = customer_ar_summary(
-        ToolContext(audience=Audience.SALES),
+        ToolContext(audience=Audience.BI),
         {"terceros_id": "11460"},
         erp=FakeErp(),
     )
@@ -157,7 +159,7 @@ def test_customer_orders_groups_documents():
         ]
     )
     out = customer_orders(
-        ToolContext(audience=Audience.SALES),
+        ToolContext(audience=Audience.BI),
         {"terceros_id": 7710, "limit": 10},
         db_factory=lambda: db,
     )
@@ -188,7 +190,7 @@ def test_order_lookup_parses_documento():
         ]
     )
     out = order_lookup(
-        ToolContext(audience=Audience.SALES),
+        ToolContext(audience=Audience.BI),
         {"terceros_id": 7710, "documento": "FED-77"},
         db_factory=lambda: db,
     )
@@ -215,7 +217,7 @@ def test_sales_registry_call_order_lookup():
         out = reg.call(
             "bi.order_lookup",
             {"terceros_id": 1, "documento": "FED-1"},
-            context=ToolContext(audience=Audience.SALES),
+            context=ToolContext(audience=Audience.BI),
         )
         assert out["ok"] is True
         assert out["found"] is False
