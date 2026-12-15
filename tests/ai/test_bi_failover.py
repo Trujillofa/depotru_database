@@ -83,7 +83,11 @@ def test_outage_uses_local_without_cloud_credentials(router, error, caplog):
         assert router.generate(PROMPT, 0) == "SELECT 2"
         assert router.generate(PROMPT, 0) == "SELECT 2"
         assert call.call_count == 1
-        factory.assert_called_once_with(trust_env=False, follow_redirects=False)
+        assert factory.call_count == 2
+        assert all(
+            c.kwargs == {"trust_env": False, "follow_redirects": False}
+            for c in factory.call_args_list
+        )
         assert session.post.call_args.args == ("http://127.0.0.1:11434/api/chat",)
         assert "headers" not in session.post.call_args.kwargs
     assert "private-test-question" not in caplog.text
