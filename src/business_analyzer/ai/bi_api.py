@@ -409,8 +409,36 @@ def _banco_table_nodes(tree: Any) -> list[Any]:
     return [node for node in tree.find_all(exp.Table) if _is_banco_table(node)]
 
 
+def _direct_string_values(in_expr: Any) -> set[str] | None:
+    """Immediate ``IN`` list string literals, or ``None`` if any element is not.
+
+    Only top-level list elements count — nested functions, parens, or other
+    expressions are rejected even when they contain string literals inside.
+    Case-sensitive: values are taken exactly as written (no collation folding).
+    """
+    from sqlglot import exp
+
+    if in_expr.args.get("query") is not None:
+        return None
+    expressions = list(in_expr.expressions or [])
+    if not expressions:
+        return None
+    values: set[str] = set()
+    for item in expressions:
+        if not isinstance(item, exp.Literal) or not item.is_string:
+            return None
+        values.add(item.this)
+    return values
+
+
 def _is_safe_banco_wrap_source(node: Any) -> bool:
-    """True when ``node`` is the FROM source of a canonical exclusion wrap."""
+    """True when ``node`` is the FROM source of a canonical exclusion wrap.
+
+    Trust only an immediate top-level ``DocumentosCodigo NOT IN (...)`` conjunct
+    whose exclusion list is entirely string literals covering every canonical
+    code. Nested expressions (functions, parens, subqueries) are never trusted
+    via recursive literal search — financial correctness fails closed.
+    """
     from sqlglot import exp
 
     if not _is_banco_table(node):
@@ -437,53 +465,62 @@ def _is_safe_banco_wrap_source(node: Any) -> bool:
     if where is None:
         return False
 
-    required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
-    found = {lit.this.upper() for lit in where.find_all(exp.Literal) if lit.is_string}
-    if not required.issubset(found):
-        return False
+    required = set(CANONICAL_EXCLUDED_DOCUMENT_CODES)
 
-    # Require DocumentosCodigo NOT IN (...) as a top-level conjunct — not
+    # Require DocumentosCodigo NOT IN (...) as a top-level AND conjunct — not
     # buried under OR that could bypass the exclusion.
     where_this = where.this
     conjuncts: list[Any] = []
 
-    def _collect_and(node: Any) -> None:
-        if isinstance(node, exp.And):
-            _collect_and(node.left)
-            _collect_and(node.right)
+    def _collect_and(part: Any) -> None:
+        if isinstance(part, exp.And):
+            _collect_and(part.left)
+            _collect_and(part.right)
         else:
-            conjuncts.append(node)
+            conjuncts.append(part)
 
     _collect_and(where_this)
 
     for conj in conjuncts:
-        node = conj
-        if isinstance(node, exp.Not) and isinstance(node.this, exp.In):
-            target = node.this.this
-            name = (getattr(target, "name", None) or "").lower()
-            if name == "documentoscodigo":
-                # Reject subquery form inside the wrap itself; wrap uses literals.
-                if node.this.args.get("query") is not None:
-                    continue
-                lit_codes = {
-                    lit.this.upper()
-                    for lit in node.this.find_all(exp.Literal)
-                    if lit.is_string
-                }
-                if required.issubset(lit_codes):
-                    return True
+        if not (isinstance(conj, exp.Not) and isinstance(conj.this, exp.In)):
+            continue
+        in_expr = conj.this
+        target = in_expr.this
+        if not isinstance(target, exp.Column):
+            continue
+        name = (getattr(target, "name", None) or "").lower()
+        if name != "documentoscodigo":
+            continue
+        # Reject subquery form inside the wrap itself; wrap uses literals.
+        if in_expr.args.get("query") is not None:
+            continue
+        lit_codes = _direct_string_values(in_expr)
+        if lit_codes is not None and required.issubset(lit_codes):
+            return True
     return False
 
 
-def _make_banco_exclusion_wrap(alias: str) -> Any:
+def _make_banco_exclusion_wrap(table_alias: Any | None = None) -> Any:
+    """Build a canonical exclusion derived table with a structural alias.
+
+    ``table_alias`` is an ``exp.TableAlias`` copied onto the wrap, or ``None``
+    for the default ``banco_datos`` alias. Alias text is never interpolated into
+    SQL strings (quoted / bracketed / reserved aliases would ParseError).
+    """
     import sqlglot
+    from sqlglot import exp
 
     codes = excluded_document_sql_in_list()
-    return sqlglot.parse_one(
+    wrap = sqlglot.parse_one(
         f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes})) "
-        f"AS {alias}",
+        f"AS banco_datos",
         read=_TSQL_DIALECT,
     )
+    if table_alias is not None:
+        wrap.set("alias", table_alias.copy())
+    else:
+        wrap.set("alias", exp.TableAlias(this=exp.to_identifier("banco_datos")))
+    return wrap
 
 
 def verify_canonical_document_exclusions(sql: str) -> bool:
@@ -522,6 +559,8 @@ def apply_canonical_document_exclusion(sql: str) -> str:
     from dialect-normal formatting. Comments are not treated as sources.
     Database-qualified ``banco_datos`` refs are left untouched so verification
     fails closed. SELECT-list ``banco_datos.Column`` refs are not wrapped.
+    Quoted / bracketed table aliases are preserved structurally via
+    ``exp.TableAlias.copy()`` — never string-interpolated.
     """
     if not sql or not sql_requires_document_exclusion(sql):
         return sql
@@ -541,8 +580,7 @@ def apply_canonical_document_exclusion(sql: str) -> str:
         return str(sql)
 
     for table in targets:
-        alias = table.alias or "banco_datos"
-        table.replace(_make_banco_exclusion_wrap(alias))
+        table.replace(_make_banco_exclusion_wrap(table.args.get("alias")))
     return _render_tsql(tree)
 
 

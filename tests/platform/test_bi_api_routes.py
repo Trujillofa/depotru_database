@@ -712,6 +712,225 @@ def test_select_list_banco_column_not_rewritten_as_table():
 
 
 @pytest.mark.unit
+def test_canonical_literal_verification_direct_and_business_ok():
+    """Five direct literals (alone or with business AND) are source-safe."""
+    from business_analyzer.ai import bi_api
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    codes = excluded_document_sql_in_list()
+    five = (
+        f"SELECT DocumentosCodigo, TotalMasIva FROM "
+        f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes})) AS b"
+    )
+    five_biz = (
+        f"SELECT DocumentosCodigo, TotalMasIva FROM "
+        f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes}) "
+        f"AND ano = 2026) AS b"
+    )
+    for sql in (five, five_biz):
+        assert bi_api.verify_canonical_document_exclusions(sql) is True
+        prepared = bi_api.prepare_ask_sql(sql)
+        assert bi_api.verify_canonical_document_exclusions(prepared) is True
+        rows = _simulate_wrapped_banco_rows(prepared, _SYNTH_BANCO)
+        codes_out = set(rows["DocumentosCodigo"].astype(str).str.upper())
+        assert "XY" not in codes_out
+        assert "FE" in codes_out
+
+
+@pytest.mark.unit
+def test_canonical_literal_verification_rejects_untrusted_shapes():
+    """Missing codes, functions, nested exprs, OR, lowercase → not source-safe."""
+    from business_analyzer.ai import bi_api
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    codes = excluded_document_sql_in_list()
+    cases = {
+        "missing": (
+            "SELECT * FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo "
+            "NOT IN ('XY','AS','TS','YX')) AS b"
+        ),
+        "function": (
+            "SELECT * FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo "
+            "NOT IN (UPPER('XY'),'AS','TS','YX','ISC')) AS b"
+        ),
+        "nested": (
+            "SELECT * FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo "
+            "NOT IN (('XY'),'AS','TS','YX','ISC')) AS b"
+        ),
+        "or_under": (
+            f"SELECT * FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo "
+            f"NOT IN ({codes}) OR 1=1) AS b"
+        ),
+        "lowercase": (
+            "SELECT * FROM (SELECT * FROM banco_datos WHERE DocumentosCodigo "
+            "NOT IN ('xy','as','ts','yx','isc')) AS b"
+        ),
+    }
+    for name, raw in cases.items():
+        assert bi_api.verify_canonical_document_exclusions(raw) is False, name
+        prepared = bi_api.prepare_ask_sql(raw)
+        assert bi_api.verify_canonical_document_exclusions(prepared) is True, name
+        # Business / untrusted predicate text preserved; independent wrap added.
+        assert "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN" in prepared
+        for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+            assert f"'{code}'" in prepared
+        rows = _simulate_wrapped_banco_rows(prepared, _SYNTH_BANCO)
+        codes_out = set(rows["DocumentosCodigo"].astype(str).str.upper())
+        assert "XY" not in codes_out, name
+        assert "FE" in codes_out, name
+
+
+@pytest.mark.unit
+def test_subquery_exclusion_plus_independent_canonical_on_rows():
+    """Dynamic subquery NOT IN stays; independent canonical wrap excludes XY."""
+    from business_analyzer.ai import bi_api
+
+    raw = (
+        "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+        "WHERE DocumentosCodigo NOT IN (SELECT code FROM excluded_business)"
+    )
+    prepared = bi_api.prepare_ask_sql(raw)
+    assert re.search(
+        r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*SELECT\b",
+        prepared,
+        flags=re.IGNORECASE,
+    )
+    assert bi_api.verify_canonical_document_exclusions(prepared) is True
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        conn.execute("CREATE TABLE excluded_business (code TEXT)")
+        conn.execute("INSERT INTO excluded_business VALUES ('FV')")
+        conn.commit()
+        codes = _exec_sql_codes(conn, prepared)
+    finally:
+        conn.close()
+    assert "FV" not in codes
+    assert "XY" not in codes
+    assert "FE" in codes
+
+
+@pytest.mark.unit
+def test_already_wrapped_no_extra_wrap_and_repair_idempotent():
+    from business_analyzer.ai import bi_api
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    codes = excluded_document_sql_in_list()
+    wrapped = (
+        f"SELECT DocumentosCodigo FROM "
+        f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes})) AS b"
+    )
+    once = bi_api.apply_canonical_document_exclusion(wrapped)
+    twice = bi_api.apply_canonical_document_exclusion(once)
+    assert once == twice == wrapped or (
+        bi_api.verify_canonical_document_exclusions(once)
+        and once == twice
+        and once.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN") == 1
+    )
+    prepared = bi_api.prepare_ask_sql(wrapped)
+    assert (
+        prepared.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN") == 1
+    )
+
+
+@pytest.mark.unit
+def test_quoted_table_aliases_preserved_structurally():
+    """Bracketed / quoted / reserved aliases must survive wrap without ParseError."""
+    from business_analyzer.ai import bi_api
+
+    samples = [
+        (
+            "SELECT [Sales data].DocumentosCodigo AS DocumentosCodigo, "
+            "[Sales data].TotalMasIva AS TotalMasIva "
+            "FROM banco_datos AS [Sales data] WHERE [Sales data].ano = 2026",
+            "Sales data",
+        ),
+        (
+            "SELECT [Order].DocumentosCodigo AS DocumentosCodigo, "
+            "[Order].TotalMasIva AS TotalMasIva "
+            "FROM banco_datos AS [Order] WHERE [Order].ano = 2026",
+            "Order",
+        ),
+        (
+            "SELECT [Ventas año].DocumentosCodigo AS DocumentosCodigo, "
+            "[Ventas año].TotalMasIva AS TotalMasIva "
+            "FROM banco_datos AS [Ventas año] WHERE [Ventas año].ano = 2026",
+            "Ventas año",
+        ),
+        (
+            'SELECT "Sales data".DocumentosCodigo AS DocumentosCodigo, '
+            '"Sales data".TotalMasIva AS TotalMasIva '
+            'FROM banco_datos AS "Sales data" WHERE "Sales data".ano = 2026',
+            "Sales data",
+        ),
+        (
+            "SELECT b.DocumentosCodigo AS DocumentosCodigo, b.TotalMasIva AS TotalMasIva "
+            "FROM banco_datos AS b WHERE b.ano = 2026",
+            "b",
+        ),
+        (
+            "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos WHERE ano = 2026",
+            "banco_datos",
+        ),
+    ]
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        for raw, alias in samples:
+            prepared = bi_api.prepare_ask_sql(raw)
+            assert bi_api.verify_canonical_document_exclusions(prepared)
+            # Reparse T-SQL and confirm alias survives structurally.
+            tree = bi_api._parse_tsql(prepared)
+            rendered = bi_api._render_tsql(tree)
+            assert bi_api.verify_canonical_document_exclusions(rendered)
+            assert alias in prepared or f'"{alias}"' in prepared
+            for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+                assert f"'{code}'" in prepared
+
+            again = bi_api.apply_canonical_document_exclusion(prepared)
+            assert bi_api.verify_canonical_document_exclusions(again)
+            assert again.count(
+                "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+            ) == prepared.count(
+                "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+            )
+
+            codes = _exec_sql_codes(conn, prepared)
+            assert "XY" not in codes
+            assert "FE" in codes
+    finally:
+        conn.close()
+
+    join_raw = (
+        "SELECT [Sales data].DocumentosCodigo AS DocumentosCodigo, "
+        "[Order].TotalMasIva AS TotalMasIva "
+        "FROM banco_datos AS [Sales data] "
+        "JOIN banco_datos AS [Order] "
+        "ON [Sales data].ArticulosCodigo = [Order].ArticulosCodigo "
+        "WHERE [Sales data].ano = 2026"
+    )
+    join_prepared = bi_api.prepare_ask_sql(join_raw)
+    assert bi_api.verify_canonical_document_exclusions(join_prepared)
+    assert (
+        join_prepared.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN")
+        == 2
+    )
+    bi_api._parse_tsql(join_prepared)  # reparse T-SQL
+    again_join = bi_api.apply_canonical_document_exclusion(join_prepared)
+    assert (
+        again_join.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN") == 2
+    )
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        codes = _exec_sql_codes(conn, join_prepared)
+    finally:
+        conn.close()
+    assert "XY" not in codes
+    assert "FE" in codes
+
+
+@pytest.mark.unit
 def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     from business_analyzer.ai import bi_api
 
