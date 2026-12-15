@@ -17,10 +17,7 @@ from business_analyzer.core.j3system_sales_warehouse import (
     qualified_j3_table,
     warehouse_display_name_sql,
 )
-from depotru_kernel.documents import (
-    CANONICAL_EXCLUDED_DOCUMENT_CODES,
-    excluded_document_sql_in_list,
-)
+from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
 
 # Late-bound by business_analyzer.ai.vanna after AIVanna is composed.
 AIVanna = None
@@ -642,65 +639,33 @@ ORDER BY Ventas_Totales DESC
 
     @staticmethod
     def _ensure_document_exclusion(sql: str) -> str:
-        """Guarantee canonical exclusions without wiping business filters.
+        """Guarantee canonical exclusions via source wraps (never mangle NOT INs).
 
-        Merges XY/AS/TS/YX/ISC into existing ``DocumentosCodigo NOT IN (...)``
-        lists (e.g. keeps ``FV``) and adds a canonical ``NOT IN`` when the
-        query only has ``<>`` / ``!=`` style exclusions.
+        Business predicates — including subquery ``NOT IN (SELECT ...)``,
+        literal ``NOT IN ('FV')``, and ``<>`` — stay intact. Canonical codes
+        attach independently by wrapping each ``banco_datos`` table source.
+        Unsupported / unverifiable shapes raise ``DocumentExclusionError``.
         """
         if not sql:
             return sql
 
-        not_in_re = re.compile(
-            r"(?P<col>(?:[\w\[\]\"]+\.)?DocumentosCodigo)\s+NOT\s+IN\s*"
-            r"\((?P<inner>[^)]*)\)",
-            flags=re.IGNORECASE,
+        from business_analyzer.ai.bi_api import (
+            DocumentExclusionError,
+            apply_canonical_document_exclusion,
+            sql_requires_document_exclusion,
+            verify_canonical_document_exclusions,
         )
-        required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
 
-        def _merge_not_in(match: re.Match[str]) -> str:
-            merged: list[str] = []
-            seen: set[str] = set()
-            for part in match.group("inner").split(","):
-                code = part.strip().strip("'\"").upper()
-                if code and code not in seen:
-                    seen.add(code)
-                    merged.append(code)
-            for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
-                cu = code.upper()
-                if cu not in seen:
-                    seen.add(cu)
-                    merged.append(cu)
-            rendered = ", ".join(f"'{c}'" for c in merged)
-            return f"{match.group('col')} NOT IN ({rendered})"
+        if not sql_requires_document_exclusion(sql):
+            return sql
 
-        normalized_sql = not_in_re.sub(_merge_not_in, sql)
-
-        if not re.search(r"\bbanco_datos\b", sql, flags=re.IGNORECASE):
-            return normalized_sql
-
-        def _has_full_canonical(text: str) -> bool:
-            for match in not_in_re.finditer(text):
-                found = {
-                    p.strip().strip("'\"").upper()
-                    for p in match.group("inner").split(",")
-                    if p.strip().strip("'\"")
-                }
-                if required.issubset(found):
-                    return True
-            return False
-
-        if _has_full_canonical(normalized_sql):
-            return normalized_sql
-
-        canonical_filter = (
-            f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})"
-        )
-        if re.search(r"\bwhere\b", normalized_sql, flags=re.IGNORECASE):
-            return AIVanna._insert_before_tail(
-                normalized_sql, f"AND {canonical_filter}"
+        repaired = apply_canonical_document_exclusion(sql)
+        if not verify_canonical_document_exclusions(repaired):
+            raise DocumentExclusionError(
+                "La consulta toca banco_datos sin exclusiones canónicas "
+                f"verificadas ({', '.join(CANONICAL_EXCLUDED_DOCUMENT_CODES)})."
             )
-        return AIVanna._insert_before_tail(normalized_sql, f"WHERE {canonical_filter}")
+        return repaired
 
     @staticmethod
     def _repair_j3system_impresion_factura_sql(sql: str) -> str:

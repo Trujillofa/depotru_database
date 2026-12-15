@@ -65,8 +65,26 @@ def _insert_before_tail(sql: str, fragment: str) -> str:
     return f"{head} {fragment}{tail}"
 
 
+def _is_literal_document_code_list(inner: str) -> bool:
+    """True when NOT IN (...) holds only quoted literal codes (not a subquery)."""
+    text = (inner or "").strip()
+    if not text or re.search(r"\bselect\b", text, flags=re.IGNORECASE):
+        return False
+    return bool(
+        re.fullmatch(
+            r"(?:\s*'[^']*'\s*,)*\s*'[^']*'\s*",
+            text,
+        )
+    )
+
+
 def _ensure_document_exclusion(sql: str) -> str:
-    """Ensure canonical exclusions without wiping other DocumentosCodigo filters."""
+    """Ensure canonical exclusions without wiping other DocumentosCodigo filters.
+
+    Literal ``NOT IN ('FV', ...)`` lists may gain missing canonical codes.
+    Subquery ``NOT IN (SELECT ...)`` predicates are left completely unchanged;
+    canonical codes are added as an independent AND/WHERE filter instead.
+    """
     if not sql:
         return sql
 
@@ -78,9 +96,13 @@ def _ensure_document_exclusion(sql: str) -> str:
     required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
 
     def _merge_not_in(match: re.Match) -> str:
+        inner = match.group("inner")
+        # Never rewrite subquery / non-literal business exclusions into quotes.
+        if not _is_literal_document_code_list(inner):
+            return str(match.group(0))
         merged: list[str] = []
         seen: set[str] = set()
-        for part in match.group("inner").split(","):
+        for part in inner.split(","):
             code = part.strip().strip("'\"").upper()
             if code and code not in seen:
                 seen.add(code)
@@ -100,9 +122,12 @@ def _ensure_document_exclusion(sql: str) -> str:
 
     def _has_full_canonical(text: str) -> bool:
         for match in not_in_re.finditer(text):
+            inner = match.group("inner")
+            if not _is_literal_document_code_list(inner):
+                continue
             found = {
                 p.strip().strip("'\"").upper()
-                for p in match.group("inner").split(",")
+                for p in inner.split(",")
                 if p.strip().strip("'\"")
             }
             if required.issubset(found):

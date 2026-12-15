@@ -47,14 +47,20 @@ def _simulate_wrapped_banco_rows(
     ].copy()
 
     # Preserve business NOT IN / <> filters that were not clobbered.
+    # Accept both ``NOT IN (...)`` and sqlglot ``NOT col IN (...)``.
     for match in re.finditer(
-        r"DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)",
+        r"(?:DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)|"
+        r"NOT\s+DocumentosCodigo\s+IN\s*\(([^)]*)\))",
         prepared_sql,
         flags=re.IGNORECASE,
     ):
+        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        if re.search(r"\bselect\b", inner or "", flags=re.IGNORECASE):
+            # Subquery business exclusion — handled by dedicated exec tests.
+            continue
         codes = {
             p.strip().strip("'\"").upper()
-            for p in match.group(1).split(",")
+            for p in (inner or "").split(",")
             if p.strip().strip("'\"")
         }
         # Skip the canonical wrap list itself (already applied at source).
@@ -490,7 +496,7 @@ def test_full_init_execution_uses_readonly_preserves_fv(monkeypatch):
 
 @pytest.mark.unit
 def test_vanna_ensure_document_exclusion_preserves_fv_on_exec():
-    """Actual generation repair must merge canonical codes without wiping FV."""
+    """Vanna repair source-wraps; business FV filter stays and executes correctly."""
     from business_analyzer.ai.vanna import AIVanna
 
     raw = (
@@ -501,8 +507,12 @@ def test_vanna_ensure_document_exclusion_preserves_fv_on_exec():
     assert "'FV'" in repaired
     for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
         assert f"'{code}'" in repaired
-    # Must not replace the business list with canonical-only.
-    assert re.search(r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*'FV'", repaired, flags=re.I)
+    # Business literal list preserved (not replaced by canonical-only).
+    assert re.search(
+        r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*'FV'\s*\)",
+        repaired,
+        flags=re.I,
+    )
 
     conn = _seed_synth_banco_sqlite()
     try:
@@ -533,6 +543,110 @@ def test_vanna_ensure_document_exclusion_preserves_fv_on_exec():
     assert "FV" not in ne_codes
     assert "XY" not in ne_codes
     assert "FE" in ne_codes
+
+
+@pytest.mark.unit
+def test_subquery_not_in_business_exclusion_preserved_on_exec():
+    """``NOT IN (SELECT ...)`` must stay a subquery; FV still filtered, XY out."""
+    from business_analyzer.ai import bi_api
+    from business_analyzer.ai.vanna import AIVanna
+
+    raw = (
+        "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+        "WHERE DocumentosCodigo NOT IN (SELECT code FROM excluded_business) "
+        "AND ano = 2026"
+    )
+    prepared = bi_api.prepare_ask_sql(raw)
+    assert re.search(
+        r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*SELECT\b",
+        prepared,
+        flags=re.IGNORECASE,
+    )
+    # Must not quote the subquery into a fake literal code list.
+    assert "'SELECT" not in prepared.upper().replace(" ", "")
+    assert bi_api.verify_canonical_document_exclusions(prepared)
+
+    repaired = AIVanna._ensure_document_exclusion(raw)
+    assert re.search(
+        r"DocumentosCodigo\s+NOT\s+IN\s*\(\s*SELECT\b",
+        repaired,
+        flags=re.IGNORECASE,
+    )
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        conn.execute("CREATE TABLE excluded_business (code TEXT)")
+        conn.execute("INSERT INTO excluded_business VALUES ('FV')")
+        conn.commit()
+        codes = _exec_sql_codes(conn, prepared)
+        vanna_codes = _exec_sql_codes(conn, repaired)
+    finally:
+        conn.close()
+
+    for result in (codes, vanna_codes):
+        assert "FV" not in result  # business subquery exclusion
+        assert "XY" not in result
+        assert "AS" not in result
+        assert "FE" in result
+
+
+@pytest.mark.unit
+def test_commented_join_does_not_leak_xy_or_false_pass():
+    """Commented JOIN must not confuse pairing; real source stays filtered."""
+    from business_analyzer.ai import bi_api
+
+    raw = """
+    SELECT a.DocumentosCodigo AS DocumentosCodigo, a.TotalMasIva
+    FROM banco_datos a
+    -- JOIN banco_datos b ON a.x = b.x
+    WHERE a.ano = 2026
+    """.strip()
+    prepared = bi_api.prepare_ask_sql(raw)
+    assert bi_api.verify_canonical_document_exclusions(prepared)
+    # Comment text must not be rewritten into a second source wrap.
+    assert (
+        prepared.count("SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN") == 1
+    )
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        codes = _exec_sql_codes(conn, prepared)
+    finally:
+        conn.close()
+    assert "XY" not in codes
+    assert "FE" in codes
+
+    block = """
+    SELECT DocumentosCodigo, TotalMasIva FROM banco_datos
+    /* JOIN banco_datos b ON 1=1 */
+    WHERE ano = 2026
+    """.strip()
+    prepared_block = bi_api.prepare_ask_sql(block)
+    assert bi_api.verify_canonical_document_exclusions(prepared_block)
+    conn = _seed_synth_banco_sqlite()
+    try:
+        assert "XY" not in _exec_sql_codes(conn, prepared_block)
+    finally:
+        conn.close()
+
+
+@pytest.mark.unit
+def test_db_qualified_and_unsupported_banco_fail_closed():
+    """Database-qualified / ambiguous banco_datos shapes must fail closed."""
+    from business_analyzer.ai import bi_api
+    from business_analyzer.ai.vanna import AIVanna
+
+    for raw in (
+        "SELECT * FROM dbo.banco_datos WHERE ano = 2026",
+        "SELECT * FROM SmartBusiness.dbo.banco_datos WHERE ano = 2026",
+        "SELECT * FROM [SmartBusiness].[dbo].[banco_datos]",
+    ):
+        applied = bi_api.apply_canonical_document_exclusion(raw)
+        assert bi_api.verify_canonical_document_exclusions(applied) is False
+        with pytest.raises(bi_api.DocumentExclusionError):
+            bi_api.prepare_ask_sql(raw)
+        with pytest.raises(bi_api.DocumentExclusionError):
+            AIVanna._ensure_document_exclusion(raw)
 
 
 @pytest.mark.unit
