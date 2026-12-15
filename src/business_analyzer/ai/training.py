@@ -11,6 +11,7 @@ import os
 import re
 from typing import List, Optional, Tuple
 
+from business_analyzer.ai.sql_routing import SqlRoutingMixin
 from business_analyzer.core.j3system_contabilidad import (
     build_contabilidad_pyg_clase_sql,
 )
@@ -462,8 +463,8 @@ def train_on_schema(vn, schema_name: str = "SmartBusiness"):
         - Cost: SUM(ValorCosto)
         - Profit: SUM(TotalSinIva - ValorCosto)
         - Quantity: SUM(Cantidad)
-        - Transaction count: COUNT(*)
-        - Average: AVG(TotalMasIva)
+        - Document count: COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento))
+        - Average invoice: group by DocumentosCodigo and NumeroDocumento first, then average the invoice totals. COUNT(*) on banco_datos counts lines.
 
         GROUPING PATTERNS:
         - By category: GROUP BY categoria
@@ -670,7 +671,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 REPLACE(REPLACE(LTRIM(RTRIM(TercerosNombres)), '  ', ' '), '  ', ' ') AS Cliente,
                 SUM(TotalMasIva) AS Facturacion_Total,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia_Neta,
-                COUNT(*) AS Numero_Compras,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras,
                 AVG((TotalSinIva - ValorCosto) * 100.0 / NULLIF(TotalSinIva, 0)) AS Margen_Promedio
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
@@ -685,9 +686,9 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             """
             SELECT TOP 10
                 COALESCE(VendedorFactura, vendedor_codigo, VendedorAsignado) AS Vendedor,
-                COUNT(*) AS Total_Transacciones,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Total_Transacciones,
                 SUM(TotalMasIva) AS Ventas_Totales,
-                AVG(TotalMasIva) AS Ticket_Promedio
+                SUM(TotalMasIva) / NULLIF(COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)), 0) AS Ticket_Promedio
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND (VendedorFactura IS NOT NULL OR vendedor_codigo IS NOT NULL)
@@ -735,7 +736,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             SELECT TOP 10
                 COALESCE(VendedorFactura, 'Sin Nombre') AS Vendedor,
                 SUM(TotalMasIva) AS Ventas_Totales,
-                COUNT(*) AS Numero_Ventas,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia_Generada
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
@@ -1121,8 +1122,8 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 END AS Proveedor,
                 SUM(TotalMasIva) AS Ventas_Totales,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia,
-                COUNT(*) AS Numero_Ventas,
-                AVG(TotalMasIva) AS Ticket_Promedio
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas,
+                SUM(TotalMasIva) / NULLIF(COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)), 0) AS Ticket_Promedio
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND proveedor IN ('CEMEX', 'ACESCO')
@@ -1255,7 +1256,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 SUM(TotalSinIva - ValorCosto) AS Ganancia_Total,
                 SUM(TotalMasIva) AS Facturacion,
                 AVG((TotalSinIva - ValorCosto) * 100.0 / NULLIF(TotalSinIva, 0)) AS Margen_Promedio,
-                COUNT(*) AS Numero_Compras
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND TotalSinIva > 0
@@ -1272,9 +1273,9 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             """
             SELECT TOP 10
                 COALESCE(VendedorFactura, vendedor_codigo) AS Vendedor,
-                COUNT(*) AS Numero_Ventas,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas,
                 SUM(TotalMasIva) AS Ventas_Totales,
-                SUM(TotalMasIva) / COUNT(*) AS Ticket_Promedio,
+                SUM(TotalMasIva) / NULLIF(COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)), 0) AS Ticket_Promedio,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia_Generada
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
@@ -1398,7 +1399,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 DATENAME(MONTH, Fecha) AS Nombre_Mes,
                 SUM(TotalMasIva) AS Ventas,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia,
-                COUNT(*) AS Numero_Ventas
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND YEAR(Fecha) = YEAR(GETDATE())
@@ -1469,8 +1470,8 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             SELECT TOP 10
                 ArticulosNombre AS Producto,
                 SUM(TotalMasIva) AS Ventas,
-                COUNT(*) AS Numero_Ventas,
-                AVG(TotalMasIva) AS Ticket_Promedio
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas,
+                SUM(TotalMasIva) / NULLIF(COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)), 0) AS Ticket_Promedio
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND YEAR(Fecha) = YEAR(GETDATE())
@@ -1487,7 +1488,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 ArticulosNombre AS Producto,
                 SUM(TotalMasIva) AS Total_Comprado,
                 SUM(Cantidad) AS Cantidad,
-                COUNT(*) AS Numero_Compras
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND YEAR(Fecha) = YEAR(GETDATE())
@@ -1503,7 +1504,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             SELECT
                 MONTH(Fecha) AS Mes,
                 SUM(TotalMasIva) AS Facturacion_Mensual,
-                COUNT(*) AS Numero_Compras,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia_Generada
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
@@ -1605,25 +1606,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
         # Document Type Analysis
         (
             "Comparación de ventas por tipo de documento",
-            """
-            SELECT
-                DocumentosCodigo AS Tipo_Documento,
-                CASE
-                    WHEN DocumentosCodigo = 'FED' THEN 'Factura Almacén'
-                    WHEN DocumentosCodigo = 'FEF' THEN 'Factura Florencia (Sika Center)'
-                    WHEN DocumentosCodigo = 'FET' THEN 'Factura Calle 5'
-                    ELSE DocumentosCodigo
-                END AS Descripcion,
-                COUNT(*) AS Numero_Documentos,
-                SUM(TotalMasIva) AS Ventas_Total,
-                SUM(TotalSinIva - ValorCosto) AS Ganancia_Total,
-                AVG(TotalMasIva) AS Promedio_Por_Documento
-            FROM banco_datos
-            WHERE DocumentosCodigo IN ('FED', 'FEF', 'FET')
-            AND YEAR(Fecha) = YEAR(GETDATE())
-            GROUP BY DocumentosCodigo
-            ORDER BY Ventas_Total DESC
-            """,
+            SqlRoutingMixin._document_type_sales_sql_template(),
         ),
         # Credit Sales Analysis
         (
@@ -1634,7 +1617,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                     WHEN DiasCredito = 0 THEN 'Contado'
                     ELSE 'Credito'
                 END AS Tipo_Venta,
-                COUNT(*) AS Numero_Ventas,
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas,
                 SUM(TotalMasIva) AS Ventas_Total,
                 AVG(DiasCredito) AS Promedio_Dias_Credito,
                 SUM(TotalSinIva - ValorCosto) AS Ganancia
@@ -1688,7 +1671,7 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
                 AVG(TotalMasIva - TotalSinIva) AS IVA_Promedio,
                 SUM(TotalMasIva - TotalSinIva) AS IVA_Total,
                 SUM(TotalMasIva) AS Ventas_Total,
-                COUNT(*) AS Numero_Ventas
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Ventas
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND YEAR(Fecha) = YEAR(GETDATE())
@@ -1762,8 +1745,8 @@ def get_phase1_training_examples() -> List[Tuple[str, str]]:
             SELECT TOP 10
                 TercerosNombres AS Cliente,
                 SUM(TotalMasIva) AS Facturacion_Total,
-                COUNT(*) AS Numero_Compras,
-                AVG(TotalMasIva) AS Ticket_Promedio
+                COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras,
+                SUM(TotalMasIva) / NULLIF(COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)), 0) AS Ticket_Promedio
             FROM banco_datos
             WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
             AND Fecha >= DATEADD(MONTH, -1, GETDATE())

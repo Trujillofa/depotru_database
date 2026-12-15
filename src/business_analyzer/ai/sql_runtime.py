@@ -90,21 +90,15 @@ class SqlRuntimeMixin:
                         self._query_cache.set(question, template)
                         return template
 
+            # Always regenerate this deterministic aggregate. Previously cached
+            # versions counted items and cannot be reused for invoice metrics.
+            if self._is_document_type_sales_question(question):
+                template = self._document_type_sales_sql_template(question)
+                self._query_cache.set(question, template)
+                return template
+
             cached = self._query_cache.get(question)
             if cached:
-                if self._is_document_type_sales_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "ventatotal" in cached_lower
-                        or "sum(total)" in cached_lower
-                        or "documentoscodigo in ('fed', 'fef', 'fet')"
-                        not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._document_type_sales_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
                 if self._is_year_month_comparison_question(question):
                     cached_lower = cached.lower()
                     needs_upgrade = (
@@ -162,7 +156,8 @@ class SqlRuntimeMixin:
                     cached_lower = cached.lower()
                     doc_code = (self._branch_document_code(question) or "fef").lower()
                     needs_upgrade = (
-                        "marca_proveedor" in cached_lower
+                        "count(*) as numero_transacciones" in cached_lower
+                        or "marca_proveedor" in cached_lower
                         or "productos_adicional" in cached_lower
                         or f"documentoscodigo = '{doc_code}'" not in cached_lower
                     )
@@ -195,7 +190,8 @@ class SqlRuntimeMixin:
                 if self._is_top_customers_question(question):
                     cached_lower = cached.lower()
                     needs_upgrade = (
-                        "ganancia_neta" not in cached_lower
+                        "count(*) as numero_compras" in cached_lower
+                        or "ganancia_neta" not in cached_lower
                         or "replace(replace" not in cached_lower
                     )
                     if needs_upgrade:
@@ -302,11 +298,6 @@ class SqlRuntimeMixin:
                             return template
                 return cached
 
-            if self._is_document_type_sales_question(question):
-                template = self._document_type_sales_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
             if self._is_year_month_comparison_question(question):
                 template = self._year_month_comparison_sql_template(question)
                 if template:
