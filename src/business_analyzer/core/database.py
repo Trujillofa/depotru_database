@@ -581,23 +581,25 @@ class Database:
         query_timeout = int(timeout) if timeout is not None else int(Config.DB_TIMEOUT)
         conn = self._open_ephemeral_connection(timeout=query_timeout, readonly=True)
         try:
-            cursor_method = getattr(conn, "cursor")
-            cursor = (
-                cursor_method(as_dict=True) if PYMSSQL_AVAILABLE else cursor_method()
-            )
+            # pymssql dictionary cursors reject unaliased aggregates. Fetch
+            # tuples and name columns from metadata without rewriting or
+            # re-executing the model's SQL.
+            cursor = conn.cursor()
             try:
                 # Explicit transaction so any write attempt is rolled back below.
                 if not PYMSSQL_AVAILABLE:
                     cursor.execute("BEGIN TRANSACTION")
                 cursor.execute(query, params)
-                if PYMSSQL_AVAILABLE:
-                    results = list(cursor)
-                else:
-                    results = [
-                        dict(zip([d[0] for d in cursor.description], row))
-                        for row in cursor.fetchall()
-                    ]
-                return results
+                names: List[str] = []
+                reserved = {col[0] for col in cursor.description if col[0]}
+                for index, col in enumerate(cursor.description, 1):
+                    name = col[0]
+                    if not name or name in names:
+                        name = f"resultado_{index}"
+                        while name in reserved or name in names:
+                            name += "_"
+                    names.append(name)
+                return [dict(zip(names, row)) for row in cursor]
             finally:
                 try:
                     cursor.close()

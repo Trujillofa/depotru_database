@@ -882,7 +882,7 @@ SELECT TOP {n}
     {cliente_norm} AS Cliente,
     SUM(TotalMasIva) AS Facturacion_Total,
     SUM(TotalSinIva - ValorCosto) AS Ganancia_Neta,
-    COUNT(*) AS Numero_Compras,
+    COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS Numero_Compras,
     AVG((TotalSinIva - ValorCosto) * 100.0 / NULLIF(TotalSinIva, 0)) AS Margen_Promedio
 FROM banco_datos
 WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
@@ -1176,26 +1176,43 @@ ORDER BY Total_Vendido DESC
         )
         has_sales = any(
             token in lower
-            for token in ("venta", "ventas", "factur", "comparación", "comparacion")
+            for token in (
+                "venta",
+                "ventas",
+                "factur",
+                "comparación",
+                "comparacion",
+                "ticket promedio",
+                "promedio por documento",
+            )
         )
         return has_document and has_sales
 
     @staticmethod
     def _document_type_sales_sql_template(question: str = "") -> str:
-        year_filter = AIVanna._year_filter_from_question(question)
-        if not year_filter and "este año" not in (question or "").lower():
+        year_filter = SqlRoutingMixin._year_filter_from_question(question)
+        if not year_filter:
             year_filter = "\n  AND YEAR(Fecha) = YEAR(GETDATE())"
-        descripcion = AIVanna._document_type_description_sql()
+        month = SqlRoutingMixin._month_number_from_question(question)
+        month_filter = f" AND MONTH(Fecha) = {month}" if month else ""
+        descripcion = SqlRoutingMixin._document_type_description_sql()
+        # Each banco_datos row is an item. Numbering is per document type.
         return f"""
 SELECT
     DocumentosCodigo AS Tipo_Documento,
     {descripcion} AS Descripcion,
     COUNT(*) AS Numero_Documentos,
-    SUM(TotalMasIva) AS Ventas_Total,
-    SUM(TotalSinIva - ValorCosto) AS Ganancia_Total,
-    AVG(TotalMasIva) AS Promedio_Por_Documento
-FROM banco_datos
-WHERE DocumentosCodigo IN ('FED', 'FEF', 'FET'){year_filter}
+    SUM(ImporteFactura) AS Ventas_Total,
+    SUM(GananciaFactura) AS Ganancia_Total,
+    AVG(CAST(ImporteFactura AS DECIMAL(28, 4))) AS Promedio_Por_Documento
+FROM (
+    SELECT DocumentosCodigo, NumeroDocumento,
+        SUM(TotalMasIva) AS ImporteFactura,
+        SUM(TotalSinIva - ValorCosto) AS GananciaFactura
+    FROM banco_datos
+    WHERE DocumentosCodigo IN ('FED', 'FEF', 'FET'){year_filter}{month_filter}
+    GROUP BY DocumentosCodigo, NumeroDocumento
+) AS Facturas
 GROUP BY DocumentosCodigo
 ORDER BY Ventas_Total DESC
         """.strip()
@@ -1395,7 +1412,7 @@ SELECT
     DATENAME(MONTH, Fecha) AS Nombre_Mes,
     SUM(TotalMasIva) AS Ventas_Totales,
     SUM(TotalSinIva - ValorCosto) AS Ganancia,
-    COUNT(*) AS Numero_Transacciones
+    COUNT(DISTINCT NumeroDocumento) AS Numero_Transacciones
 FROM banco_datos
 WHERE DocumentosCodigo = '{doc_code}'{year_filter}{month_filter}
 GROUP BY YEAR(Fecha), MONTH(Fecha), DATENAME(MONTH, Fecha)

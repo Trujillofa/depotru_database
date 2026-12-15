@@ -172,12 +172,20 @@ def test_fetch_sql_aggregations_dispatches_all_result_sets():
     with patch.object(SalesQueryRunner, "_open_db", return_value=fake):
         data = runner.fetch_sql_aggregations()
 
+    assert (
+        sum(
+            "COUNT(DISTINCT CONCAT(" in sql and "NumeroDocumento" in sql
+            for sql, _ in fake.calls
+        )
+        == 8
+    )
     assert data["summary"]["total_with_iva"] == 121000
     assert data["top_products"][0]["product_name"] == "P"
     assert data["top_customers"][0]["customer_name"] == "C"
     assert data["vendor_sales"][0]["vendor_name"] == "SIKA"
     assert data["marca_sales"][0]["marca_name"] == "SIKA"
     assert len(fake.calls) >= 10
+    assert "bd.ArticulosNombre" in runner._sales_enriched_from_clause()
     margin_sql = next(q for q, _ in fake.calls if "HAVING" in q and "AS revenue" in q)
     assert "AS proveedor" in margin_sql
 
@@ -490,6 +498,10 @@ def test_j3_inventory_maps_rows():
     runner = _runner()
     with patch.object(SalesQueryRunner, "_open_db", return_value=fake):
         inv = runner.fetch_j3system_inventory()
+    sql = cursor.execute.call_args.args[0]
+    assert "PARTITION BY e.ArticulosID, d.AlmacenID ORDER BY d.Ano DESC" in sql
+    assert "SUM(SaldoActual)" in sql and "WHERE rn = 1" in sql
+    assert "a.ArticulosEstado = 0" in sql
     assert inv["SKU1"]["name"] == "Taladro"
     assert inv["SKU1"]["stock_quantity"] == 4.0
 
@@ -570,3 +582,16 @@ def test_year_to_date_includes_branch_param(canonical_codes):
     for _query, params in fake.calls:
         assert "FET" in params
         assert "TS" in params
+
+
+@pytest.mark.unit
+def test_manager_row_fallback_counts_documents_across_series():
+    from business_analyzer.analysis.manager_report.aggregations import summary_from_rows
+
+    rows = [
+        {"DocumentosCodigo": code, "NumeroDocumento": 7, "TotalMasIva": 10}
+        for code in ("FED", "FED", "FET")
+    ]
+    summary = summary_from_rows(rows)
+    assert summary["order_count"] == 2
+    assert summary["average_order_value"] == 15
