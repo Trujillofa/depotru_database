@@ -28,6 +28,12 @@ depotru-freight-analysis --dump-default-config > freight_custom.json
 depotru-freight-analysis --xlsx-cargue path/to/cargue.xlsx --config freight_custom.json
 ```
 
+## Related: real operating cost
+
+To add actual driver and vehicle costs (Contabilidad + Nómina J3System) to the
+cargue analysis, use `depotru-transport-cost` on the generated `Por_Cargue`
+workbook. See `docs/reference/transport-cost-report.md`.
+
 ## Tunable Parameters (`src/business_analyzer/reports/freight_config.py`)
 
 All business constants live in `freight_config.py` (or a `--config` JSON/YAML file):
