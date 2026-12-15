@@ -11,12 +11,13 @@ class Audience(str, Enum):
 
     PUBLIC = "public"  # Magento storefront visitor
     CUSTOMER = "customer"  # Logged-in Magento customer
-    SALES = "sales"  # Internal commercial
+    SALES = "sales"  # Internal commercial (catalog/quote; not BI)
     WAREHOUSE = "warehouse"  # WMS / logistics
     ADMIN = "admin"  # Full internal
     SERVICE = "service"  # Machine / Magento ops / cron
     AGENT = "agent"  # MCP / IDE agents
     B2B = "b2b"  # Dedicated Magento-service B2B credential (R22)
+    BI = "bi"  # Dedicated Inbox BI desk credential (reports/ask/ERP tools)
 
 
 class ToolScope(str, Enum):
@@ -69,6 +70,8 @@ _AUDIENCE_SCOPES: Mapping[Audience, FrozenSet[ToolScope]] = {
             ToolScope.SALES_MARGIN,
             ToolScope.SALES_PORTFOLIO,
             ToolScope.ATTRIBUTION,
+            # Transitional: keep BI_INTERNAL so pre-migration Inbox (sales key)
+            # keeps working. Prefer Audience.BI; strip after Inbox BI key ships.
             ToolScope.BI_INTERNAL,
         }
     ),
@@ -97,6 +100,12 @@ _AUDIENCE_SCOPES: Mapping[Audience, FrozenSet[ToolScope]] = {
             ToolScope.BI_INTERNAL,
             ToolScope.ATTRIBUTION,
             ToolScope.WMS_OPS,
+        }
+    ),
+    # Dedicated Inbox BI desk key: reports, NL ask, bi.* ERP tools only.
+    Audience.BI: frozenset(
+        {
+            ToolScope.BI_INTERNAL,
         }
     ),
     # R22: the B2B credential invokes ONLY B2B routes — no catalog, sales,

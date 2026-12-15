@@ -5,10 +5,15 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
+
 
 @pytest.fixture
 def bff_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setenv("PLATFORM_API_KEYS", "saleskey:sales,pub:public,b2bkey:b2b")
+    monkeypatch.setenv(
+        "PLATFORM_API_KEYS",
+        "saleskey:sales,bikey:bi,adminkey:admin,pub:public,b2bkey:b2b",
+    )
     from apps.api.bff import create_app
 
     return TestClient(create_app())
@@ -42,6 +47,139 @@ def test_bi_ask_rejects_write_sql():
 
 
 @pytest.mark.unit
+def test_bi_ask_never_runs_after_failed_exclusion(monkeypatch):
+    from business_analyzer.ai import bi_api
+
+    class BrokenRepairVn:
+        def generate_sql(self, question, allow_llm_to_see_data=False):
+            return "SELECT SUM(TotalMasIva) FROM banco_datos"
+
+        def _ensure_document_exclusion(self, sql):
+            raise RuntimeError("repair boom")
+
+        def run_sql(self, sql=None, **kwargs):
+            raise AssertionError("must not run after failed exclusion")
+
+    out = bi_api.ask_nl("ventas", vn=BrokenRepairVn())
+    assert out["ok"] is False
+    assert "exclu" in out["error"].lower() or "document" in out["error"].lower()
+
+
+@pytest.mark.unit
+def test_bi_ask_fail_closed_when_verification_impossible(monkeypatch):
+    from business_analyzer.ai import bi_api
+
+    class StubVn:
+        def generate_sql(self, question, allow_llm_to_see_data=False):
+            return "SELECT * FROM banco_datos"
+
+        def _ensure_document_exclusion(self, sql):
+            # Pretend repair ran but left an incomplete three-code list and
+            # somehow bypassed normalization — force verify path via monkeypatch.
+            return (
+                "SELECT * FROM banco_datos "
+                "WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS')"
+            )
+
+        def run_sql(self, sql=None, **kwargs):
+            raise AssertionError("must not run")
+
+    monkeypatch.setattr(
+        bi_api,
+        "apply_canonical_document_exclusion",
+        lambda sql: sql,  # leave incomplete clause untouched
+    )
+    out = bi_api.ask_nl("ventas incompletas", vn=StubVn())
+    assert out["ok"] is False
+    assert out.get("sql")
+
+
+@pytest.mark.unit
+def test_document_exclusions_hold_on_joins_and_nested():
+    from business_analyzer.ai import bi_api
+
+    join_sql = """
+    SELECT bd.TotalMasIva, pa.producto_codigo
+    FROM banco_datos bd
+    LEFT JOIN productos_adicional pa
+      ON bd.ArticulosCodigo = pa.producto_codigo
+    """.strip()
+    nested_sql = """
+    SELECT Marca, SUM(TotalMasIva) AS Ventas
+    FROM (
+      SELECT marca AS Marca, TotalMasIva
+      FROM banco_datos
+      WHERE ano = 2026
+    ) t
+    GROUP BY Marca
+    ORDER BY Ventas DESC
+    """.strip()
+    three_code = (
+        "SELECT * FROM banco_datos " "WHERE DocumentosCodigo NOT IN ('XY', 'AS', 'TS')"
+    )
+
+    for raw in (join_sql, nested_sql, three_code):
+        prepared = bi_api.prepare_ask_sql(raw)
+        assert bi_api.verify_canonical_document_exclusions(prepared)
+        for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+            assert f"'{code}'" in prepared
+
+    # Eligible commercial filter retained alongside exclusions.
+    with_year = bi_api.prepare_ask_sql(nested_sql)
+    assert "ano = 2026" in with_year.lower() or "ano = 2026" in with_year
+
+
+@pytest.mark.unit
+def test_non_document_sql_skips_exclusion_gate():
+    from business_analyzer.ai import bi_api
+
+    sql = "SELECT TOP 5 name FROM sys.tables"
+    assert bi_api.prepare_ask_sql(sql) == sql
+    assert bi_api.verify_canonical_document_exclusions(sql) is True
+
+
+@pytest.mark.unit
+def test_bi_ask_applies_exclusions_then_runs(monkeypatch):
+    from business_analyzer.ai import bi_api
+
+    executed: list[str] = []
+
+    class FakeVn:
+        def generate_sql(self, question, allow_llm_to_see_data=False):
+            return "SELECT SUM(TotalMasIva) AS v FROM banco_datos WHERE ano = 2025"
+
+        def run_sql(self, sql=None, **kwargs):
+            executed.append(sql or kwargs.get("sql") or "")
+            import pandas as pd
+
+            return pd.DataFrame([{"v": 1}])
+
+    monkeypatch.setattr(bi_api, "_run_ask_sql", lambda engine, sql: engine.run_sql(sql))
+    out = bi_api.ask_nl("ventas 2025", vn=FakeVn())
+    assert out["ok"] is True
+    assert len(executed) == 1
+    for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+        assert f"'{code}'" in executed[0]
+    assert "ano = 2025" in executed[0]
+
+
+@pytest.mark.unit
+def test_ask_timeout_and_readonly_isolation(monkeypatch):
+    from business_analyzer.ai import bi_api
+
+    monkeypatch.setenv("BI_ASK_QUERY_TIMEOUT", "12")
+    monkeypatch.setenv("BI_ASK_READONLY", "1")
+    assert bi_api.ask_query_timeout_seconds() == 12
+    assert bi_api.bi_ask_readonly_enforced() is True
+
+    monkeypatch.setenv("BI_ASK_READONLY", "0")
+    assert bi_api.bi_ask_readonly_enforced() is False
+
+    capped = bi_api.inject_select_top("SELECT a FROM t", 25)
+    assert capped.upper().startswith("SELECT TOP 25")
+
+
+@pytest.mark.unit
 def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     from business_analyzer.ai import bi_api
 
@@ -51,10 +189,17 @@ def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     denied = bff_client.get("/v1/bi/reports/recommended", headers={"X-API-Key": "pub"})
     assert denied.status_code == 403
 
-    ok = bff_client.get("/v1/bi/reports/recommended", headers={"X-API-Key": "saleskey"})
+    # Dedicated BI audience (target). Sales still works during Inbox migration.
+    ok = bff_client.get("/v1/bi/reports/recommended", headers={"X-API-Key": "bikey"})
     assert ok.status_code == 200
-    assert ok.json()["audience"] == "sales"
+    assert ok.json()["audience"] == "bi"
     assert ok.json()["reports"]["items"][0]["id"] == "kpi"
+
+    sales = bff_client.get(
+        "/v1/bi/reports/recommended", headers={"X-API-Key": "saleskey"}
+    )
+    assert sales.status_code == 200
+    assert sales.json()["audience"] == "sales"
 
 
 @pytest.mark.unit
@@ -74,7 +219,7 @@ def test_bi_kpi_route_mocked(bff_client: TestClient, monkeypatch):
     resp = bff_client.post(
         "/v1/bi/reports/kpi",
         json={"iso_year": 2026, "iso_week": 10},
-        headers={"X-API-Key": "saleskey"},
+        headers={"X-API-Key": "bikey"},
     )
     assert resp.status_code == 200
     assert resp.json()["result"]["type"] == "kpi_board"
@@ -99,7 +244,7 @@ def test_bi_ask_route_mocked(bff_client: TestClient, monkeypatch):
     resp = bff_client.post(
         "/v1/bi/ask",
         json={"question": "ventas de hoy"},
-        headers={"X-API-Key": "saleskey"},
+        headers={"X-API-Key": "bikey"},
     )
     assert resp.status_code == 200
     assert resp.json()["result"]["ok"] is True
@@ -107,7 +252,7 @@ def test_bi_ask_route_mocked(bff_client: TestClient, monkeypatch):
 
 @pytest.mark.unit
 def test_openapi_includes_bi_paths(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("PLATFORM_API_KEYS", "saleskey:sales,b2bkey:b2b")
+    monkeypatch.setenv("PLATFORM_API_KEYS", "saleskey:sales,bikey:bi,b2bkey:b2b")
     from apps.api.bff import create_app
 
     paths = set(create_app().openapi()["paths"])

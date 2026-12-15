@@ -8,6 +8,7 @@ dedicated Vanna accessor (not the Flask request cache).
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import uuid
@@ -23,10 +24,15 @@ from business_analyzer.ai.flask_app import (
     rotacion_api_payload,
 )
 from business_analyzer.ai.recommended_reports import recommended_reports_payload
+from depotru_kernel.documents import (
+    CANONICAL_EXCLUDED_DOCUMENT_CODES,
+    excluded_document_sql_in_list,
+)
 
 logger = logging.getLogger(__name__)
 
 _ASK_ROW_CAP = 100
+_DEFAULT_ASK_QUERY_TIMEOUT_SEC = 60
 _DANGEROUS_SQL = (
     "drop ",
     "delete ",
@@ -42,6 +48,17 @@ _DANGEROUS_SQL = (
     "xp_",
     "sp_configure",
 )
+
+_BANCO_DATOS_RE = re.compile(r"\bbanco_datos\b", flags=re.IGNORECASE)
+_DOC_NOT_IN_RE = re.compile(
+    r"(?:\b\w+\.)?DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)",
+    flags=re.IGNORECASE,
+)
+
+
+class DocumentExclusionError(ValueError):
+    """Raised when a document/sales query cannot verify canonical exclusions."""
+
 
 _vanna_lock = threading.Lock()
 _vanna_instance: Any = None
@@ -344,6 +361,193 @@ def is_read_only_sql(sql: str) -> bool:
     return lowered.startswith("select") or lowered.startswith("with")
 
 
+def sql_requires_document_exclusion(sql: str) -> bool:
+    """True when SQL touches ``banco_datos`` (document/sales fact table)."""
+    return bool(sql and _BANCO_DATOS_RE.search(str(sql)))
+
+
+def canonical_document_filter_sql() -> str:
+    """``DocumentosCodigo NOT IN (...)`` using kernel canonical codes."""
+    return f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})"
+
+
+def _not_in_codes(fragment: str) -> set[str]:
+    codes: set[str] = set()
+    for part in fragment.split(","):
+        code = part.strip().strip("'\"").upper()
+        if code:
+            codes.add(code)
+    return codes
+
+
+def verify_canonical_document_exclusions(sql: str) -> bool:
+    """Return True when document queries carry verified canonical exclusions.
+
+    Non-``banco_datos`` SQL is allowed without a document filter. For
+    ``banco_datos`` (including joins / nested subqueries), every
+    ``DocumentosCodigo NOT IN (...)`` clause must include all five canonical
+    codes, and at least one such clause must exist.
+    """
+    if not sql_requires_document_exclusion(sql):
+        return True
+    required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
+    matches = list(_DOC_NOT_IN_RE.finditer(str(sql)))
+    if not matches:
+        return False
+    for match in matches:
+        found = _not_in_codes(match.group(1))
+        if not required.issubset(found):
+            return False
+    return True
+
+
+def apply_canonical_document_exclusion(sql: str) -> str:
+    """Rewrite / inject canonical document exclusions for ``banco_datos`` SQL."""
+    if not sql:
+        return sql
+    canonical_filter = canonical_document_filter_sql()
+    normalized = _DOC_NOT_IN_RE.sub(canonical_filter, str(sql))
+    if not sql_requires_document_exclusion(normalized):
+        return normalized
+    if _DOC_NOT_IN_RE.search(normalized):
+        # Normalize any existing clauses to the canonical five-code list.
+        return _DOC_NOT_IN_RE.sub(canonical_filter, normalized)
+
+    lower = normalized.lower()
+    if " where " in lower:
+        return _insert_sql_before_tail(normalized, f"AND {canonical_filter}")
+    return _insert_sql_before_tail(normalized, f"WHERE {canonical_filter}")
+
+
+def _insert_sql_before_tail(sql: str, fragment: str) -> str:
+    lower = sql.lower()
+    clause_positions = [
+        pos
+        for pos in (
+            lower.find(" group by "),
+            lower.find(" order by "),
+            lower.find(" having "),
+            lower.find(" limit "),
+        )
+        if pos != -1
+    ]
+    insert_at = min(clause_positions) if clause_positions else len(sql)
+    head = sql[:insert_at].rstrip()
+    tail = sql[insert_at:]
+    if head.endswith(";"):
+        head = head[:-1].rstrip()
+    return f"{head} {fragment}{tail}"
+
+
+def prepare_ask_sql(sql: str, *, engine: Any = None) -> str:
+    """Apply and verify document exclusions before any ``run_sql``.
+
+    Fail-closed: document queries without a verifiable canonical exclusion
+    raise ``DocumentExclusionError``. Non-document queries pass through.
+    """
+    text = str(sql).strip()
+    if not sql_requires_document_exclusion(text):
+        return text
+
+    repaired = text
+    if engine is not None and hasattr(engine, "_ensure_document_exclusion"):
+        try:
+            repaired = engine._ensure_document_exclusion(repaired)
+        except Exception as exc:  # noqa: BLE001
+            raise DocumentExclusionError(
+                "No se pudo aplicar el filtro de documentos excluidos."
+            ) from exc
+    else:
+        repaired = apply_canonical_document_exclusion(repaired)
+
+    # Always normalize to kernel codes even if the engine repair used literals.
+    repaired = apply_canonical_document_exclusion(repaired)
+
+    if not verify_canonical_document_exclusions(repaired):
+        raise DocumentExclusionError(
+            "La consulta toca banco_datos sin exclusiones canónicas "
+            f"verificadas ({', '.join(CANONICAL_EXCLUDED_DOCUMENT_CODES)})."
+        )
+    return repaired
+
+
+def ask_query_timeout_seconds() -> int:
+    """Query timeout for BI NL ask (isolated from default report DB timeout)."""
+    raw = os.getenv("BI_ASK_QUERY_TIMEOUT", str(_DEFAULT_ASK_QUERY_TIMEOUT_SEC))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = _DEFAULT_ASK_QUERY_TIMEOUT_SEC
+    return max(1, value)
+
+
+def bi_ask_readonly_enforced() -> bool:
+    """Whether ask path insists on read-only SQL (default on)."""
+    return os.getenv("BI_ASK_READONLY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def inject_select_top(sql: str, limit: int) -> str:
+    """Best-effort TOP injection for plain SELECT (resource cap before execute)."""
+    cap = max(1, int(limit))
+    text = str(sql).strip()
+    if re.match(r"(?is)^select\s+top\b", text):
+        return text
+    if re.match(r"(?is)^select\b", text):
+        return re.sub(r"(?is)^select\b", f"SELECT TOP {cap}", text, count=1)
+    return text
+
+
+def _run_ask_sql(engine: Any, sql: str) -> Any:
+    """Execute ask SQL with timeout isolation when the engine exposes Database."""
+    timeout = ask_query_timeout_seconds()
+    db = getattr(engine, "db", None) or getattr(engine, "_db", None)
+    previous_timeout: Any = None
+    touched_timeout = False
+    try:
+        if db is not None:
+            # Prefer a short-lived timeout for ask without mutating global forever.
+            try:
+                from business_analyzer.core.config import Config as DbConfig
+
+                previous_timeout = getattr(DbConfig, "DB_TIMEOUT", None)
+                DbConfig.DB_TIMEOUT = timeout
+                touched_timeout = True
+            except Exception:  # noqa: BLE001
+                previous_timeout = None
+                touched_timeout = False
+            # Read-only session hint when the driver accepts it (best-effort).
+            if bi_ask_readonly_enforced() and hasattr(db, "execute_query"):
+                try:
+                    db.execute_query(
+                        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                        fetch=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "bi ask: could not set READ COMMITTED isolation", exc_info=True
+                    )
+
+        if hasattr(engine, "_ensure_project_run_sql"):
+            engine._ensure_project_run_sql()
+        try:
+            return engine.run_sql(sql=sql)
+        except TypeError:
+            return engine.run_sql(sql)
+    finally:
+        if touched_timeout and previous_timeout is not None:
+            try:
+                from business_analyzer.core.config import Config as DbConfig
+
+                DbConfig.DB_TIMEOUT = previous_timeout
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _get_vanna() -> Any:
     global _vanna_instance
     with _vanna_lock:
@@ -478,13 +682,19 @@ def ask_nl(
             "row_count": 0,
         }
 
-    if hasattr(engine, "_ensure_document_exclusion"):
-        try:
-            sql = engine._ensure_document_exclusion(sql)
-        except Exception:  # noqa: BLE001
-            logger.exception("bi ask document exclusion failed")
+    try:
+        sql = prepare_ask_sql(sql, engine=engine)
+    except DocumentExclusionError as exc:
+        logger.warning("bi ask document exclusion rejected: %s", exc)
+        return {
+            "type": "error",
+            "id": ask_id,
+            "error": str(exc),
+            "ok": False,
+            "sql": sql,
+        }
 
-    if not is_read_only_sql(sql):
+    if bi_ask_readonly_enforced() and not is_read_only_sql(sql):
         return {
             "type": "error",
             "id": ask_id,
@@ -496,12 +706,10 @@ def ask_nl(
             "sql": sql,
         }
 
+    sql = inject_select_top(sql, row_limit)
+
     try:
-        if hasattr(engine, "_ensure_project_run_sql"):
-            engine._ensure_project_run_sql()
-        df = engine.run_sql(sql=sql)
-    except TypeError:
-        df = engine.run_sql(sql)
+        df = _run_ask_sql(engine, sql)
     except Exception as exc:  # noqa: BLE001
         logger.exception("bi ask run_sql failed")
         return {
