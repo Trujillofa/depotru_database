@@ -1206,17 +1206,27 @@ def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     denied = bff_client.get("/v1/bi/reports/recommended", headers={"X-API-Key": "pub"})
     assert denied.status_code == 403
 
-    # Dedicated BI audience (target). Sales still works during Inbox migration.
     ok = bff_client.get("/v1/bi/reports/recommended", headers={"X-API-Key": "bikey"})
     assert ok.status_code == 200
     assert ok.json()["audience"] == "bi"
     assert ok.json()["reports"]["items"][0]["id"] == "kpi"
 
-    sales = bff_client.get(
-        "/v1/bi/reports/recommended", headers={"X-API-Key": "saleskey"}
+    # The server-side key mapping wins over a caller-supplied audience.
+    headers = {"X-API-Key": "saleskey", "X-Audience": "bi"}
+    sales = bff_client.get("/v1/bi/reports/recommended", headers=headers)
+    assert sales.status_code == 403
+    denied_tool = bff_client.post(
+        "/v1/tools/call",
+        headers=headers,
+        json={"name": "bi.customer_orders", "params": {"terceros_id": 1}},
     )
-    assert sales.status_code == 200
-    assert sales.json()["audience"] == "sales"
+    assert denied_tool.status_code == 403
+    catalog = bff_client.get("/v1/tools", headers=headers)
+    assert catalog.status_code == 200
+    assert catalog.json()["audience"] == "sales"
+    names = {tool["name"] for tool in catalog.json()["tools"]}
+    assert "catalog.quote_search" in names
+    assert not any(name.startswith("bi.") for name in names)
 
 
 @pytest.mark.unit
