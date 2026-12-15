@@ -45,6 +45,7 @@ def test_create_ai_client_groq():
                     client, config, provider_type = create_ai_client("groq")
     assert client is fake_client
     assert provider_type == "openai"
+    assert config["max_tokens"] == 2200
     assert config["model"] == "qwen/qwen3.8-27b"
     assert config["base_url"] == "https://api.groq.com/openai/v1"
     ctor.assert_called_once_with(
@@ -90,3 +91,21 @@ def test_insights_model_for_deepseek(monkeypatch):
     assert _openai_compatible_model("deepseek") == "deepseek-chat"
     monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
     assert _openai_compatible_model("deepseek") == "deepseek-v4-flash"
+
+
+def test_groq_retrieval_budget_is_provider_specific():
+    from business_analyzer.ai import llm
+
+    for provider, expected in (("groq", {"n_results_sql": 2}), ("grok", {})):
+        with (
+            patch.object(llm.Config, "AI_PROVIDER", provider),
+            patch.object(llm, "create_query_cache"),
+            patch.object(llm, "_resolve_create_ai_client") as factory,
+            patch.object(
+                llm.ChromaDB_VectorStore, "__init__", return_value=None
+            ) as init,
+            patch.object(llm.OpenAI_Chat, "__init__", return_value=None),
+        ):
+            factory.return_value.return_value = (Mock(), {}, "openai")
+            engine = llm.LLMMixin()
+            init.assert_called_once_with(engine, config=expected)
