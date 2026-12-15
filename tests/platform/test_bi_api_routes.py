@@ -1082,6 +1082,121 @@ def test_exclusion_predicate_must_belong_to_physical_source():
 
 
 @pytest.mark.unit
+def test_quoted_alias_ownership_exact_identifier_compare():
+    """Quoted / reserved / Unicode aliases own predicates only on exact match.
+
+    Ownership compares sqlglot Identifier ``(this, quoted)`` exactly — no
+    ``strip`` / ``lower`` / casefold. Matching quoted wraps stay trusted;
+    case or quoting mismatches fail closed and get an independent wrap.
+    Seed eligible n=3, Σ=120 (FV+FE+FE).
+    """
+    from business_analyzer.ai import bi_api
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    codes = excluded_document_sql_in_list()
+    eligible_n = 3
+    eligible_sum = 120
+
+    matching_quoted = [
+        (
+            "Sales data",
+            f"SELECT DocumentosCodigo, TotalMasIva, COUNT(*) OVER() AS n FROM ("
+            f"SELECT * FROM banco_datos AS [Sales data] "
+            f"WHERE [Sales data].DocumentosCodigo NOT IN ({codes})) AS x",
+        ),
+        (
+            "Order",
+            f"SELECT DocumentosCodigo, TotalMasIva, COUNT(*) OVER() AS n FROM ("
+            f"SELECT * FROM banco_datos AS [Order] "
+            f"WHERE [Order].DocumentosCodigo NOT IN ({codes})) AS x",
+        ),
+        (
+            "Ventas año",
+            f"SELECT DocumentosCodigo, TotalMasIva, COUNT(*) OVER() AS n FROM ("
+            f"SELECT * FROM banco_datos AS [Ventas año] "
+            f"WHERE [Ventas año].DocumentosCodigo NOT IN ({codes})) AS x",
+        ),
+        (
+            "Sales data",
+            f"SELECT DocumentosCodigo, TotalMasIva, COUNT(*) OVER() AS n FROM ("
+            f'SELECT * FROM banco_datos AS "Sales data" '
+            f'WHERE "Sales data".DocumentosCodigo NOT IN ({codes})) AS x',
+        ),
+    ]
+
+    # Case mismatch and quoting mismatch must not establish ownership.
+    mismatch_cases = [
+        (
+            f"SELECT DocumentosCodigo FROM ("
+            f"SELECT * FROM banco_datos AS B "
+            f"WHERE b.DocumentosCodigo NOT IN ({codes})) AS x"
+        ),
+        (
+            f"SELECT DocumentosCodigo FROM ("
+            f"SELECT * FROM banco_datos AS b "
+            f"WHERE B.DocumentosCodigo NOT IN ({codes})) AS x"
+        ),
+        (
+            f"SELECT DocumentosCodigo FROM ("
+            f"SELECT * FROM banco_datos AS [b] "
+            f"WHERE b.DocumentosCodigo NOT IN ({codes})) AS x"
+        ),
+        (
+            f"SELECT DocumentosCodigo FROM ("
+            f"SELECT * FROM banco_datos AS b "
+            f"WHERE [b].DocumentosCodigo NOT IN ({codes})) AS x"
+        ),
+    ]
+
+    conn = _seed_synth_banco_sqlite()
+    try:
+        for _alias, sql in matching_quoted:
+            assert bi_api.verify_canonical_document_exclusions(sql) is True
+            prepared = bi_api.prepare_ask_sql(sql)
+            assert bi_api.verify_canonical_document_exclusions(prepared) is True
+            # Already-owned wrap: no extra independent wrap injected.
+            assert (
+                prepared.count(
+                    "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+                )
+                == 0
+            )
+            rows = conn.execute(prepared).fetchall()
+            got = {str(r["DocumentosCodigo"]).upper() for r in rows}
+            assert "XY" not in got and "AS" not in got
+            assert "FE" in got and "FV" in got
+            assert int(rows[0]["n"]) == eligible_n
+            assert sum(int(r["TotalMasIva"]) for r in rows) == eligible_sum
+
+        for sql in mismatch_cases:
+            assert bi_api.verify_canonical_document_exclusions(sql) is False
+            prepared = bi_api.prepare_ask_sql(sql)
+            assert bi_api.verify_canonical_document_exclusions(prepared) is True
+            assert (
+                prepared.count(
+                    "SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN"
+                )
+                >= 1
+            )
+            codes_out = _exec_sql_codes(conn, prepared)
+            assert "XY" not in codes_out
+            assert "FE" in codes_out
+
+        # Ownership helpers must not normalize identifiers.
+        import inspect
+
+        owned_src = inspect.getsource(bi_api._documentos_column_owned_by_source)
+        key_src = inspect.getsource(bi_api._sqlglot_ident_key)
+        qual_src = inspect.getsource(bi_api._banco_source_qualifier_key)
+        for src in (owned_src, key_src, qual_src):
+            assert ".strip(" not in src
+            assert ".lower(" not in src
+            assert ".casefold(" not in src
+    finally:
+        conn.close()
+
+
+@pytest.mark.unit
 def test_bi_recommended_requires_bi_scope(bff_client: TestClient, monkeypatch):
     from business_analyzer.ai import bi_api
 

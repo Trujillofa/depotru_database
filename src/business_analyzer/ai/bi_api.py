@@ -431,36 +431,66 @@ def _direct_string_values(in_expr: Any) -> set[str] | None:
     return values
 
 
-def _banco_source_qualifier(table_node: Any) -> str:
-    """Effective alias used to qualify columns for this physical ``banco_datos``.
+def _sqlglot_ident_key(node: Any) -> tuple[str, bool] | None:
+    """Exact sqlglot identifier key ``(this, quoted)`` — no strip/lower/casefold.
 
-    Explicit ``AS`` aliases win; otherwise the bare table name is the qualifier.
+    Ownership compares identifiers as sqlglot represents them so quoting and
+    case are preserved. ``TableAlias`` unwraps to its ``Identifier``.
     """
-    alias = (getattr(table_node, "alias", None) or "").strip()
-    if alias:
-        return alias
-    return (getattr(table_node, "name", None) or "banco_datos").strip()
+    from sqlglot import exp
+
+    if node is None:
+        return None
+    if isinstance(node, exp.Identifier):
+        return (node.this, bool(node.args.get("quoted")))
+    if isinstance(node, exp.TableAlias):
+        return _sqlglot_ident_key(node.this)
+    return None
+
+
+def _banco_source_qualifier_key(table_node: Any) -> tuple[str, bool] | None:
+    """Effective alias key for this physical ``banco_datos`` source.
+
+    Explicit ``AS`` aliases win; otherwise the bare table Identifier is used.
+    """
+    alias = table_node.args.get("alias")
+    if alias is not None:
+        key = _sqlglot_ident_key(alias)
+        if key is not None:
+            return key
+    key = _sqlglot_ident_key(table_node.this)
+    if key is not None:
+        return key
+    name = getattr(table_node, "name", None)
+    if isinstance(name, str) and name:
+        return (name, False)
+    return ("banco_datos", False)
 
 
 def _documentos_column_owned_by_source(column: Any, table_node: Any) -> bool:
     """True when ``DocumentosCodigo`` refers to ``table_node``, not an outer alias.
 
-    Qualified columns must match the source's effective alias. Unqualified
-    columns are accepted only for the single-table, join-free wrap shape the
-    caller already requires — local ownership is then unambiguous.
+    Qualified columns must match the source's effective alias Identifier exactly
+    (same ``this`` and ``quoted``). Unqualified columns are accepted only for
+    the single-table, join-free wrap shape the caller already requires — local
+    ownership is then unambiguous. Never trusts outer/unrelated aliases.
     """
     from sqlglot import exp
 
     if not isinstance(column, exp.Column):
         return False
-    name = (getattr(column, "name", None) or "").lower()
-    if name != "documentoscodigo":
+    name_node = column.this
+    if isinstance(name_node, exp.Identifier):
+        if name_node.this != "DocumentosCodigo":
+            return False
+    elif (getattr(column, "name", None) or "") != "DocumentosCodigo":
         return False
-    qualifier = (getattr(column, "table", None) or "").strip()
-    if not qualifier:
+    qualifier_node = column.args.get("table")
+    if qualifier_node is None:
         return True
-    expected = _banco_source_qualifier(table_node)
-    return bool(expected) and qualifier.lower() == expected.lower()
+    expected = _banco_source_qualifier_key(table_node)
+    actual = _sqlglot_ident_key(qualifier_node)
+    return expected is not None and actual is not None and expected == actual
 
 
 def _is_safe_banco_wrap_source(node: Any) -> bool:
