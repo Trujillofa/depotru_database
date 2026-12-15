@@ -50,10 +50,16 @@ _DANGEROUS_SQL = (
 )
 
 _BANCO_DATOS_RE = re.compile(r"\bbanco_datos\b", flags=re.IGNORECASE)
-# Naked FROM/JOIN table refs (optional dbo / brackets / alias).
+# Naked FROM/JOIN/comma table refs (optional dbo / brackets / alias).
+# Comma covers MSSQL ``FROM a, banco_datos b`` multi-table lists.
 _BANCO_TABLE_REF_RE = re.compile(
-    r"\b(from|join)\s+(?:\[?dbo\]?\.)?\[?banco_datos\]?"
-    r"(?:\s+(?:as\s+)?([A-Za-z_][\w]*))?",
+    r"(?:"
+    r"(?P<kw>\b(?:from|join))\s+"
+    r"|"
+    r"(?P<comma>,)\s*"
+    r")"
+    r"(?:\[?dbo\]?\.)?\[?banco_datos\]?"
+    r"(?:\s+(?:as\s+)?(?P<alias>[A-Za-z_][\w]*))?",
     flags=re.IGNORECASE,
 )
 # Safe wrap produced by apply_canonical_document_exclusion.
@@ -416,10 +422,11 @@ def verify_canonical_document_exclusions(sql: str) -> bool:
     """Return True when every ``banco_datos`` table ref is source-filtered.
 
     Non-``banco_datos`` SQL is allowed without a document filter. For document
-    queries, each ``FROM``/``JOIN banco_datos`` must sit inside a
-    ``(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN (<canonical>))``
+    queries, each ``FROM``/``JOIN``/comma-list ``banco_datos`` must sit inside
+    a ``(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN (<canonical>))``
     wrap — presence of some other ``NOT IN`` list alone is not enough (OR and
-    business filters must not be able to bypass exclusions).
+    business filters must not be able to bypass exclusions). Fail-closed when
+    any bare table ref remains outside a verified wrap.
     """
     if not sql_requires_document_exclusion(sql):
         return True
@@ -438,7 +445,8 @@ def verify_canonical_document_exclusions(sql: str) -> bool:
         return any(start <= pos < end for start, end in safe_spans)
 
     for match in _BANCO_TABLE_REF_RE.finditer(text):
-        # The FROM/JOIN keyword starts the ref; the table token follows.
+        # Keyword/comma starts the ref; bare comma-list refs must not slip past
+        # a verifier that only understood FROM/JOIN.
         if not _inside_safe(match.start()):
             return False
     return True
@@ -449,8 +457,8 @@ def apply_canonical_document_exclusion(sql: str) -> str:
 
     Preserves existing business predicates (e.g. ``DocumentosCodigo NOT IN
     ('FV')``). Does **not** rewrite or clobber other ``DocumentosCodigo``
-    filters. Nested/join/OR queries get a filtered subquery per table ref so
-    excluded codes cannot leak through operator precedence.
+    filters. Nested/join/comma-list/OR queries get a filtered subquery per
+    table ref so excluded codes cannot leak through operator precedence.
     """
     if not sql or not sql_requires_document_exclusion(sql):
         return sql
@@ -459,14 +467,16 @@ def apply_canonical_document_exclusion(sql: str) -> str:
     wrap_core = f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes}))"
 
     def _replace(match: re.Match[str]) -> str:
-        keyword = match.group(1)
-        alias_raw = match.group(2)
+        keyword = match.group("kw")
+        comma = match.group("comma")
+        alias_raw = match.group("alias")
+        prefix = f"{keyword} " if keyword else f"{comma} "
         if alias_raw and alias_raw.lower() in _SQL_RESERVED_ALIAS:
-            # ``FROM banco_datos WHERE`` / ``JOIN ... ON`` — not an alias.
-            # Keep the reserved token in place after the wrap.
-            return f"{keyword} {wrap_core} AS banco_datos {alias_raw}"
+            # ``FROM banco_datos WHERE`` / ``JOIN ... ON`` / ``, banco_datos WHERE``
+            # — reserved token is not an alias; keep it after the wrap.
+            return f"{prefix}{wrap_core} AS banco_datos {alias_raw}"
         alias = alias_raw or "banco_datos"
-        return f"{keyword} {wrap_core} AS {alias}"
+        return f"{prefix}{wrap_core} AS {alias}"
 
     # One-pass sub: replacement text is not re-scanned, so the inner
     # ``FROM banco_datos`` inside the wrap stays as the source table.
@@ -559,7 +569,12 @@ def _find_outer_select_index(sql: str) -> Optional[int]:
 
 
 def inject_select_top(sql: str, limit: int) -> str:
-    """Inject/replace TOP on the outermost SELECT (MSSQL-safe with DISTINCT/CTE)."""
+    """Inject/replace TOP on the outermost SELECT (MSSQL-safe with DISTINCT/CTE).
+
+    Preserves an existing outer TOP when it is already at or below the
+    configured cap: ``effective = min(requested_top, cap)``. Larger TOP
+    values (and missing TOP) are clamped to ``cap``.
+    """
     cap = max(1, int(limit))
     text = str(sql).strip()
     outer = _find_outer_select_index(text)
@@ -568,6 +583,14 @@ def inject_select_top(sql: str, limit: int) -> str:
 
     head = text[:outer]
     rest = text[outer:]
+    existing_top: Optional[int] = None
+    top_match = re.match(
+        r"(?is)^select(\s+distinct)?\s+top\s*\(?\s*(\d+)\s*\)?\s*",
+        rest,
+    )
+    if top_match:
+        existing_top = int(top_match.group(2))
+    effective = min(existing_top, cap) if existing_top is not None else cap
     # Strip any existing TOP n / TOP (n) so CTEs and large TOP cannot bypass cap.
     rest = re.sub(
         r"(?is)^select(\s+distinct)?\s+top\s*\(?\s*\d+\s*\)?\s*",
@@ -578,38 +601,58 @@ def inject_select_top(sql: str, limit: int) -> str:
     if re.match(r"(?is)^select\s+distinct\b", rest):
         rest = re.sub(
             r"(?is)^select\s+distinct\b",
-            f"SELECT DISTINCT TOP {cap}",
+            f"SELECT DISTINCT TOP {effective}",
             rest,
             count=1,
         )
     elif re.match(r"(?is)^select\b", rest):
-        rest = re.sub(r"(?is)^select\b", f"SELECT TOP {cap}", rest, count=1)
+        rest = re.sub(r"(?is)^select\b", f"SELECT TOP {effective}", rest, count=1)
     return head + rest
 
 
 def _run_ask_sql(engine: Any, sql: str) -> Any:
-    """Execute ask SQL read-only with per-call timeout (no global Config mutation)."""
+    """Execute ask SQL via Database.execute_readonly_query only (no run_sql)."""
     if not is_read_only_sql(sql):
         raise PermissionError("BI ask only allows SELECT/WITH statements.")
 
     timeout = ask_query_timeout_seconds()
     db = getattr(engine, "db", None) or getattr(engine, "_db", None)
+    if db is None or not hasattr(db, "execute_readonly_query"):
+        raise RuntimeError(
+            "BI ask requires Database.execute_readonly_query on the Vanna "
+            "engine (engine.db); unrestricted run_sql fallback is disabled."
+        )
 
-    if db is not None and hasattr(db, "execute_readonly_query"):
-        rows = db.execute_readonly_query(sql, timeout=timeout)
-        try:
-            import pandas as pd
-
-            return pd.DataFrame(rows or [])
-        except Exception:  # noqa: BLE001
-            return rows
-
-    if hasattr(engine, "_ensure_project_run_sql"):
-        engine._ensure_project_run_sql()
+    rows = db.execute_readonly_query(sql, timeout=timeout)
     try:
-        return engine.run_sql(sql=sql)
-    except TypeError:
-        return engine.run_sql(sql)
+        import pandas as pd
+
+        return pd.DataFrame(rows or [])
+    except Exception:  # noqa: BLE001
+        return rows
+
+
+def _attach_database_to_vanna(vn: Any, db: Any) -> None:
+    """Wire the shared Database onto a Vanna engine for the BI ask path."""
+    if db is None:
+        raise RuntimeError("BI ask: get_database() returned None")
+    if not hasattr(db, "execute_readonly_query"):
+        raise RuntimeError(
+            "BI ask: Database missing execute_readonly_query; "
+            "cannot enforce read-only execution"
+        )
+    vn.db = db
+    vn._db = db
+    # Keep project run_sql bound for non-ask callers; ask never uses it.
+    if hasattr(vn, "_ensure_project_run_sql"):
+        vn._ensure_project_run_sql()
+    elif not getattr(vn, "run_sql_is_set", False):
+
+        def _run(sql: str, **_kwargs: Any) -> Any:
+            return db.execute_query(sql)
+
+        vn.run_sql = _run
+        vn.run_sql_is_set = True
 
 
 def _get_vanna() -> Any:
@@ -618,29 +661,19 @@ def _get_vanna() -> Any:
         if _vanna_instance is not None:
             return _vanna_instance
         if _vanna_factory is not None:
+            # Test/prod hook: factory must attach engine.db with
+            # execute_readonly_query (ask refuses unrestricted run_sql).
             _vanna_instance = _vanna_factory()
             return _vanna_instance
         # Lazy import of the live EnhancedAIVanna entry (heavy).
         from vanna_grok import EnhancedAIVanna
 
         vn = EnhancedAIVanna()
-        # Connect + train are owned by vanna_grok.main; for BFF we only need
-        # generate_sql + run_sql when the process already has DB env.
-        try:
-            from business_analyzer.core.db_factory import get_database
+        # Connect + train are owned by vanna_grok.main; for BFF ask we wire
+        # Database explicitly so _run_ask_sql can require read-only execution.
+        from business_analyzer.core.db_factory import get_database
 
-            db = get_database(reuse=True)
-            if hasattr(vn, "_ensure_project_run_sql"):
-                vn._ensure_project_run_sql()
-            elif not getattr(vn, "run_sql_is_set", False):
-
-                def _run(sql: str, **_kwargs: Any) -> Any:
-                    return db.execute_query(sql)
-
-                vn.run_sql = _run
-                vn.run_sql_is_set = True
-        except Exception:  # noqa: BLE001
-            logger.exception("bi ask: could not wire Database into Vanna")
+        _attach_database_to_vanna(vn, get_database(reuse=True))
         _vanna_instance = vn
         return _vanna_instance
 

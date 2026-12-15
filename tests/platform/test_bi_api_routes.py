@@ -306,12 +306,152 @@ def test_ask_timeout_and_readonly_isolation(monkeypatch):
     assert "TOP 5000" not in rewritten.upper()
     assert re.match(r"(?is)^SELECT TOP 25\b", rewritten)
 
+    # Smaller requested TOP must be preserved (min(requested, cap)).
+    preserved = bi_api.inject_select_top("SELECT TOP 1 a FROM t", 100)
+    assert re.match(r"(?is)^SELECT TOP 1\b", preserved)
+    assert "TOP 100" not in preserved.upper()
+    preserved_paren = bi_api.inject_select_top("SELECT TOP (1) a FROM t", 100)
+    assert re.match(r"(?is)^SELECT TOP 1\b", preserved_paren)
+    preserved_distinct = bi_api.inject_select_top(
+        "SELECT DISTINCT TOP 1 marca FROM t", 100
+    )
+    assert re.match(r"(?is)^SELECT DISTINCT TOP 1\b", preserved_distinct)
+
     cte = bi_api.inject_select_top(
         "WITH x AS (SELECT a FROM t) SELECT a FROM x",
         15,
     )
     assert re.search(r"(?is)\)\s*SELECT TOP 15\b", cte)
     assert not re.search(r"(?is)WITH x AS \(SELECT TOP", cte)
+
+
+@pytest.mark.unit
+def test_comma_table_list_excludes_xy_preserves_fv_on_rows():
+    """Comma FROM lists must wrap every banco_datos ref; assert returned rows."""
+    from business_analyzer.ai import bi_api
+
+    # Historical leak: first FROM wrapped, trailing `, banco_datos` accepted bare.
+    leaky = (
+        "SELECT DocumentosCodigo, TotalMasIva "
+        "FROM banco_datos a, productos_adicional b, banco_datos c "
+        "WHERE a.DocumentosCodigo NOT IN ('FV')"
+    )
+    prepared = bi_api.prepare_ask_sql(leaky)
+    assert bi_api.verify_canonical_document_exclusions(prepared)
+    # Both source refs wrapped (two filtered subqueries).
+    assert (
+        prepared.lower().count(
+            "select * from banco_datos where documentoscodigo not in"
+        )
+        == 2
+    )
+    assert "NOT IN ('FV')" in prepared or 'NOT IN ("FV")' in prepared
+
+    rows = _simulate_wrapped_banco_rows(prepared, _SYNTH_BANCO)
+    codes = set(rows["DocumentosCodigo"].astype(str).str.upper())
+    assert "XY" not in codes
+    assert "AS" not in codes
+    assert "FV" not in codes  # business filter preserved
+    assert "FE" in codes
+
+    # Leading non-document table then comma banco_datos.
+    trailing = (
+        "SELECT DocumentosCodigo, TotalMasIva "
+        "FROM productos_adicional pa, banco_datos bd "
+        "WHERE bd.DocumentosCodigo NOT IN ('FV')"
+    )
+    prepared_trailing = bi_api.prepare_ask_sql(trailing)
+    assert bi_api.verify_canonical_document_exclusions(prepared_trailing)
+    rows_t = _simulate_wrapped_banco_rows(prepared_trailing, _SYNTH_BANCO)
+    codes_t = set(rows_t["DocumentosCodigo"].astype(str).str.upper())
+    assert "XY" not in codes_t
+    assert "FV" not in codes_t
+    assert "FE" in codes_t
+
+
+@pytest.mark.unit
+def test_run_ask_sql_requires_readonly_no_legacy_fallback():
+    from business_analyzer.ai import bi_api
+
+    class LegacyOnlyEngine:
+        def run_sql(self, sql=None, **kwargs):
+            raise AssertionError("legacy run_sql must not be used")
+
+    with pytest.raises(RuntimeError, match="execute_readonly_query"):
+        bi_api._run_ask_sql(LegacyOnlyEngine(), "SELECT 1 AS n")
+
+
+@pytest.mark.unit
+def test_full_init_execution_uses_readonly_preserves_fv(monkeypatch):
+    """Init → ask_nl execution must call execute_readonly_query, not run_sql."""
+    import sys
+    import types
+
+    from business_analyzer.ai import bi_api
+
+    bi_api.set_vanna_factory(None)
+    readonly_sql: list[str] = []
+
+    class MockDB:
+        def execute_readonly_query(self, sql, timeout=None):
+            readonly_sql.append(sql)
+            # Simulate DB applying the wrapped exclusion + preserved FV filter.
+            return _simulate_wrapped_banco_rows(sql, _SYNTH_BANCO).to_dict(
+                orient="records"
+            )
+
+        def execute_query(self, sql):
+            raise AssertionError("execute_query must not be used on ask path")
+
+    class FakeEnhanced:
+        def __init__(self):
+            self.run_sql_is_set = False
+            self.db = None
+            self._db = None
+
+        def _ensure_project_run_sql(self):
+            # Legacy bind path historically used without attaching db — ask must
+            # still require engine.db.execute_readonly_query after _get_vanna.
+            self.run_sql_is_set = True
+
+        def generate_sql(self, question, allow_llm_to_see_data=False):
+            return (
+                "SELECT DocumentosCodigo, TotalMasIva FROM banco_datos "
+                "WHERE DocumentosCodigo NOT IN ('FV')"
+            )
+
+        def run_sql(self, sql=None, **kwargs):
+            raise AssertionError("legacy run_sql must not be used")
+
+    mock_db = MockDB()
+    fake_mod = types.ModuleType("vanna_grok")
+    fake_mod.EnhancedAIVanna = FakeEnhanced
+    monkeypatch.setitem(sys.modules, "vanna_grok", fake_mod)
+    monkeypatch.setattr(
+        "business_analyzer.core.db_factory.get_database",
+        lambda reuse=True: mock_db,
+    )
+
+    try:
+        out = bi_api.ask_nl("ventas sin FV")
+        engine = bi_api._get_vanna()
+        assert engine.db is mock_db
+        assert engine._db is mock_db
+    finally:
+        bi_api.set_vanna_factory(None)
+
+    assert out["ok"] is True
+    assert len(readonly_sql) == 1
+    executed = readonly_sql[0]
+    assert "NOT IN ('FV')" in executed or 'NOT IN ("FV")' in executed
+    for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
+        assert f"'{code}'" in executed
+    assert bi_api.verify_canonical_document_exclusions(executed)
+
+    codes = {r["DocumentosCodigo"] for r in out["rows"]}
+    assert "XY" not in codes
+    assert "FV" not in codes
+    assert "FE" in codes
 
 
 @pytest.mark.unit
