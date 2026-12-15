@@ -5,13 +5,17 @@ agrega el costo operativo real de conductores y vehículos según el libro mayor
 de J3System:
 
 - Conductor: core mensual = 520506 + 520515 + 520527 (sueldo + horas extras +
-  auxilio de transporte) × 1,5 / 30 días.
+  auxilio de transporte) × 1,5.
 - Vehículo: costos contables del centro de costo de la placa (combustible,
   peajes, mantenimiento, seguros/SOAT, depreciación, impuesto, viajes/comidas/
-  parqueo, cargue/descargue y otros) en el mes, divididos por 30 días, con
-  promedio móvil de 12 meses como referencia estándar.
-- Cargue: costo del día × días del cargue en modo ``daily``; o absorción del
-  100% del costo mensual entre los cargues de la placa en modo ``monthly``.
+  parqueo, cargue/descargue y otros) en el mes y promedio móvil de 12 meses.
+- Centro genérico ``VEHICULOS``: nómina y gastos comunes de la flota,
+  repartidos entre placas según sus días con peajes.
+- Día operativo: costo mensual / días hábiles del mes (lunes a sábado sin
+  festivos colombianos).
+- Cargue: costo diario × días reales del viaje. Los días salen de la columna
+  ``Dias`` del archivo o, si falta, de las fechas de los recibos de peaje
+  escritas en el detalle contable.
 
 Solo lectura. Las consultas están parametrizadas con ``%s`` y excluyen los
 documentos canónicos de prueba/traslados y los cierres ``CIE``.
@@ -21,10 +25,11 @@ from __future__ import annotations
 
 import calendar
 import html as html_lib
+import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -32,6 +37,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from business_analyzer.analysis.customer_contact import es_festivo_colombia
 from business_analyzer.core.db_factory import get_database
 from depotru_kernel.documents import (
     CANONICAL_EXCLUDED_DOCUMENT_CODES,
@@ -125,6 +131,15 @@ ALL_CATEGORY_KEYS: tuple[str, ...] = tuple(
     [key for key, _, _ in VEHICLE_COST_CATEGORIES] + ["otros"]
 )
 
+# Peajes: la fecha real del paso viene escrita en el detalle contable.
+TOLL_ACCOUNTS: tuple[str, ...] = ("52559501", "51559501", "515595")
+TRANSPORT_DEPRECIATION_ACCOUNTS: tuple[str, ...] = ("526035", "516035")
+GENERIC_CENTER_PREFIX = "VEHICULOS"
+TRIP_LOOKAHEAD_DAYS = 4
+TOLL_POSTING_LAG_DAYS = 45
+SPIKE_RATIO = 1.5
+_TOLL_DATE_RE = re.compile(r"(\d{1,2})\s*[-/]+\s*(\d{1,2})\s*[-/]+\s*(\d{4})")
+
 # Columnas opcionales del reporte de flete que alimenta este reporte.
 _FREIGHT_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "cargue": ("cargue", "cargue_id", "despacho", "viaje"),
@@ -153,14 +168,14 @@ class TransportCostConfig:
     """Parámetros del modelo de costo operativo."""
 
     loading_factor: float = 1.5
-    driver_days: int = 30
+    working_days: int | None = None  # None: lunes a sábado sin festivos
     trailing_months: int = 12
 
     def __post_init__(self) -> None:
         if self.loading_factor <= 0:
             raise ValueError("loading_factor debe ser positivo")
-        if self.driver_days <= 0:
-            raise ValueError("driver_days debe ser positivo")
+        if self.working_days is not None and self.working_days <= 0:
+            raise ValueError("working_days debe ser positivo")
         if self.trailing_months <= 0:
             raise ValueError("trailing_months debe ser positivo")
 
@@ -591,6 +606,166 @@ def _shift_month_start(year: int, month: int, delta_months: int) -> date:
     return date(y, m0 + 1, 1)
 
 
+def working_days_in_month(year: int, month: int) -> int:
+    """Días operativos de la flota: lunes a sábado sin festivos colombianos."""
+    last_day = calendar.monthrange(year, month)[1]
+    return sum(
+        1
+        for day in range(1, last_day + 1)
+        if (current := date(year, month, day)).weekday() < 6
+        and not es_festivo_colombia(current)
+    )
+
+
+def parse_toll_date(detalle: Any, posted: date) -> date | None:
+    """Fecha del paso por peaje escrita en el detalle contable.
+
+    El texto trae la fecha del recibo (``THS524 PEAJE ALTAMIRA 20-11-2026``).
+    Tolera separadores dobles (``28--10-2026``) y corrige fechas posteriores a
+    la fecha de registro (``25-12-2026`` registrado en noviembre) llevándolas
+    al mes de registro.
+    """
+    match = _TOLL_DATE_RE.search(str(detalle or ""))
+    if not match:
+        return None
+    day, month, year = (int(part) for part in match.groups())
+    try:
+        toll_date = date(year, month, day)
+    except ValueError:
+        return None
+    if toll_date > posted:
+        try:
+            toll_date = date(posted.year, posted.month, day)
+        except ValueError:
+            return None
+        if toll_date > posted:
+            return None
+    return toll_date
+
+
+def _fetch_toll_passes(
+    db: Any, start: date, end_exclusive: date
+) -> dict[int, dict[date, int]]:
+    """Pasos por peaje por centro de flota y fecha real del recibo."""
+    excluded_sql = excluded_document_sql_in_list()
+    accounts = ", ".join(f"'{code}'" for code in TOLL_ACCOUNTS)
+    posted_until = end_exclusive + timedelta(days=TOLL_POSTING_LAG_DAYS)
+    sql = f"""
+SELECT det.SubCentroCostoID AS center_id,
+       m.MovimientoFecha AS fecha,
+       ISNULL(det.MovimientoDetalleDetalle, m.MovimientoDetalle) AS detalle
+FROM ConMovimiento m
+JOIN ConMovimientoDetalle det ON det.MovimientoID = m.MovimientoID
+JOIN AdmDocumentos dc ON dc.DocumentosID = m.DocumentosID
+JOIN AdmCuentasPuc p ON p.CuentasPucID = det.CuentasPucID
+JOIN AdmSubCentroCosto s ON s.SubCentroCostoID = det.SubCentroCostoID
+WHERE s.CentroCostoID = 3
+  AND m.MovimientoFecha >= %s
+  AND m.MovimientoFecha < %s
+  AND dc.DocumentosCodigo NOT IN ({excluded_sql})
+  AND dc.DocumentosCodigo <> 'CIE'
+  AND p.CuentasPucCodigo IN ({accounts})
+  AND (CASE WHEN det.MovimientoDetalleTipo = 'D'
+            THEN det.MovimientoDetalleValor
+            ELSE -det.MovimientoDetalleValor END) > 0
+"""
+    window_end = end_exclusive + timedelta(days=TRIP_LOOKAHEAD_DAYS)
+    out: dict[int, dict[date, int]] = defaultdict(lambda: defaultdict(int))
+    for row in db.execute_query(sql, (start.isoformat(), posted_until.isoformat())):
+        posted = row.get("fecha")
+        if isinstance(posted, datetime):
+            posted = posted.date()
+        elif not isinstance(posted, date):
+            posted = _parse_date(posted)
+        toll_date = parse_toll_date(row.get("detalle"), posted)
+        if toll_date is None or not (start <= toll_date < window_end):
+            continue
+        out[int(row["center_id"])][toll_date] += 1
+    return {cid: dict(days) for cid, days in out.items()}
+
+
+def _fetch_unallocated_transport_depreciation(
+    db: Any, start: date, end_exclusive: date
+) -> float:
+    """Depreciación de equipo de transporte registrada fuera de la flota."""
+    excluded_sql = excluded_document_sql_in_list()
+    accounts = ", ".join(f"'{code}'" for code in TRANSPORT_DEPRECIATION_ACCOUNTS)
+    sql = f"""
+SELECT CAST(SUM(CASE WHEN det.MovimientoDetalleTipo = 'D'
+                     THEN det.MovimientoDetalleValor
+                     ELSE -det.MovimientoDetalleValor END) AS bigint)
+       AS depreciation_cop
+FROM ConMovimiento m
+JOIN ConMovimientoDetalle det ON det.MovimientoID = m.MovimientoID
+JOIN AdmDocumentos dc ON dc.DocumentosID = m.DocumentosID
+JOIN AdmCuentasPuc p ON p.CuentasPucID = det.CuentasPucID
+LEFT JOIN AdmSubCentroCosto s ON s.SubCentroCostoID = det.SubCentroCostoID
+WHERE ISNULL(s.CentroCostoID, -1) <> 3
+  AND m.MovimientoFecha >= %s
+  AND m.MovimientoFecha < %s
+  AND dc.DocumentosCodigo NOT IN ({excluded_sql})
+  AND dc.DocumentosCodigo <> 'CIE'
+  AND p.CuentasPucCodigo IN ({accounts})
+"""
+    rows = db.execute_query(sql, (start.isoformat(), end_exclusive.isoformat()))
+    return float((rows[0].get("depreciation_cop") if rows else 0.0) or 0.0)
+
+
+def infer_trip_days(
+    cargues: Sequence[FreightCargueInput],
+    plate_toll_passes: Mapping[str, Mapping[date, int]],
+    month_end: date,
+) -> list[tuple[float | None, str]]:
+    """Días reales de viaje por cargue reconstruidos desde los peajes.
+
+    Para cada cargue toma el primer día con peajes entre la fecha del cargue y
+    ``TRIP_LOOKAHEAD_DAYS`` días después (sin llegar al siguiente cargue de la
+    misma placa) y extiende el bloque mientras haya peajes en días
+    consecutivos. Si el bloque termina al cierre del mes con un número impar de
+    pasos, se suma un día de retorno no visible en el mes. Los cargues de la
+    misma placa y fecha comparten el viaje y se reparten sus días.
+    Retorna ``(dias, nota)``; ``dias`` es ``None`` si no hay peajes.
+    """
+    groups: dict[tuple[str, date], list[int]] = defaultdict(list)
+    for idx, item in enumerate(cargues):
+        groups[(item.vehiculo, item.fecha)].append(idx)
+    result: list[tuple[float | None, str]] = [(None, "")] * len(cargues)
+    for (plate, fecha), indexes in groups.items():
+        passes = plate_toll_passes.get(plate, {})
+        days = sorted(passes)
+        later = sorted({f for (p, f) in groups if p == plate and f > fecha})
+        limit = later[0] if later else date.max
+        lookahead = fecha + timedelta(days=TRIP_LOOKAHEAD_DAYS)
+        candidates = [d for d in days if fecha <= d <= lookahead and d < limit]
+        if not candidates:
+            note = "sin peajes en la ventana del cargue"
+            for idx in indexes:
+                result[idx] = (None, note)
+            continue
+        trip = [candidates[0]]
+        for current in days:
+            if current > trip[-1] and (current - trip[-1]).days <= 1:
+                if current >= limit:
+                    break
+                trip.append(current)
+        span = float((trip[-1] - trip[0]).days + 1)
+        total_passes = sum(passes[d] for d in trip)
+        return_added = total_passes % 2 == 1 and trip[-1] >= month_end - timedelta(
+            days=1
+        )
+        if return_added:
+            span += 1.0
+        note = "peajes " + ",".join(d.strftime("%d/%m") for d in trip)
+        if return_added:
+            note += " +1 dia retorno"
+        share = span / len(indexes)
+        if len(indexes) > 1:
+            note += f" (viaje compartido por {len(indexes)} cargues)"
+        for idx in indexes:
+            result[idx] = (share, note)
+    return result
+
+
 def _build_plate_metrics(
     *,
     plate_map: Mapping[str, int],
@@ -598,15 +773,17 @@ def _build_plate_metrics(
     vehicle_month: Mapping[int, Mapping[str, float]],
     vehicle_12m: Mapping[int, Mapping[str, float]],
     payroll_centers: Mapping[int, Mapping[str, float]],
+    generic_month_share: Mapping[int, float],
+    generic_12m_share: Mapping[int, float],
+    road_days: Mapping[int, int],
     config: TransportCostConfig,
-    days_months: int,
+    working_days: int,
 ) -> dict[str, dict[str, Any]]:
     metrics: dict[str, dict[str, Any]] = {}
     for plate, center_id in plate_map.items():
         pay = payroll_centers.get(center_id, {})
         core = float(pay.get("core") or 0.0)
         standard_monthly = core * config.loading_factor
-        standard_daily = standard_monthly / config.driver_days
         actual_monthly = float(pay.get("nomina_total") or 0.0)
 
         month_cats = _empty_categories()
@@ -621,6 +798,8 @@ def _build_plate_metrics(
         vehicle_month_total = sum(month_cats.values())
         vehicle_12m_total = sum(twelve_cats.values())
         vehicle_12m_avg_month = vehicle_12m_total / config.trailing_months
+        generic_month = float(generic_month_share.get(center_id, 0.0))
+        generic_12m = float(generic_12m_share.get(center_id, 0.0))
         metrics[plate] = {
             "vehiculo": plate,
             "center_id": center_id,
@@ -631,17 +810,17 @@ def _build_plate_metrics(
             "driver_auxilio": float(pay.get("auxilio") or 0.0),
             "driver_core_monthly": core,
             "driver_standard_monthly": standard_monthly,
-            "driver_standard_daily": standard_daily,
+            "driver_standard_daily": standard_monthly / working_days,
             "driver_actual_monthly": actual_monthly,
-            "driver_actual_daily": actual_monthly / config.driver_days,
+            "driver_actual_daily": actual_monthly / working_days,
             "driver_actual_loading_ratio": _safe_div(actual_monthly, core),
             "vehicle_monthly_categories": month_cats,
             "vehicle_monthly_total": vehicle_month_total,
-            "vehicle_daily_actual": vehicle_month_total / days_months,
+            "vehicle_daily_actual": vehicle_month_total / working_days,
             "vehicle_12m_categories": twelve_cats,
             "vehicle_12m_total": vehicle_12m_total,
             "vehicle_12m_monthly_avg": vehicle_12m_avg_month,
-            "vehicle_12m_daily": vehicle_12m_avg_month / days_months,
+            "vehicle_12m_daily": vehicle_12m_avg_month / working_days,
             "vehicle_other_total": (
                 month_cats["viajes_comidas_parqueo"]
                 + month_cats["cargue_descargue"]
@@ -649,6 +828,11 @@ def _build_plate_metrics(
                 + month_cats["impuesto"]
                 + month_cats["otros"]
             ),
+            "generic_monthly": generic_month,
+            "generic_daily": generic_month / working_days,
+            "generic_12m_monthly": generic_12m,
+            "generic_12m_daily": generic_12m / working_days,
+            "road_days_month": int(road_days.get(center_id, 0)),
         }
     return metrics
 
@@ -658,12 +842,14 @@ def run_transport_cost_report(
     *,
     db_j3: Any | None = None,
     days_per_cargue: float = 1.0,
-    allocation_mode: str = "daily",
     config: TransportCostConfig | None = None,
 ) -> dict[str, Any]:
-    """Construir el reporte de costo operativo real a partir de ``Por_Cargue``."""
-    if allocation_mode not in {"daily", "monthly"}:
-        raise ValueError("allocation_mode debe ser 'daily' o 'monthly'")
+    """Construir el reporte de costo operativo real a partir de ``Por_Cargue``.
+
+    Días por cargue, en orden de prioridad: columna ``Dias`` del archivo,
+    días reconstruidos con los peajes de J3System y, si no hay peajes,
+    ``days_per_cargue``.
+    """
     if days_per_cargue <= 0:
         raise ValueError("days_per_cargue debe ser positivo")
     cfg = config or TransportCostConfig()
@@ -671,21 +857,64 @@ def run_transport_cost_report(
     period = _resolve_period(cargues)
     start: date = period["start"]
     end_exclusive: date = period["end_exclusive"]
-    days_months = int(period["days"])
+    working_days = cfg.working_days or working_days_in_month(
+        period["year"], period["month"]
+    )
 
     j3 = db_j3 or get_database("J3System")
     centers = _fetch_fleet_centers(j3)
     plate_map = _resolve_plate_centers([c.vehiculo for c in cargues], centers)
     target_centers = sorted(set(plate_map.values()))
+    generic_ids = sorted(
+        cid
+        for cid, name in centers.items()
+        if _norm_token(name).startswith(GENERIC_CENTER_PREFIX)
+    )
+    fleet_plate_ids = sorted(cid for cid in centers if cid not in generic_ids)
+    cost_centers = sorted(set(target_centers) | set(generic_ids))
 
-    vehicle_month = _fetch_vehicle_costs(j3, start, end_exclusive, target_centers)
+    vehicle_month = _fetch_vehicle_costs(j3, start, end_exclusive, cost_centers)
     start_12m = _shift_month_start(
         period["year"], period["month"], -(cfg.trailing_months - 1)
     )
-    vehicle_12m = _fetch_vehicle_costs(j3, start_12m, end_exclusive, target_centers)
-    payroll_centers, employees = _fetch_payroll(
-        j3, start, end_exclusive, target_centers
+    vehicle_12m = _fetch_vehicle_costs(j3, start_12m, end_exclusive, cost_centers)
+    payroll_centers, employees = _fetch_payroll(j3, start, end_exclusive, cost_centers)
+    payroll_generic_12m: dict[int, dict[str, float]] = {}
+    if generic_ids:
+        payroll_generic_12m, _ = _fetch_payroll(
+            j3, start_12m, end_exclusive, generic_ids
+        )
+    toll_passes = _fetch_toll_passes(j3, start, end_exclusive)
+    depreciation_month = _fetch_unallocated_transport_depreciation(
+        j3, start, end_exclusive
     )
+
+    # Centro genérico VEHICULOS: costo total (nómina real + clase 5) repartido
+    # entre las placas de la flota según sus días con peajes en el mes.
+    generic_month_total = sum(
+        sum((vehicle_month.get(cid) or {}).values())
+        + float((payroll_centers.get(cid) or {}).get("nomina_total") or 0.0)
+        for cid in generic_ids
+    )
+    generic_12m_avg = (
+        sum(
+            sum((vehicle_12m.get(cid) or {}).values())
+            + float((payroll_generic_12m.get(cid) or {}).get("nomina_total") or 0.0)
+            for cid in generic_ids
+        )
+        / cfg.trailing_months
+    )
+    road_days = {
+        cid: sum(1 for d in toll_passes.get(cid, {}) if start <= d < end_exclusive)
+        for cid in fleet_plate_ids
+    }
+    total_road_days = sum(road_days.values())
+    if total_road_days:
+        weights = {cid: road_days[cid] / total_road_days for cid in fleet_plate_ids}
+    else:
+        weights = {cid: 1.0 / len(fleet_plate_ids) for cid in fleet_plate_ids}
+    generic_month_share = {cid: generic_month_total * w for cid, w in weights.items()}
+    generic_12m_share = {cid: generic_12m_avg * w for cid, w in weights.items()}
 
     plate_metrics = _build_plate_metrics(
         plate_map=plate_map,
@@ -693,57 +922,62 @@ def run_transport_cost_report(
         vehicle_month=vehicle_month,
         vehicle_12m=vehicle_12m,
         payroll_centers=payroll_centers,
+        generic_month_share=generic_month_share,
+        generic_12m_share=generic_12m_share,
+        road_days=road_days,
         config=cfg,
-        days_months=days_months,
+        working_days=working_days,
     )
 
+    plate_toll_passes = {
+        plate: toll_passes.get(cid, {}) for plate, cid in plate_map.items()
+    }
+    inferred = infer_trip_days(cargues, plate_toll_passes, period["end"])
+
     warnings: list[str] = []
-    used_default_days = False
-    plate_days_total: dict[str, float] = defaultdict(float)
+    default_day_cargues: list[str] = []
     cargue_days: list[float] = []
-    for item in cargues:
-        row_days = item.days if item.days is not None else None
-        if row_days is None:
-            used_default_days = True
-            row_days = float(days_per_cargue)
-        cargue_days.append(float(row_days))
-        plate_days_total[item.vehiculo] += float(row_days)
-    if used_default_days:
+    cargue_day_source: list[str] = []
+    cargue_trip_note: list[str] = []
+    for item, (toll_days, note) in zip(cargues, inferred):
+        if item.days is not None:
+            cargue_days.append(float(item.days))
+            cargue_day_source.append("archivo")
+            cargue_trip_note.append(note)
+        elif toll_days is not None:
+            cargue_days.append(float(toll_days))
+            cargue_day_source.append("peajes")
+            cargue_trip_note.append(note)
+        else:
+            cargue_days.append(float(days_per_cargue))
+            cargue_day_source.append("defecto")
+            cargue_trip_note.append(note)
+            default_day_cargues.append(item.label)
+    if default_day_cargues:
         warnings.append(
-            "El archivo no trae dias por cargue (o faltan en algunas filas); "
-            f"se usaron {days_per_cargue:g} dia(s) por defecto."
+            f"{len(default_day_cargues)} cargue(s) sin columna Dias ni peajes "
+            f"reconocibles; se usaron {days_per_cargue:g} dia(s) por defecto: "
+            + "; ".join(default_day_cargues)
+            + "."
         )
 
-    for plate, m in plate_metrics.items():
-        if m["drivers"] == 0 or m["driver_core_monthly"] == 0:
-            warnings.append(
-                f"Placa {plate}: sin registros de nomina NOO con sueldo en {period['label']}; "
-                "el costo del conductor queda en $0. Revisar asignacion de centros de costo."
-            )
-        if m["vehicle_monthly_total"] == 0:
-            warnings.append(
-                f"Placa {plate}: sin costos contables de vehiculo en {period['label']}; "
-                "el costo del vehiculo queda en $0."
-            )
-        if abs(m["driver_actual_monthly"]) < 0.01 and m["driver_core_monthly"] > 0:
-            warnings.append(
-                f"Placa {plate}: tiene sueldo pero la nomina total 5205xx es $0; revisar documento NOO."
-            )
-
     by_cargue: list[dict[str, Any]] = []
-    for item, row_days in zip(cargues, cargue_days):
+    for item, row_days, day_source, trip_note in zip(
+        cargues, cargue_days, cargue_day_source, cargue_trip_note
+    ):
         m = plate_metrics[item.vehiculo]
-        if allocation_mode == "monthly":
-            share = _safe_div(row_days, plate_days_total[item.vehiculo])
-            driver_cost = m["driver_standard_monthly"] * share
-            vehicle_cost = m["vehicle_monthly_total"] * share
-            vehicle_cost_12m = m["vehicle_12m_monthly_avg"] * share
-        else:
-            driver_cost = m["driver_standard_daily"] * row_days
-            vehicle_cost = m["vehicle_daily_actual"] * row_days
-            vehicle_cost_12m = m["vehicle_12m_daily"] * row_days
-        total_cost = driver_cost + vehicle_cost
-        total_cost_12m = driver_cost + vehicle_cost_12m
+        driver_cost = m["driver_standard_daily"] * row_days
+        vehicle_cost = m["vehicle_daily_actual"] * row_days
+        vehicle_cost_12m = m["vehicle_12m_daily"] * row_days
+        generic_cost = m["generic_daily"] * row_days
+        generic_cost_12m = m["generic_12m_daily"] * row_days
+        total_cost = driver_cost + vehicle_cost + generic_cost
+        total_cost_12m = driver_cost + vehicle_cost_12m + generic_cost_12m
+        depreciation_sensitivity = (
+            _safe_div(depreciation_month, len(fleet_plate_ids))
+            / working_days
+            * row_days
+        )
         utilidad_antes = item.utilidad_antes
         ventas = item.ventas
         flete = item.flete_cobrado
@@ -755,6 +989,8 @@ def run_transport_cost_report(
                 "vehiculo": item.vehiculo,
                 "center_id": m["center_id"],
                 "dias": float(row_days),
+                "dias_fuente": day_source,
+                "viaje_peajes": trip_note,
                 "sheet_kg": item.sheet_kg,
                 "ts_kg": item.ts_kg,
                 "physical_kg": item.physical_kg,
@@ -776,8 +1012,21 @@ def run_transport_cost_report(
                 "vehicle_cost_allocated": vehicle_cost,
                 "vehicle_12m_daily": m["vehicle_12m_daily"],
                 "vehicle_cost_allocated_12m": vehicle_cost_12m,
+                "generic_cost_allocated": generic_cost,
+                "generic_cost_allocated_12m": generic_cost_12m,
                 "total_cost_real": total_cost,
                 "total_cost_12m": total_cost_12m,
+                "pct_ventas_real": _safe_div(total_cost, ventas) * 100.0,
+                "pct_ventas_12m": _safe_div(total_cost_12m, ventas) * 100.0,
+                "pct_ventas_prior": _safe_div(item.prior_estimated_cost, ventas)
+                * 100.0,
+                "pct_ventas_neto_flete_real": _safe_div(total_cost - flete, ventas)
+                * 100.0,
+                "depreciation_sensitivity": depreciation_sensitivity,
+                "pct_ventas_real_con_depreciacion": _safe_div(
+                    total_cost + depreciation_sensitivity, ventas
+                )
+                * 100.0,
                 "utilidad_despues_real": utilidad_antes - total_cost,
                 "rent_despues_real_pct": _safe_div(utilidad_antes - total_cost, ventas)
                 * 100.0,
@@ -805,19 +1054,27 @@ def run_transport_cost_report(
         rows = [r for r in by_cargue if r["vehiculo"] == plate]
         assigned_real = sum(r["total_cost_real"] for r in rows)
         assigned_12m = sum(r["total_cost_12m"] for r in rows)
-        driver_assigned = sum(r["driver_cost_allocated"] for r in rows)
-        vehicle_assigned = sum(r["vehicle_cost_allocated"] for r in rows)
-        vehicle_12m_assigned = sum(r["vehicle_cost_allocated_12m"] for r in rows)
-        monthly_cost_real = m["driver_standard_monthly"] + m["vehicle_monthly_total"]
-        monthly_cost_12m = m["driver_standard_monthly"] + m["vehicle_12m_monthly_avg"]
+        monthly_cost_real = (
+            m["driver_standard_monthly"]
+            + m["vehicle_monthly_total"]
+            + m["generic_monthly"]
+        )
+        monthly_cost_12m = (
+            m["driver_standard_monthly"]
+            + m["vehicle_12m_monthly_avg"]
+            + m["generic_12m_monthly"]
+        )
         by_plate.append(
             {
                 **m,
                 "cargues_count": len(rows),
                 "days_in_report": sum(r["dias"] for r in rows),
-                "assigned_driver_cost": driver_assigned,
-                "assigned_vehicle_cost": vehicle_assigned,
-                "assigned_vehicle_cost_12m": vehicle_12m_assigned,
+                "assigned_driver_cost": sum(r["driver_cost_allocated"] for r in rows),
+                "assigned_vehicle_cost": sum(r["vehicle_cost_allocated"] for r in rows),
+                "assigned_vehicle_cost_12m": sum(
+                    r["vehicle_cost_allocated_12m"] for r in rows
+                ),
+                "assigned_generic_cost": sum(r["generic_cost_allocated"] for r in rows),
                 "assigned_cost_real": assigned_real,
                 "assigned_cost_12m": assigned_12m,
                 "monthly_cost_real": monthly_cost_real,
@@ -830,6 +1087,40 @@ def run_transport_cost_report(
                 * 100.0,
             }
         )
+
+    for p in by_plate:
+        plate = p["vehiculo"]
+        if p["drivers"] == 0 or p["driver_core_monthly"] == 0:
+            warnings.append(
+                f"Placa {plate}: sin registros de nomina NOO con sueldo en {period['label']}; "
+                "el costo del conductor queda en $0. Revisar asignacion de centros de costo."
+            )
+        if p["vehicle_monthly_total"] == 0:
+            warnings.append(
+                f"Placa {plate}: sin costos contables de vehiculo en {period['label']}; "
+                "el costo del vehiculo queda en $0."
+            )
+        if abs(p["driver_actual_monthly"]) < 0.01 and p["driver_core_monthly"] > 0:
+            warnings.append(
+                f"Placa {plate}: tiene sueldo pero la nomina total 5205xx es $0; revisar documento NOO."
+            )
+        if (
+            p["vehicle_12m_monthly_avg"] > 0
+            and p["vehicle_monthly_total"] > SPIKE_RATIO * p["vehicle_12m_monthly_avg"]
+        ):
+            warnings.append(
+                f"Placa {plate}: costo de vehiculo del mes "
+                f"{format_cop(p['vehicle_monthly_total'])} supera {SPIKE_RATIO:g}x su "
+                f"promedio 12m ({format_cop(p['vehicle_12m_monthly_avg'])}); para "
+                "tarifas use la base 12m."
+            )
+        if p["road_days_month"] > p["days_in_report"] + 0.5:
+            warnings.append(
+                f"Placa {plate}: {p['road_days_month']} dia(s) con peajes en el mes "
+                f"y {_fmt_num(p['days_in_report'], 1)} asignado(s) a cargues del "
+                "archivo; el archivo no cubre toda la operacion de la placa. El "
+                "costo restante corresponde a otros viajes o reparto local."
+            )
 
     plate_to_driver_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
     center_to_plate = {cid: plate for plate, cid in plate_map.items()}
@@ -849,7 +1140,7 @@ def run_transport_cost_report(
                 "auxilio": emp["auxilio"],
                 "core": emp["core"],
                 "standard_monthly": standard_monthly,
-                "standard_daily": standard_monthly / cfg.driver_days,
+                "standard_daily": standard_monthly / working_days,
                 "devengado_total": emp["devengado_total"],
             }
         )
@@ -865,26 +1156,27 @@ def run_transport_cost_report(
     total_prior_est = sum(r["prior_estimated_cost"] for r in by_cargue)
     total_billable_kg = sum(r["billable_kg"] for r in by_cargue)
     total_driver_core_month = sum(p["driver_core_monthly"] for p in by_plate)
-    total_driver_std_month = sum(p["driver_standard_monthly"] for p in by_plate)
     total_driver_actual_month = sum(p["driver_actual_monthly"] for p in by_plate)
-    total_driver_std_day = sum(p["driver_standard_daily"] for p in by_plate)
     total_vehicle_month = sum(p["vehicle_monthly_total"] for p in by_plate)
-    total_vehicle_day = sum(p["vehicle_daily_actual"] for p in by_plate)
-    total_vehicle_12m_avg_month = sum(p["vehicle_12m_monthly_avg"] for p in by_plate)
-    total_vehicle_12m_day = sum(p["vehicle_12m_daily"] for p in by_plate)
-    monthly_cost_real_total = sum(p["monthly_cost_real"] for p in by_plate)
-    monthly_cost_12m_total = sum(p["monthly_cost_12m"] for p in by_plate)
     total_cost_real = sum(r["total_cost_real"] for r in by_cargue)
     total_cost_12m = sum(r["total_cost_12m"] for r in by_cargue)
-    total_driver_alloc = sum(r["driver_cost_allocated"] for r in by_cargue)
-    total_vehicle_alloc = sum(r["vehicle_cost_allocated"] for r in by_cargue)
-    total_vehicle_alloc_12m = sum(r["vehicle_cost_allocated_12m"] for r in by_cargue)
+    total_depreciation_sens = sum(r["depreciation_sensitivity"] for r in by_cargue)
+    monthly_cost_real_total = sum(p["monthly_cost_real"] for p in by_plate)
+    monthly_cost_12m_total = sum(p["monthly_cost_12m"] for p in by_plate)
     util_after_real = total_util_before - total_cost_real
     util_after_12m = total_util_before - total_cost_12m
+    days_source_counts = {
+        source: cargue_day_source.count(source)
+        for source in ("archivo", "peajes", "defecto")
+    }
     summary = {
         "cargues_count": len(by_cargue),
         "plates_count": len(by_plate),
         "total_days": sum(cargue_days),
+        "days_source_counts": days_source_counts,
+        "working_days": working_days,
+        "road_days_plates_total": sum(p["road_days_month"] for p in by_plate),
+        "road_days_fleet_total": total_road_days,
         "ventas": total_ventas,
         "utilidad_antes": total_util_before,
         "rent_antes_pct": _safe_div(total_util_before, total_ventas) * 100.0,
@@ -892,24 +1184,55 @@ def run_transport_cost_report(
         "prior_estimated_cost": total_prior_est,
         "total_billable_kg": total_billable_kg,
         "driver_core_monthly_total": total_driver_core_month,
-        "driver_standard_monthly_total": total_driver_std_month,
-        "driver_standard_daily_total": total_driver_std_day,
+        "driver_standard_monthly_total": sum(
+            p["driver_standard_monthly"] for p in by_plate
+        ),
+        "driver_standard_daily_total": sum(
+            p["driver_standard_daily"] for p in by_plate
+        ),
         "driver_actual_monthly_total": total_driver_actual_month,
-        "driver_actual_daily_total": (total_driver_actual_month / cfg.driver_days),
+        "driver_actual_daily_total": total_driver_actual_month / working_days,
         "driver_actual_loading_ratio": _safe_div(
             total_driver_actual_month, total_driver_core_month
         ),
         "vehicle_monthly_total": total_vehicle_month,
-        "vehicle_daily_total": total_vehicle_day,
-        "vehicle_12m_monthly_avg_total": total_vehicle_12m_avg_month,
-        "vehicle_12m_daily_total": total_vehicle_12m_day,
+        "vehicle_daily_total": sum(p["vehicle_daily_actual"] for p in by_plate),
+        "vehicle_12m_monthly_avg_total": sum(
+            p["vehicle_12m_monthly_avg"] for p in by_plate
+        ),
+        "vehicle_12m_daily_total": sum(p["vehicle_12m_daily"] for p in by_plate),
+        "generic_month_total": generic_month_total,
+        "generic_12m_monthly_avg": generic_12m_avg,
+        "generic_monthly_plates": sum(p["generic_monthly"] for p in by_plate),
         "monthly_cost_real_total": monthly_cost_real_total,
         "monthly_cost_12m_total": monthly_cost_12m_total,
-        "total_driver_cost_allocated": total_driver_alloc,
-        "total_vehicle_cost_allocated": total_vehicle_alloc,
-        "total_vehicle_cost_allocated_12m": total_vehicle_alloc_12m,
+        "total_driver_cost_allocated": sum(
+            r["driver_cost_allocated"] for r in by_cargue
+        ),
+        "total_vehicle_cost_allocated": sum(
+            r["vehicle_cost_allocated"] for r in by_cargue
+        ),
+        "total_vehicle_cost_allocated_12m": sum(
+            r["vehicle_cost_allocated_12m"] for r in by_cargue
+        ),
+        "total_generic_cost_allocated": sum(
+            r["generic_cost_allocated"] for r in by_cargue
+        ),
         "total_cost_real": total_cost_real,
         "total_cost_12m": total_cost_12m,
+        "pct_ventas_real": _safe_div(total_cost_real, total_ventas) * 100.0,
+        "pct_ventas_12m": _safe_div(total_cost_12m, total_ventas) * 100.0,
+        "pct_ventas_prior": _safe_div(total_prior_est, total_ventas) * 100.0,
+        "pct_ventas_neto_flete_real": _safe_div(
+            total_cost_real - total_flete, total_ventas
+        )
+        * 100.0,
+        "depreciation_unallocated_month": depreciation_month,
+        "depreciation_sensitivity_total": total_depreciation_sens,
+        "pct_ventas_real_con_depreciacion": _safe_div(
+            total_cost_real + total_depreciation_sens, total_ventas
+        )
+        * 100.0,
         "utilidad_despues_real": util_after_real,
         "rent_despues_real_pct": _safe_div(util_after_real, total_ventas) * 100.0,
         "cobertura_real_pct": _safe_div(total_flete, total_cost_real) * 100.0,
@@ -924,24 +1247,6 @@ def run_transport_cost_report(
         * 100.0,
         "monthly_absorption_12m_pct": _safe_div(total_cost_12m, monthly_cost_12m_total)
         * 100.0,
-        "full_month_cost_real": monthly_cost_real_total,
-        "full_month_cost_12m": monthly_cost_12m_total,
-        "full_month_utilidad_despues_real": (
-            total_util_before - monthly_cost_real_total
-        ),
-        "full_month_rent_despues_real_pct": _safe_div(
-            total_util_before - monthly_cost_real_total, total_ventas
-        )
-        * 100.0,
-        "full_month_cobertura_real_pct": _safe_div(total_flete, monthly_cost_real_total)
-        * 100.0,
-        "full_month_utilidad_despues_12m": (total_util_before - monthly_cost_12m_total),
-        "full_month_rent_despues_12m_pct": _safe_div(
-            total_util_before - monthly_cost_12m_total, total_ventas
-        )
-        * 100.0,
-        "full_month_cobertura_12m_pct": _safe_div(total_flete, monthly_cost_12m_total)
-        * 100.0,
         "tarifa_equilibrio_real_cop_t": _safe_div(
             total_cost_real, total_billable_kg / 1000.0
         ),
@@ -951,18 +1256,14 @@ def run_transport_cost_report(
         "delta_vs_prior_estimated": total_cost_real - total_prior_est,
     }
 
-    if allocation_mode == "daily" and summary["monthly_absorption_real_pct"] < 99.0:
+    if depreciation_month:
         warnings.append(
-            "Asignacion diaria: los cargues del archivo absorben solo "
-            f"{format_pct(summary['monthly_absorption_real_pct'])} "
-            f"({format_cop(total_cost_real)} de {format_cop(monthly_cost_real_total)}) "
-            "del costo mensual de las placas reportadas. Si el archivo contiene "
-            "todos los viajes del mes, use --allocation-mode monthly o indique "
-            "los dias reales por cargue. Bajo absorcion mensual completa, la "
-            f"utilidad despues de transporte seria "
-            f"{format_cop(summary['full_month_utilidad_despues_real'])} "
-            f"({format_pct(summary['full_month_rent_despues_real_pct'])}) y el flete "
-            f"cubriria {format_pct(summary['full_month_cobertura_real_pct'])}."
+            "Depreciacion de equipo de transporte registrada fuera de la flota "
+            f"({format_cop(depreciation_month)} en el mes) no se asigna por placa "
+            "sin el detalle de activos. Sensibilidad repartiendola por igual entre "
+            f"{len(fleet_plate_ids)} centros de flota: +"
+            f"{format_cop(total_depreciation_sens)}; el costo pasaria a "
+            f"{format_pct(summary['pct_ventas_real_con_depreciacion'])} de las ventas."
         )
 
     vehicle_mix: dict[str, float] = {
@@ -987,12 +1288,13 @@ def run_transport_cost_report(
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     inputs_required = [
         "Facturas despachadas por cargue (factura, fecha, placa, kilos): alimentan ventas netas, utilidad antes de transporte y flete cobrado. En este reporte se tomaron de la hoja Por_Cargue del archivo de flete.",
-        "Dias reales por cargue/viaje (columna opcional Dias en Por_Cargue o --days-per-cargue). Si no se informa, el reporte asume 1.0 dia por cargue.",
-        "Nomina mensual J3System documento NOO: sueldo (520506), horas extras (520515) y auxilio de transporte (520527) por conductor y por centro de costo. El reporte usa el valor monetario de horas extras ya contabilizado y aplica el factor 1.5 al core.",
+        "Dias reales por cargue/viaje: columna opcional Dias en Por_Cargue; si falta, se reconstruyen con las fechas de los recibos de peaje (cuenta 52559501, fecha escrita en el detalle contable); si tampoco hay peajes, se usa --days-per-cargue.",
+        f"Nomina mensual J3System documento NOO: sueldo (520506), horas extras (520515) y auxilio de transporte (520527) por conductor y por centro de costo. El reporte usa el valor monetario de horas extras ya contabilizado y aplica el factor {cfg.loading_factor:g} al core.",
         "Contabilidad J3System por placa/centro de costo: combustible y lubricantes, peajes, mantenimiento, seguros/SOAT, depreciacion, impuesto de vehiculos, viajes/comidas/parqueo, cargue/descargue y otros costos de clase 5.",
+        "Centro generico VEHICULOS (nomina de conductores sin placa y auxiliares + gastos comunes): se reparte entre las placas segun sus dias con peajes en el mes.",
         "Mapeo placa -> centro de costo (AdmSubCentroCosto, CentroCostoID=3). Si entra una placa nueva sin centro equivalente, el reporte falla cerrado y pide normalizar el maestro.",
-        "Regla de asignacion: modo daily (costo mensual / 30 x dias del cargue) o modo monthly (absorber 100% del costo mensual entre los cargues de esa placa en el archivo).",
-        "Opcional para siguiente fase: permisos SELECT sobre Nom* (horas reales de extras/novedades) y Veh* (master de vehiculos/conductores); con el login BI actual esas tablas responden permiso denegado (error 229).",
+        f"Dias operativos del mes: {working_days} (lunes a sabado sin festivos); el costo mensual de conductor, vehiculo y centro generico se divide por estos dias.",
+        "Pendiente: detalle por activo de la depreciacion de equipo de transporte (526035, hoy registrada en administracion) o permisos SELECT sobre Veh*/Act*/Nom*; con el login BI actual esas tablas responden permiso denegado (error 229).",
     ]
 
     return {
@@ -1012,14 +1314,13 @@ def run_transport_cost_report(
                 "label": period["label"],
                 "start": start.isoformat(),
                 "end": period["end"].isoformat(),
-                "days": days_months,
+                "days": int(period["days"]),
             },
-            "allocation_mode": allocation_mode,
             "days_per_cargue_default": float(days_per_cargue),
             "loading_factor": cfg.loading_factor,
-            "driver_days": cfg.driver_days,
+            "working_days": working_days,
             "trailing_months": cfg.trailing_months,
-            "days_in_month_for_vehicle": days_months,
+            "trip_lookahead_days": TRIP_LOOKAHEAD_DAYS,
         },
         "summary": summary,
         "by_cargue": by_cargue,
@@ -1062,16 +1363,26 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"(exclusiones: `{', '.join(meta['excluded_codes'])}`).  "
         ),
         f"**Periodo contable:** {period['start']} a {period['end']} ({period['label']}); "
-        f"**modo de asignacion:** `{meta['allocation_mode']}`; "
+        f"**dias operativos del mes:** {meta['working_days']}; "
         f"**factor conductor:** {meta['loading_factor']:g}x; "
-        f"**dias por cargue por defecto:** {meta['days_per_cargue_default']:g}.",
+        f"**dias por cargue sin peajes:** {meta['days_per_cargue_default']:g}.",
         "",
         "---",
         "",
         "## 1. Resumen ejecutivo",
         "",
-        f"- **Cargues:** {s['cargues_count']} cargues de {s['plates_count']} placas "
-        f"({_fmt_num(s['total_days'], 1)} dias asignados).",
+        f"- **Costo real de transporte:** {format_cop(s['total_cost_real'])} = "
+        f"**{format_pct(s['pct_ventas_real'])} de las ventas** de los cargues "
+        f"(real del mes); {format_cop(s['total_cost_12m'])} = "
+        f"**{format_pct(s['pct_ventas_12m'])}** con vehiculo normalizado 12m. "
+        f"Estimado anterior: {format_pct(s['pct_ventas_prior'])}. Neto del flete "
+        f"cobrado: {format_pct(s['pct_ventas_neto_flete_real'])}.",
+        f"- **Cargues:** {s['cargues_count']} cargues de {s['plates_count']} placas; "
+        f"{_fmt_num(s['total_days'], 1)} dias de viaje (fuente: "
+        f"{s['days_source_counts']['peajes']} por peajes, "
+        f"{s['days_source_counts']['archivo']} por archivo, "
+        f"{s['days_source_counts']['defecto']} por defecto). Las placas suman "
+        f"{s['road_days_plates_total']} dias con peajes en el mes.",
         f"- **Ventas y margen antes de transporte:** ventas netas {format_cop(s['ventas'])}; "
         f"utilidad antes {format_cop(s['utilidad_antes'])} ({format_pct(s['rent_antes_pct'])}); "
         f"flete cobrado {format_cop(s['flete_cobrado'])}.",
@@ -1086,11 +1397,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{format_cop(s['vehicle_daily_total'])}; promedio movil 12m diario "
         f"{format_cop(s['vehicle_12m_daily_total'])} (mensual promedio "
         f"{format_cop(s['vehicle_12m_monthly_avg_total'])}).",
-        f"- **Costo asignado a los cargues:** {format_cop(s['total_cost_real'])} con "
-        f"vehiculo real del mes; {format_cop(s['total_cost_12m'])} con vehiculo "
-        f"promedio 12m. Conductor estandar asignado: "
-        f"{format_cop(s['total_driver_cost_allocated'])}; vehiculo asignado: "
-        f"{format_cop(s['total_vehicle_cost_allocated'])}.",
+        f"- **Composicion del costo asignado:** conductor estandar "
+        f"{format_cop(s['total_driver_cost_allocated'])}; vehiculo "
+        f"{format_cop(s['total_vehicle_cost_allocated'])}; centro generico "
+        f"VEHICULOS {format_cop(s['total_generic_cost_allocated'])} (centro "
+        f"completo {format_cop(s['generic_month_total'])} en el mes).",
         f"- **Cobertura con flete cobrado:** "
         f"{format_pct(s['cobertura_real_pct'])} (real mes) / "
         f"{format_pct(s['cobertura_12m_pct'])} (12m); brecha "
@@ -1100,12 +1411,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{format_cop(s['utilidad_despues_12m'])} ({format_pct(s['rent_despues_12m_pct'])}) "
         f"base 12m.",
         f"- **Absorcion del costo mensual:** los cargues del archivo absorben "
-        f"{format_pct(s['monthly_absorption_real_pct'])} del costo mensual estimado "
-        f"de esas placas ({format_cop(s['monthly_cost_real_total'])} / mes). "
-        "Si estos cargues fueran toda la operacion de las placas, la utilidad "
-        f"despues de transporte seria {format_cop(s['full_month_utilidad_despues_real'])} "
-        f"({format_pct(s['full_month_rent_despues_real_pct'])}) y el flete cubriria "
-        f"{format_pct(s['full_month_cobertura_real_pct'])}. Ver alerta en la seccion 7.",
+        f"{format_pct(s['monthly_absorption_real_pct'])} del costo mensual de esas "
+        f"placas ({format_cop(s['monthly_cost_real_total'])} / mes); el resto "
+        "corresponde a viajes y reparto que no estan en el archivo.",
+        f"- **Sensibilidad depreciacion:** con la depreciacion de equipo de "
+        f"transporte registrada fuera de la flota "
+        f"({format_cop(s['depreciation_unallocated_month'])} / mes) el costo pasaria "
+        f"a {format_pct(s['pct_ventas_real_con_depreciacion'])} de las ventas.",
         "",
         "---",
         "",
@@ -1127,13 +1439,17 @@ def render_markdown(report: dict[str, Any]) -> str:
             "```text",
             "driver_core_mensual   = 520506 SUELDOS + 520515 HORAS EXTRAS + 520527 AUXILIO TRANSPORTE",
             "driver_mensual_est    = driver_core_mensual x 1.5",
-            "driver_dia_est        = driver_mensual_est / 30",
+            "dias_operativos       = lunes a sabado del mes sin festivos colombianos",
+            "driver_dia_est        = driver_mensual_est / dias_operativos",
             "vehicle_mes_real      = suma cuentas clase 5 del centro de costo (sin 5205xx)",
-            "vehicle_dia_real      = vehicle_mes_real / dias_del_mes",
-            "vehicle_12m_dia       = (vehicle_12m_total / 12) / dias_del_mes",
-            "costo_cargue_daily    = (driver_dia_est + vehicle_dia_real) x dias_cargue",
-            "costo_cargue_12m      = (driver_dia_est + vehicle_12m_dia) x dias_cargue",
-            "costo_cargue_monthly  = (driver_mensual_est + vehicle_mes_real) x (dias_cargue / dias_placa_en_archivo)",
+            "vehicle_dia_real      = vehicle_mes_real / dias_operativos",
+            "vehicle_12m_dia       = (vehicle_12m_total / 12) / dias_operativos",
+            "generico_placa        = centro VEHICULOS x dias_peaje_placa / dias_peaje_flota",
+            "generico_dia          = generico_placa / dias_operativos",
+            "dias_cargue           = Dias del archivo | dias reconstruidos con peajes | defecto",
+            "costo_cargue          = (driver_dia_est + vehicle_dia_real + generico_dia) x dias_cargue",
+            "costo_cargue_12m      = (driver_dia_est + vehicle_12m_dia + generico_12m_dia) x dias_cargue",
+            "pct_ventas            = costo_cargue / ventas_netas_cargue",
             "utilidad_despues      = utilidad_antes - costo_cargue",
             "cobertura             = flete_cobrado / costo_cargue",
             "```",
@@ -1242,6 +1558,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "Total mes",
                 "Dia real mes",
                 "Dia promedio 12m",
+                "Generico mes",
+                "Dias peaje mes",
                 "Cargues archivo",
                 "Absorcion mes",
             ],
@@ -1256,6 +1574,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                     format_cop(p["vehicle_monthly_total"]),
                     format_cop(p["vehicle_daily_actual"]),
                     format_cop(p["vehicle_12m_daily"]),
+                    format_cop(p["generic_monthly"]),
+                    str(p["road_days_month"]),
                     str(p["cargues_count"]),
                     format_pct(p["monthly_absorption_real_pct"]),
                 ]
@@ -1281,28 +1601,34 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "Cargue",
                 "Vehiculo",
                 "Dias",
+                "Viaje",
                 "Ventas netas",
                 "Util. antes (rent.)",
                 "Flete cobrado",
                 "Costo real mes",
+                "% ventas",
+                "Costo 12m",
+                "% ventas 12m",
+                "% anterior",
                 "Util. despues (rent.)",
                 "Cubre real",
-                "Costo 12m",
-                "Cubre 12m",
             ],
             [
                 [
                     r["cargue"],
                     r["vehiculo"],
                     _fmt_num(r["dias"], 1),
+                    f"{r['dias_fuente']}: {r['viaje_peajes']}".rstrip(": "),
                     format_cop(r["ventas"]),
                     f"{format_cop(r['utilidad_antes'])} ({format_pct(r['rent_antes_pct'])})",
                     format_cop(r["flete_cobrado"]),
                     format_cop(r["total_cost_real"]),
+                    format_pct(r["pct_ventas_real"]),
+                    format_cop(r["total_cost_12m"]),
+                    format_pct(r["pct_ventas_12m"]),
+                    format_pct(r["pct_ventas_prior"]),
                     f"{format_cop(r['utilidad_despues_real'])} ({format_pct(r['rent_despues_real_pct'])})",
                     format_pct(r["cobertura_real_pct"]),
-                    format_cop(r["total_cost_12m"]),
-                    format_pct(r["cobertura_12m_pct"]),
                 ]
                 for r in by_cargue
             ],
@@ -1311,10 +1637,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            f"**Total cargues:** costo real mes {format_cop(s['total_cost_real'])}; "
-            f"costo base 12m {format_cop(s['total_cost_12m'])}; "
-            f"costo probable anterior (referencia externa del reporte de flete) "
-            f"{format_cop(s['prior_estimated_cost'])}; diferencia "
+            f"**Total cargues:** costo real mes {format_cop(s['total_cost_real'])} "
+            f"({format_pct(s['pct_ventas_real'])} de ventas); costo base 12m "
+            f"{format_cop(s['total_cost_12m'])} ({format_pct(s['pct_ventas_12m'])}); "
+            f"costo probable anterior (reporte de flete) "
+            f"{format_cop(s['prior_estimated_cost'])} "
+            f"({format_pct(s['pct_ventas_prior'])}); diferencia "
             f"{format_cop(s['delta_vs_prior_estimated'])}.",
             "",
             "---",
@@ -1347,11 +1675,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             "## 8. Supuestos y alcance",
             "",
             f"- Periodo contable: {period['start']} a {period['end']}.",
-            f"- Modo de asignacion: `{meta['allocation_mode']}`. En modo `daily` cada "
-            "cargue recibe los dias indicados; en modo `monthly` los cargues de una "
-            "placa absorben el 100% del costo mensual de esa placa.",
-            f"- Dias base para conductor: {meta['driver_days']}; para vehiculo: "
-            f"{meta['days_in_month_for_vehicle']} dias del mes calendario.",
+            f"- Dias operativos para conductor, vehiculo y centro generico: "
+            f"{meta['working_days']} (lunes a sabado sin festivos).",
+            "- Dias por cargue: columna Dias del archivo; si falta, bloque de dias "
+            "consecutivos con peajes que empieza entre la fecha del cargue y "
+            f"{meta['trip_lookahead_days']} dias despues, sin pasar el siguiente "
+            "cargue de la misma placa. Cargues contiguos de una placa pueden "
+            "intercambiar +/-1 dia; el total por placa es robusto.",
+            "- La depreciacion de equipo de transporte registrada en administracion "
+            "solo se muestra como sensibilidad (sin detalle por activo).",
             f"- Ventana de promedio movil de vehiculos: {meta['trailing_months']} meses.",
             "- No incluye fletes de terceros ni facturas de transportadoras externas; "
             "si un cargue se subcontrata, debe agregarse el costo de esa factura como "
@@ -1382,15 +1714,16 @@ def render_html(report: dict[str, Any]) -> str:
             r["cargue"],
             r["vehiculo"],
             _fmt_num(r["dias"], 1),
+            r["dias_fuente"],
             format_cop(r["ventas"]),
-            format_cop(r["utilidad_antes"]),
             format_cop(r["flete_cobrado"]),
             format_cop(r["total_cost_real"]),
-            format_cop(r["utilidad_despues_real"]),
+            format_pct(r["pct_ventas_real"]),
+            format_cop(r["total_cost_12m"]),
+            format_pct(r["pct_ventas_12m"]),
+            format_pct(r["pct_ventas_prior"]),
             format_pct(r["rent_despues_real_pct"]),
             format_pct(r["cobertura_real_pct"]),
-            format_cop(r["total_cost_12m"]),
-            format_pct(r["cobertura_12m_pct"]),
         ]
         for r in report["by_cargue"]
     ]
@@ -1403,6 +1736,8 @@ def render_html(report: dict[str, Any]) -> str:
             format_cop(p["vehicle_monthly_total"]),
             format_cop(p["vehicle_daily_actual"]),
             format_cop(p["vehicle_12m_daily"]),
+            format_cop(p["generic_monthly"]),
+            str(p["road_days_month"]),
             format_pct(p["monthly_absorption_real_pct"]),
         ]
         for p in report["by_plate"]
@@ -1446,16 +1781,17 @@ ul {{ line-height: 1.6; }}
 <h1>{html_lib.escape(meta['title'])}</h1>
 <div class="meta">
 Generado: {html_lib.escape(meta['generated_at'])}<br>
-Periodo: {period['start']} a {period['end']} ({html_lib.escape(period['label'])}) · Modo: {meta['allocation_mode']} · Factor conductor: {meta['loading_factor']:g}x<br>
+Periodo: {period['start']} a {period['end']} ({html_lib.escape(period['label'])}) · Dias operativos: {meta['working_days']} · Factor conductor: {meta['loading_factor']:g}x<br>
 Fuente: {html_lib.escape(Path(meta['source_workbook']).name)} + J3System Contabilidad y Nomina
 </div>
 <div class="cards">
+<div class="card"><div class="label">Costo transporte % ventas</div><div class="value">{format_pct(s['pct_ventas_real'])}</div><div class="sub">{format_pct(s['pct_ventas_12m'])} base 12m · anterior {format_pct(s['pct_ventas_prior'])}</div></div>
 <div class="card"><div class="label">Cargues</div><div class="value">{s['cargues_count']}</div><div class="sub">{s['plates_count']} placas · {_fmt_num(s['total_days'], 1)} dias</div></div>
 <div class="card"><div class="label">Ventas netas</div><div class="value">{format_cop(s['ventas'])}</div><div class="sub">Utilidad antes {format_cop(s['utilidad_antes'])} ({format_pct(s['rent_antes_pct'])})</div></div>
 <div class="card"><div class="label">Flete cobrado</div><div class="value">{format_cop(s['flete_cobrado'])}</div><div class="sub">Cubre {format_pct(s['cobertura_real_pct'])} real mes</div></div>
 <div class="card"><div class="label">Costo transporte real mes</div><div class="value">{format_cop(s['total_cost_real'])}</div><div class="sub">Base 12m: {format_cop(s['total_cost_12m'])}</div></div>
 <div class="card"><div class="label">Utilidad despues transporte</div><div class="value">{format_cop(s['utilidad_despues_real'])}</div><div class="sub">{format_pct(s['rent_despues_real_pct'])} real mes · {format_pct(s['rent_despues_12m_pct'])} base 12m</div></div>
-<div class="card"><div class="label">Absorcion mensual</div><div class="value">{format_pct(s['monthly_absorption_real_pct'])}</div><div class="sub">Costo mensual placas: {format_cop(s['monthly_cost_real_total'])}</div></div>
+<div class="card"><div class="label">Absorcion mensual</div><div class="value">{format_pct(s['monthly_absorption_real_pct'])}</div><div class="sub">Costo mensual placas: {format_cop(s['monthly_cost_real_total'])} · {s['road_days_plates_total']} dias con peajes</div></div>
 </div>
 <section>
 <h2>Entradas necesarias ademas de facturas</h2>
@@ -1463,11 +1799,11 @@ Fuente: {html_lib.escape(Path(meta['source_workbook']).name)} + J3System Contabi
 </section>
 <section>
 <h2>Resumen por placa</h2>
-{_html_table(["Placa","Core nomina","x1.5 mensual","x1.5 diario","Vehiculo mes","Vehiculo dia","Vehiculo 12m dia","Absorcion mes"], plate_rows)}
+{_html_table(["Placa","Core nomina","x1.5 mensual","x1.5 diario","Vehiculo mes","Vehiculo dia","Vehiculo 12m dia","Generico mes","Dias peaje","Absorcion mes"], plate_rows)}
 </section>
 <section>
 <h2>Resultado por cargue</h2>
-{_html_table(["Cargue","Placa","Dias","Ventas","Util. antes","Flete","Costo real mes","Util. despues","Rent. despues","Cubre real","Costo 12m","Cubre 12m"], cargue_rows)}
+{_html_table(["Cargue","Placa","Dias","Fuente dias","Ventas","Flete","Costo real mes","% ventas","Costo 12m","% ventas 12m","% anterior","Rent. despues","Cubre real"], cargue_rows)}
 </section>
 <section>
 <h2>Alertas</h2>
@@ -1524,7 +1860,7 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
             meta["period"]["label"]
             + f" ({meta['period']['start']} a {meta['period']['end']})",
         ),
-        ("modo_asignacion", meta["allocation_mode"]),
+        ("dias_operativos", meta["working_days"]),
         ("factor_conductor", meta["loading_factor"]),
         ("dias_por_cargue_default", meta["days_per_cargue_default"]),
         ("cargues_count", s["cargues_count"]),
@@ -1558,32 +1894,24 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
         ("brecha_flete_12m", round(s["brecha_flete_12m"], 2)),
         ("monthly_absorption_real_pct", round(s["monthly_absorption_real_pct"], 4)),
         ("monthly_absorption_12m_pct", round(s["monthly_absorption_12m_pct"], 4)),
-        ("full_month_cost_real", round(s["full_month_cost_real"], 2)),
-        ("full_month_cost_12m", round(s["full_month_cost_12m"], 2)),
+        ("pct_ventas_real", round(s["pct_ventas_real"], 4)),
+        ("pct_ventas_12m", round(s["pct_ventas_12m"], 4)),
+        ("pct_ventas_prior", round(s["pct_ventas_prior"], 4)),
+        ("pct_ventas_neto_flete_real", round(s["pct_ventas_neto_flete_real"], 4)),
         (
-            "full_month_utilidad_despues_real",
-            round(s["full_month_utilidad_despues_real"], 2),
+            "pct_ventas_real_con_depreciacion",
+            round(s["pct_ventas_real_con_depreciacion"], 4),
         ),
+        ("generic_month_total", round(s["generic_month_total"], 2)),
+        ("total_generic_cost_allocated", round(s["total_generic_cost_allocated"], 2)),
         (
-            "full_month_rent_despues_real_pct",
-            round(s["full_month_rent_despues_real_pct"], 4),
+            "depreciation_unallocated_month",
+            round(s["depreciation_unallocated_month"], 2),
         ),
-        (
-            "full_month_cobertura_real_pct",
-            round(s["full_month_cobertura_real_pct"], 4),
-        ),
-        (
-            "full_month_utilidad_despues_12m",
-            round(s["full_month_utilidad_despues_12m"], 2),
-        ),
-        (
-            "full_month_rent_despues_12m_pct",
-            round(s["full_month_rent_despues_12m_pct"], 4),
-        ),
-        (
-            "full_month_cobertura_12m_pct",
-            round(s["full_month_cobertura_12m_pct"], 4),
-        ),
+        ("road_days_plates_total", s["road_days_plates_total"]),
+        ("dias_fuente_peajes", s["days_source_counts"]["peajes"]),
+        ("dias_fuente_archivo", s["days_source_counts"]["archivo"]),
+        ("dias_fuente_defecto", s["days_source_counts"]["defecto"]),
         ("tarifa_equilibrio_real_cop_t", round(s["tarifa_equilibrio_real_cop_t"], 2)),
     ]
     for k, v in summary_rows:
@@ -1599,6 +1927,8 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
             "Vehiculo",
             "Centro_Costo_ID",
             "Dias",
+            "Dias_fuente",
+            "Viaje_peajes",
             "Fisico_kg",
             "Facturable_kg",
             "Ventas_netas",
@@ -1617,8 +1947,15 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
             "Vehiculo_costo_asignado",
             "Vehiculo_12m_dia",
             "Vehiculo_costo_asignado_12m",
+            "Generico_costo_asignado",
+            "Generico_costo_asignado_12m",
             "Costo_total_real",
             "Costo_total_12m",
+            "Costo_real_%_ventas",
+            "Costo_12m_%_ventas",
+            "Costo_anterior_%_ventas",
+            "Costo_neto_flete_%_ventas",
+            "Sensibilidad_depreciacion",
             "Utilidad_despues_real",
             "Rent_despues_real_%",
             "Cubre_real_%",
@@ -1638,6 +1975,8 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
                 r["vehiculo"],
                 r["center_id"],
                 round(r["dias"], 2),
+                r["dias_fuente"],
+                r["viaje_peajes"],
                 round(r["physical_kg"], 1),
                 round(r["billable_kg"], 1),
                 round(r["ventas"], 0),
@@ -1656,8 +1995,15 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
                 round(r["vehicle_cost_allocated"], 0),
                 round(r["vehicle_12m_daily"], 0),
                 round(r["vehicle_cost_allocated_12m"], 0),
+                round(r["generic_cost_allocated"], 0),
+                round(r["generic_cost_allocated_12m"], 0),
                 round(r["total_cost_real"], 0),
                 round(r["total_cost_12m"], 0),
+                round(r["pct_ventas_real"], 2),
+                round(r["pct_ventas_12m"], 2),
+                round(r["pct_ventas_prior"], 2),
+                round(r["pct_ventas_neto_flete_real"], 2),
+                round(r["depreciation_sensitivity"], 0),
                 round(r["utilidad_despues_real"], 0),
                 round(r["rent_despues_real_pct"], 2),
                 round(r["cobertura_real_pct"], 2),
@@ -1692,6 +2038,9 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
         "Vehiculo_dia_real",
         "Vehiculo_12m_mes_prom",
         "Vehiculo_12m_dia",
+        "Generico_mes",
+        "Generico_12m_mes",
+        "Dias_peaje_mes",
         "Cargues_archivo",
         "Dias_archivo",
         "Costo_asignado_real",
@@ -1726,6 +2075,9 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
                 round(p["vehicle_daily_actual"], 0),
                 round(p["vehicle_12m_monthly_avg"], 0),
                 round(p["vehicle_12m_daily"], 0),
+                round(p["generic_monthly"], 0),
+                round(p["generic_12m_monthly"], 0),
+                p["road_days_month"],
                 p["cargues_count"],
                 round(p["days_in_report"], 2),
                 round(p["assigned_cost_real"], 0),

@@ -34,15 +34,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--days-per-cargue",
         type=float,
         default=1.0,
-        help="Días por cargue cuando la hoja Por_Cargue no trae columna Dias (default 1)",
+        help=(
+            "Días por cargue cuando no hay columna Dias ni peajes reconocibles "
+            "(default 1)"
+        ),
     )
     parser.add_argument(
-        "--allocation-mode",
-        choices=("daily", "monthly"),
-        default="daily",
+        "--working-days",
+        type=int,
+        default=None,
         help=(
-            "daily: mensual/30 x dias del cargue; "
-            "monthly: absorber 100%% del costo mensual entre los cargues de la placa"
+            "Días operativos del mes para el costo diario "
+            "(default: lunes a sábado sin festivos colombianos)"
         ),
     )
     parser.add_argument(
@@ -96,7 +99,6 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "total_ventas": sum(c.ventas for c in cargues),
             "total_flete_cobrado": sum(c.flete_cobrado for c in cargues),
-            "allocation_mode": args.allocation_mode,
             "loading_factor": args.loading_factor,
         }
         print(json.dumps(preview, indent=2, ensure_ascii=False))
@@ -104,11 +106,11 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = TransportCostConfig(
         loading_factor=args.loading_factor,
+        working_days=args.working_days,
     )
     report = run_transport_cost_report(
         args.freight_xlsx,
         days_per_cargue=args.days_per_cargue,
-        allocation_mode=args.allocation_mode,
         config=cfg,
     )
     if args.json:
