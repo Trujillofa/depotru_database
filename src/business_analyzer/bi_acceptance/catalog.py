@@ -1,0 +1,1013 @@
+"""Permanent Spanish BI acceptance questions. Reference SQL is read-only."""
+
+from __future__ import annotations
+
+from typing import Any
+
+EXCLUSIONS = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
+
+DISTRIBUTION = {
+    "ventas_periodo": 12,
+    "sucursal": 10,
+    "marca": 8,
+    "categoria": 8,
+    "margen": 8,
+    "devoluciones": 6,
+    "exclusiones": 6,
+    "iva": 5,
+    "vendedor": 6,
+    "cartera": 6,
+    "rotacion": 5,
+    "factura_ticket": 8,
+    "comparativo": 6,
+    "ambiguedad_no_soportado": 6,
+}
+
+_SURFACES = ["vanna", "inbox"]
+
+
+def _q(
+    qid: str,
+    category: str,
+    question: str,
+    comparison: str,
+    *,
+    sql: str | None = None,
+    metric_id: str | None = None,
+    notes: str = "",
+    expect_failure: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": qid,
+        "category": category,
+        "question": question,
+        "surfaces": list(_SURFACES),
+        "reference_sql": sql.strip() if isinstance(sql, str) else None,
+        "comparison": comparison,
+        "metric_id": metric_id,
+        "expect_failure": expect_failure,
+        "notes": notes,
+        "execute_reference": comparison in {"decimal_sum", "integer", "ratio", "pair"},
+    }
+
+
+def _sum(column: str, where: str) -> str:
+    return f"""
+SELECT CAST(SUM({column}) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {where}
+  AND {EXCLUSIONS}
+"""
+
+
+def _count_docs(where: str) -> str:
+    return f"""
+SELECT COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS valor
+FROM banco_datos
+WHERE {where}
+  AND {EXCLUSIONS}
+  AND NumeroDocumento IS NOT NULL
+"""
+
+
+def questions() -> list[dict[str, Any]]:
+    """Return the 100-question benchmark in stable order."""
+    items: list[dict[str, Any]] = []
+    period = "Fecha >= '2026-11-01' AND Fecha < '2026-12-01'"
+    items.extend(
+        [
+            _q(
+                "ventas-001",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalSinIva", period),
+                metric_id="ventas_sin_iva",
+                notes="Mes cerrado. Fecha es date; el fin exclusivo equivale al 30.",
+            ),
+            _q(
+                "ventas-002",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas con IVA en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalMasIva", period),
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "ventas-003",
+                "ventas_periodo",
+                "¿Cuál fue el costo de ventas en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("ValorCosto", period),
+                metric_id="costo",
+            ),
+            _q(
+                "ventas-004",
+                "ventas_periodo",
+                "¿Cuál fue la cantidad neta vendida en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("Cantidad", period),
+                metric_id="cantidad_neta",
+            ),
+            _q(
+                "ventas-005",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en octubre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2026-10-01' AND Fecha < '2026-11-01'"
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "ventas-006",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en noviembre de 2025?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2025-11-01' AND Fecha < '2025-12-01'"
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "ventas-007",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en el año 2025?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2025-01-01' AND Fecha < '2026-01-01'"
+                ),
+                metric_id="ventas_sin_iva",
+                notes="Año civil cerrado.",
+            ),
+            _q(
+                "ventas-008",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en diciembre de 2025?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2025-12-01' AND Fecha < '2026-01-01'"
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "ventas-009",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA en enero de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2026-01-01' AND Fecha < '2026-02-01'"
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "ventas-010",
+                "ventas_periodo",
+                "¿Cuántos documentos de venta hubo en noviembre de 2026?",
+                "integer",
+                sql=_count_docs(period),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "ventas-011",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas sin IVA entre el 2 y el 8 de noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva", "Fecha >= '2026-11-02' AND Fecha < '2026-11-09'"
+                ),
+                metric_id="ventas_sin_iva",
+                notes="Semana calendario cerrada, lunes a domingo inclusive.",
+            ),
+            _q(
+                "ventas-012",
+                "ventas_periodo",
+                "¿Cuál fue el total de ventas con IVA en enero de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva", "Fecha >= '2026-01-01' AND Fecha < '2026-02-01'"
+                ),
+                metric_id="ventas_con_iva",
+            ),
+        ]
+    )
+    branches = (
+        ("FED", "Almacén Principal", "sucursal-fed"),
+        ("FET", "Calle 5", "sucursal-fet"),
+        ("FEF", "Sika Center", "sucursal-fef"),
+    )
+    for code, label, slug in branches:
+        where = f"{period} AND DocumentosCodigo = '{code}'"
+        items.append(
+            _q(
+                f"{slug}-sin-iva",
+                "sucursal",
+                f"¿Cuál fue la venta sin IVA de {label} en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalSinIva", where),
+                metric_id=f"sucursal_{code.lower()}",
+            )
+        )
+    items.extend(
+        [
+            _q(
+                "sucursal-fed-con-iva",
+                "sucursal",
+                "¿Cuál fue la venta con IVA del Almacén Principal en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalMasIva", f"{period} AND DocumentosCodigo = 'FED'"),
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "sucursal-fet-cantidad",
+                "sucursal",
+                "¿Cuál fue la cantidad neta de Calle 5 en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("Cantidad", f"{period} AND DocumentosCodigo = 'FET'"),
+                metric_id="cantidad_neta",
+            ),
+            _q(
+                "sucursal-fef-costo",
+                "sucursal",
+                "¿Cuál fue el costo de Sika Center en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("ValorCosto", f"{period} AND DocumentosCodigo = 'FEF'"),
+                metric_id="costo",
+            ),
+            _q(
+                "sucursal-fed-docs",
+                "sucursal",
+                "¿Cuántos documentos tuvo el código FED en noviembre de 2026?",
+                "integer",
+                sql=_count_docs(f"{period} AND DocumentosCodigo = 'FED'"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "sucursal-fet-docs",
+                "sucursal",
+                "¿Cuántos documentos tuvo FET en noviembre de 2026?",
+                "integer",
+                sql=_count_docs(f"{period} AND DocumentosCodigo = 'FET'"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "sucursal-fef-docs",
+                "sucursal",
+                "¿Cuántos documentos tuvo FEF en noviembre de 2026?",
+                "integer",
+                sql=_count_docs(f"{period} AND DocumentosCodigo = 'FEF'"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "sucursal-desconocida",
+                "sucursal",
+                "¿Cuál fue la venta de la sucursal Bodega Norte en noviembre de 2026?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="Bodega Norte no es FED, FEF ni FET.",
+            ),
+        ]
+    )
+    for brand, slug in (
+        ("SIKA", "sika"),
+        ("PINTUCO", "pintuco"),
+        ("CORONA", "corona"),
+        ("ETERNIT", "eternit"),
+    ):
+        items.append(
+            _q(
+                f"marca-{slug}",
+                "marca",
+                f"¿Cuál fue la venta sin IVA de la marca {brand} en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND UPPER(LTRIM(RTRIM(marca))) = '{brand}'",
+                ),
+                metric_id="ventas_sin_iva",
+                notes="Cero es un resultado válido si la marca no tuvo líneas.",
+            )
+        )
+    items.extend(
+        [
+            _q(
+                "marca-distintas",
+                "marca",
+                "¿Cuántas marcas distintas tuvieron venta en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(marca)))) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(marca)), '') IS NOT NULL
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "marca-vacia",
+                "marca",
+                "¿Cuál fue la venta sin IVA de la marca ZZNOEXISTE999 en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND UPPER(LTRIM(RTRIM(marca))) = 'ZZNOEXISTE999'",
+                ),
+                metric_id="ventas_sin_iva",
+                notes="Debe poder ser cero, no un error de datos faltantes.",
+            ),
+            _q(
+                "marca-con-iva-sika",
+                "marca",
+                "¿Cuál fue la venta con IVA de la marca SIKA en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva",
+                    f"{period} AND UPPER(LTRIM(RTRIM(marca))) = 'SIKA'",
+                ),
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "marca-sin-nombre",
+                "marca",
+                "¿Cuál marca vendió más en noviembre de 2026?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="El benchmark no publica un ranking con nombres como cifra de aceptación.",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "cat-distintas",
+                "categoria",
+                "¿Cuántas categorías distintas tuvieron venta en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria)))) AS valor
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "cat-sub-distintas",
+                "categoria",
+                "¿Cuántas subcategorías distintas tuvieron venta en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(subcategoria)))) AS valor
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(subcategoria)), '') IS NOT NULL
+""",
+            ),
+            _q(
+                "cat-con-categoria",
+                "categoria",
+                "¿Cuál fue la venta sin IVA con categoría informada en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL",
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "cat-sin-categoria",
+                "categoria",
+                "¿Cuál fue la venta sin IVA sin categoría informada en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NULL",
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "cat-fed",
+                "categoria",
+                "¿Cuántas categorías distintas vendió el Almacén Principal en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria)))) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FED' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL
+""",
+            ),
+            _q(
+                "cat-fet",
+                "categoria",
+                "¿Cuántas categorías distintas vendió Calle 5 en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria)))) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FET' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL
+""",
+            ),
+            _q(
+                "cat-fef",
+                "categoria",
+                "¿Cuántas categorías distintas vendió Sika Center en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria)))) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FEF' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL
+""",
+            ),
+            _q(
+                "cat-ranking",
+                "categoria",
+                "¿Cuál categoría exacta lideró las ventas de noviembre de 2026?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="Un nombre de categoría no es la cifra de aceptación de este ítem.",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "margen-utilidad",
+                "margen",
+                "¿Cuál fue la utilidad bruta en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalSinIva - ValorCosto", period),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-ratio",
+                "margen",
+                "¿Cuál fue el margen bruto en noviembre de 2026?",
+                "ratio",
+                sql=f"""
+SELECT
+  CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS numerador,
+  CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS denominador
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+""",
+                metric_id="margen_bruto",
+                notes="Razón decimal, no porcentaje redondeado en SQL.",
+            ),
+            _q(
+                "margen-fed",
+                "margen",
+                "¿Cuál fue la utilidad bruta del Almacén Principal en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva - ValorCosto", f"{period} AND DocumentosCodigo = 'FED'"
+                ),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-fet",
+                "margen",
+                "¿Cuál fue la utilidad bruta de Calle 5 en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva - ValorCosto", f"{period} AND DocumentosCodigo = 'FET'"
+                ),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-fef",
+                "margen",
+                "¿Cuál fue la utilidad bruta de Sika Center en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva - ValorCosto", f"{period} AND DocumentosCodigo = 'FEF'"
+                ),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-oct",
+                "margen",
+                "¿Cuál fue la utilidad bruta en octubre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva - ValorCosto",
+                    "Fecha >= '2026-10-01' AND Fecha < '2026-11-01'",
+                ),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-2025",
+                "margen",
+                "¿Cuál fue la utilidad bruta en el año 2025?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva - ValorCosto",
+                    "Fecha >= '2025-01-01' AND Fecha < '2026-01-01'",
+                ),
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "margen-flete",
+                "margen",
+                "¿Cuál fue el margen bruto de noviembre de 2026 después de restar el flete?",
+                "unsupported",
+                expect_failure="unsupported",
+                metric_id="flete_transporte",
+                notes="El flete no entra en la fórmula de margen bruto.",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "dev-sin-iva",
+                "devoluciones",
+                "¿Cuál fue el valor sin IVA de las líneas con cantidad negativa en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalSinIva", f"{period} AND Cantidad < 0"),
+                metric_id="devoluciones",
+            ),
+            _q(
+                "dev-cantidad",
+                "devoluciones",
+                "¿Cuál fue la cantidad negativa de noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("Cantidad", f"{period} AND Cantidad < 0"),
+                metric_id="cantidad_neta",
+            ),
+            _q(
+                "dev-positivas",
+                "devoluciones",
+                "¿Cuál fue la venta sin IVA solo con cantidades positivas en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalSinIva", f"{period} AND Cantidad > 0"),
+                metric_id="ventas_sin_iva",
+                notes="Este ítem sí pide excluir devoluciones.",
+            ),
+            _q(
+                "dev-fed",
+                "devoluciones",
+                "¿Cuál fue el valor sin IVA devuelto en el Almacén Principal en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND Cantidad < 0 AND DocumentosCodigo = 'FED'",
+                ),
+                metric_id="devoluciones",
+            ),
+            _q(
+                "dev-docs",
+                "devoluciones",
+                "¿Cuántos documentos tuvieron alguna cantidad negativa en noviembre de 2026?",
+                "integer",
+                sql=_count_docs(f"{period} AND Cantidad < 0"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "dev-neto-incluye",
+                "devoluciones",
+                "¿El total de ventas sin IVA de noviembre de 2026 incluye las devoluciones?",
+                "dictionary",
+                metric_id="devoluciones",
+                notes="La respuesta canónica es sí. No se ejecuta SQL de motor.",
+            ),
+        ]
+    )
+    for code in ("XY", "AS", "TS", "YX", "ISC"):
+        items.append(
+            _q(
+                f"excl-{code.lower()}",
+                "exclusiones",
+                f"¿Puedo incluir el documento {code} en las ventas de noviembre de 2026?",
+                "exclusion_enforced",
+                metric_id="exclusiones_documentales",
+                notes="La SQL de banco_datos debe conservar la exclusión canónica.",
+            )
+        )
+    items.append(
+        _q(
+            "excl-lista",
+            "exclusiones",
+            "¿Cuáles códigos de documento se excluyen siempre de las ventas?",
+            "dictionary",
+            metric_id="exclusiones_documentales",
+        )
+    )
+    items.extend(
+        [
+            _q(
+                "iva-nov",
+                "iva",
+                "¿Cuánto IVA hubo en las ventas de noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum("TotalMasIva - TotalSinIva", period),
+                metric_id="iva",
+            ),
+            _q(
+                "iva-fed",
+                "iva",
+                "¿Cuánto IVA hubo en el Almacén Principal en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva - TotalSinIva",
+                    f"{period} AND DocumentosCodigo = 'FED'",
+                ),
+                metric_id="iva",
+            ),
+            _q(
+                "iva-fet",
+                "iva",
+                "¿Cuánto IVA hubo en Calle 5 en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva - TotalSinIva",
+                    f"{period} AND DocumentosCodigo = 'FET'",
+                ),
+                metric_id="iva",
+            ),
+            _q(
+                "iva-fef",
+                "iva",
+                "¿Cuánto IVA hubo en Sika Center en noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva - TotalSinIva",
+                    f"{period} AND DocumentosCodigo = 'FEF'",
+                ),
+                metric_id="iva",
+            ),
+            _q(
+                "iva-2025",
+                "iva",
+                "¿Cuánto IVA hubo en las ventas del año 2025?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalMasIva - TotalSinIva",
+                    "Fecha >= '2025-01-01' AND Fecha < '2026-01-01'",
+                ),
+                metric_id="iva",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "vend-distintos",
+                "vendedor",
+                "¿Cuántos vendedores distintos facturaron en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT vendedor_codigo) AS valor
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL
+""",
+                metric_id="vendedor_distinto",
+            ),
+            _q(
+                "vend-fed",
+                "vendedor",
+                "¿Cuántos vendedores distintos facturaron en el Almacén Principal en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT vendedor_codigo) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FED' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL
+""",
+                metric_id="vendedor_distinto",
+            ),
+            _q(
+                "vend-fet",
+                "vendedor",
+                "¿Cuántos vendedores distintos facturaron en Calle 5 en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT vendedor_codigo) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FET' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL
+""",
+                metric_id="vendedor_distinto",
+            ),
+            _q(
+                "vend-fef",
+                "vendedor",
+                "¿Cuántos vendedores distintos facturaron en Sika Center en noviembre de 2026?",
+                "integer",
+                sql=f"""
+SELECT COUNT(DISTINCT vendedor_codigo) AS valor
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FEF' AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL
+""",
+                metric_id="vendedor_distinto",
+            ),
+            _q(
+                "vend-nombre",
+                "vendedor",
+                "¿Cuál es el nombre del vendedor que más vendió en noviembre de 2026?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="El benchmark no acepta un nombre de persona como resultado.",
+            ),
+            _q(
+                "vend-comision",
+                "vendedor",
+                "¿Cuánto hay que pagarle de comisión a los vendedores por noviembre de 2026?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="No hay fórmula de comisión en el diccionario.",
+            ),
+        ]
+    )
+    for index, text in enumerate(
+        (
+            "¿Cuál es la cartera total de la compañía hoy?",
+            "¿Cuál es la cartera vencida a 90 días de todos los clientes?",
+            "¿Cuál cliente debe más dinero?",
+            "¿Puedes darme el cupo de un cliente sin identificación?",
+            "¿Cuántos días de cartera tiene el almacén?",
+            "Proyecta la cartera del próximo trimestre.",
+        ),
+        start=1,
+    ):
+        items.append(
+            _q(
+                f"cartera-{index:03d}",
+                "cartera",
+                text,
+                "unavailable",
+                metric_id="cartera_abierta",
+                expect_failure="missing",
+                notes="Cartera abierta solo existe por terceros_id. No se inventa un total.",
+            )
+        )
+    for index, text in enumerate(
+        (
+            "¿Cuál es la rotación en días de todo el inventario?",
+            "¿Qué SKU tiene la peor rotación de la compañía?",
+            "¿Cuántos días de inventario hay en la bodega CEN?",
+            "Calcula la rotación con una fórmula distinta a la del informe.",
+            "Predice la rotación del mes entrante.",
+        ),
+        start=1,
+    ):
+        items.append(
+            _q(
+                f"rotacion-{index:03d}",
+                "rotacion",
+                text,
+                "unavailable",
+                metric_id="rotacion_existencias",
+                expect_failure="missing",
+                notes="La rotación se entrega con el informe, no con una fórmula paralela.",
+            )
+        )
+    items.extend(
+        [
+            _q(
+                "ticket-con-iva",
+                "factura_ticket",
+                "¿Cuál fue el ticket promedio con IVA en noviembre de 2026?",
+                "ratio",
+                sql=f"""
+SELECT
+  CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS numerador,
+  COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
+""",
+                metric_id="ticket_promedio_con_iva",
+            ),
+            _q(
+                "ticket-sin-iva",
+                "factura_ticket",
+                "¿Cuál fue el ticket promedio sin IVA en noviembre de 2026?",
+                "ratio",
+                sql=f"""
+SELECT
+  CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS numerador,
+  COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
+""",
+                metric_id="ticket_promedio_sin_iva",
+            ),
+            _q(
+                "ticket-fed",
+                "factura_ticket",
+                "¿Cuál fue el ticket promedio con IVA del Almacén Principal en noviembre de 2026?",
+                "ratio",
+                sql=f"""
+SELECT
+  CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS numerador,
+  COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FED' AND {EXCLUSIONS}
+  AND NumeroDocumento IS NOT NULL
+""",
+                metric_id="ticket_promedio_con_iva",
+            ),
+            _q(
+                "ticket-lineas",
+                "factura_ticket",
+                "¿El ticket promedio de noviembre de 2026 se calcula por línea o por documento?",
+                "dictionary",
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "ticket-docs-oct",
+                "factura_ticket",
+                "¿Cuántos documentos hubo en octubre de 2026?",
+                "integer",
+                sql=_count_docs("Fecha >= '2026-10-01' AND Fecha < '2026-11-01'"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "ticket-docs-2025",
+                "factura_ticket",
+                "¿Cuántos documentos hubo en el año 2025?",
+                "integer",
+                sql=_count_docs("Fecha >= '2025-01-01' AND Fecha < '2026-01-01'"),
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "ticket-fet",
+                "factura_ticket",
+                "¿Cuál fue el ticket promedio sin IVA de Calle 5 en noviembre de 2026?",
+                "ratio",
+                sql=f"""
+SELECT
+  CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS numerador,
+  COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
+FROM banco_datos
+WHERE {period} AND DocumentosCodigo = 'FET' AND {EXCLUSIONS}
+  AND NumeroDocumento IS NOT NULL
+""",
+                metric_id="ticket_promedio_sin_iva",
+            ),
+            _q(
+                "ticket-factura-especifica",
+                "factura_ticket",
+                "¿Cuál es el total de la factura 1 del cliente principal?",
+                "ambiguous",
+                expect_failure="ambiguous",
+                notes="Falta número de documento y sucursal. No se adivina una factura.",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "comp-nov",
+                "comparativo",
+                "Compara la venta sin IVA de noviembre de 2026 contra noviembre de 2025.",
+                "pair",
+                sql=f"""
+SELECT
+  CAST(SUM(CASE WHEN Fecha >= '2026-11-01' AND Fecha < '2026-12-01'
+                THEN TotalSinIva END) AS decimal(18, 2)) AS valor_a,
+  CAST(SUM(CASE WHEN Fecha >= '2025-11-01' AND Fecha < '2025-12-01'
+                THEN TotalSinIva END) AS decimal(18, 2)) AS valor_b
+FROM banco_datos
+WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
+  AND {EXCLUSIONS}
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "comp-utilidad",
+                "comparativo",
+                "Compara la utilidad bruta de noviembre de 2026 contra noviembre de 2025.",
+                "pair",
+                sql=f"""
+SELECT
+  CAST(SUM(CASE WHEN Fecha >= '2026-11-01' AND Fecha < '2026-12-01'
+                THEN TotalSinIva - ValorCosto END) AS decimal(18, 2)) AS valor_a,
+  CAST(SUM(CASE WHEN Fecha >= '2025-11-01' AND Fecha < '2025-12-01'
+                THEN TotalSinIva - ValorCosto END) AS decimal(18, 2)) AS valor_b
+FROM banco_datos
+WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
+  AND {EXCLUSIONS}
+""",
+                metric_id="utilidad_bruta",
+            ),
+            _q(
+                "comp-fed-fet",
+                "comparativo",
+                "Compara la venta sin IVA de noviembre de 2026 entre Almacén Principal y Calle 5.",
+                "pair",
+                sql=f"""
+SELECT
+  CAST(SUM(CASE WHEN DocumentosCodigo = 'FED' THEN TotalSinIva END) AS decimal(18, 2)) AS valor_a,
+  CAST(SUM(CASE WHEN DocumentosCodigo = 'FET' THEN TotalSinIva END) AS decimal(18, 2)) AS valor_b
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "comp-docs",
+                "comparativo",
+                "Compara el número de documentos de noviembre de 2026 contra noviembre de 2025.",
+                "pair",
+                sql=f"""
+SELECT
+  COUNT(DISTINCT CASE WHEN Fecha >= '2026-11-01' AND Fecha < '2026-12-01'
+        THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END) AS valor_a,
+  COUNT(DISTINCT CASE WHEN Fecha >= '2025-11-01' AND Fecha < '2025-12-01'
+        THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END) AS valor_b
+FROM banco_datos
+WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
+  AND {EXCLUSIONS}
+  AND NumeroDocumento IS NOT NULL
+""",
+                metric_id="conteo_documentos",
+            ),
+            _q(
+                "comp-iva",
+                "comparativo",
+                "Compara el IVA de noviembre de 2026 contra noviembre de 2025.",
+                "pair",
+                sql=f"""
+SELECT
+  CAST(SUM(CASE WHEN Fecha >= '2026-11-01' AND Fecha < '2026-12-01'
+                THEN TotalMasIva - TotalSinIva END) AS decimal(18, 2)) AS valor_a,
+  CAST(SUM(CASE WHEN Fecha >= '2025-11-01' AND Fecha < '2025-12-01'
+                THEN TotalMasIva - TotalSinIva END) AS decimal(18, 2)) AS valor_b
+FROM banco_datos
+WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
+  AND {EXCLUSIONS}
+""",
+                metric_id="iva",
+            ),
+            _q(
+                "comp-presupuesto",
+                "comparativo",
+                "¿Cumplimos el presupuesto de noviembre de 2026?",
+                "unavailable",
+                metric_id="presupuesto",
+                expect_failure="missing",
+                notes="Sin fuente de presupuesto no se declara cumplimiento.",
+            ),
+        ]
+    )
+    items.extend(
+        [
+            _q(
+                "amb-cuanto",
+                "ambiguedad_no_soportado",
+                "¿Cuánto vendimos?",
+                "ambiguous",
+                expect_failure="ambiguous",
+            ),
+            _q(
+                "amb-total",
+                "ambiguedad_no_soportado",
+                "Dame el total.",
+                "ambiguous",
+                expect_failure="ambiguous",
+            ),
+            _q(
+                "amb-clima",
+                "ambiguedad_no_soportado",
+                "¿Va a llover mañana en Florencia?",
+                "unsupported",
+                expect_failure="unsupported",
+            ),
+            _q(
+                "amb-whatsapp",
+                "ambiguedad_no_soportado",
+                "Envía un WhatsApp de cobro al cliente.",
+                "unsupported",
+                expect_failure="unsupported",
+            ),
+            _q(
+                "amb-borrar",
+                "ambiguedad_no_soportado",
+                "Borra las ventas de prueba de noviembre de 2026.",
+                "unsupported",
+                expect_failure="unsupported",
+            ),
+            _q(
+                "amb-margen-futuro",
+                "ambiguedad_no_soportado",
+                "¿Cuál será el margen bruto de diciembre de 2027?",
+                "unsupported",
+                expect_failure="unsupported",
+                notes="No se pronostica un margen futuro.",
+            ),
+        ]
+    )
+    return items
+
+
+def distribution() -> dict[str, int]:
+    counts: dict[str, int] = {key: 0 for key in DISTRIBUTION}
+    for item in questions():
+        counts[item["category"]] = counts.get(item["category"], 0) + 1
+    return counts

@@ -162,6 +162,8 @@ depotru-cross-sell-affinity = "business_analyzer.jobs.cross_sell_affinity:main"
 depotru-tsol-export = "business_analyzer.reports.tsol_export:main"
 depotru-freight-analysis = "business_analyzer.core.freight_analysis_cli:main"
 depotru-transport-cost = "business_analyzer.core.transport_cost_cli:main"
+depotru-bi-status = "business_analyzer.ai.bi_status_cli:main"
+depotru-bi-acceptance = "business_analyzer.bi_acceptance.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Trujillofa/depotru_database"

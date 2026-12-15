@@ -6,8 +6,11 @@ Generate comprehensive monthly sales reports for management review.
 """
 
 import calendar
+import time
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
+
+_T = TypeVar("_T")
 
 from business_analyzer.core.database import ConnectionType, Database, DatabaseError
 from business_analyzer.core.j3system_contabilidad import ContabilidadRunner
@@ -86,6 +89,7 @@ class ManagerSalesReport(ReportRecommendationsMixin):
         self._sku_historical_prov: Dict[str, str] = {}
         self._sku_historical_marca: Dict[str, str] = {}
         self._processed = False
+        self._phase_ms: Dict[str, int] = {}
 
     def _build_sku_historical_map(self) -> None:
         sku_provs: Dict[str, Counter] = defaultdict(Counter)
@@ -192,38 +196,60 @@ class ManagerSalesReport(ReportRecommendationsMixin):
             "start_date": self.start_date,
             "end_date": self.end_date,
             "record_count": record_count,
+            "phase_ms": dict(self._phase_ms),
         }
         if self.branch_document_code:
             metadata["branch_document_code"] = self.branch_document_code
             metadata["branch_name"] = self.branch_name
         return metadata
 
+    def _timed(self, name: str, func: Callable[[], _T]) -> _T:
+        started = time.perf_counter()
+        try:
+            return func()
+        finally:
+            self._phase_ms[name] = int((time.perf_counter() - started) * 1000)
+
     def _process_data(self) -> None:
         if self._processed:
             return
-        self._sales_data = self._queries.fetch_sales_data()
+        self._sales_data = self._timed("fetch_sales", self._queries.fetch_sales_data)
         if self._sales_data:
             try:
-                self._sql_aggregations = self._queries.fetch_sql_aggregations()
+                self._sql_aggregations = self._timed(
+                    "fetch_sql_aggregations", self._queries.fetch_sql_aggregations
+                )
             except DatabaseError:
                 self._sql_aggregations = {}
             try:
-                self._ytd_sql_aggregations = self._queries.fetch_ytd_sql_aggregations()
+                self._ytd_sql_aggregations = self._timed(
+                    "fetch_ytd_sql", self._queries.fetch_ytd_sql_aggregations
+                )
                 self._ytd_sales_data = []
             except DatabaseError:
                 self._ytd_sql_aggregations = {}
-                self._ytd_sales_data = self._queries.fetch_year_to_date_data()
-            self._sb_product_map = self._queries.fetch_sb_product_map()
+                self._ytd_sales_data = self._timed(
+                    "fetch_ytd_rows", self._queries.fetch_year_to_date_data
+                )
+            self._sb_product_map = self._timed(
+                "fetch_product_map", self._queries.fetch_sb_product_map
+            )
             self._build_sku_historical_map()
             self._enrich_sales_proveedor_marca_from_master()
             if self._ytd_sales_data:
                 self._enrich_proveedor_marca_from_master(self._ytd_sales_data)
         if self.use_j3system:
-            self._j3system_inventory = self._queries.fetch_j3system_inventory()
-            products, vendor_map = self._queries.fetch_j3system_product_details()
+            self._j3system_inventory = self._timed(
+                "fetch_j3_inventory", self._queries.fetch_j3system_inventory
+            )
+            products, vendor_map = self._timed(
+                "fetch_j3_products", self._queries.fetch_j3system_product_details
+            )
             self._j3system_products = products
             self._vendor_names = vendor_map
-            self._j3system_warehouse = self._queries.fetch_j3system_warehouse_sales()
+            self._j3system_warehouse = self._timed(
+                "fetch_j3_warehouse", self._queries.fetch_j3system_warehouse_sales
+            )
             self._enrich_sales_proveedor_marca_from_master()
             if self._ytd_sales_data:
                 self._enrich_proveedor_marca_from_master(self._ytd_sales_data)

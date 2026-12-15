@@ -10,7 +10,6 @@ builds charts from numeric data instead of stale LLM plotly code.
 from __future__ import annotations
 
 import logging
-import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -20,6 +19,7 @@ from flask import Response, jsonify, send_from_directory
 from vanna.legacy.flask import VannaFlaskApp
 from vanna.legacy.flask.assets import html_content, js_content
 
+from business_analyzer.ai.answer_quality import classify_exception, public_message
 from business_analyzer.ai.charts import (
     build_plotly_code,
     build_smart_figure,
@@ -919,7 +919,12 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                     }
                 )
             except Exception as exc:
-                return jsonify({"type": "sql_error", "error": str(exc)})
+                return jsonify(
+                    {
+                        "type": "sql_error",
+                        "error": public_message(classify_exception(exc)),
+                    }
+                )
 
         @requires_auth
         @requires_cache(
@@ -983,9 +988,10 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                     }
                 )
             except Exception as exc:
-                traceback.print_stack()
-                traceback.print_exc()
-                return jsonify({"type": "error", "error": str(exc)})
+                logging.getLogger(__name__).exception("plotly figure failed")
+                return jsonify(
+                    {"type": "error", "error": public_message(classify_exception(exc))}
+                )
 
         _replace_route_view(self.flask_app, "/api/v0/run_sql", ["GET"], run_sql)
         _replace_route_view(

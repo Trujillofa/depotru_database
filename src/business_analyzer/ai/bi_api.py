@@ -11,9 +11,10 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from business_analyzer.ai.flask_app import (
     brand_report_api_payload,
@@ -60,6 +61,46 @@ class DocumentExclusionError(ValueError):
 _vanna_lock = threading.Lock()
 _vanna_instance: Any = None
 _vanna_factory: Optional[Callable[[], Any]] = None
+_report_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+_report_cache_lock = threading.Lock()
+
+
+def _report_cache_ttl() -> int:
+    raw = os.getenv("BI_REPORT_CACHE_SECONDS", "90")
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _report_cache_get(key: tuple) -> Optional[Dict[str, Any]]:
+    ttl = _report_cache_ttl()
+    if ttl <= 0:
+        return None
+    now = time.monotonic()
+    with _report_cache_lock:
+        item = _report_cache.get(key)
+        if item is None:
+            return None
+        stored, payload = item
+        if now - stored > ttl:
+            _report_cache.pop(key, None)
+            return None
+        hit = dict(payload)
+    hit["cache"] = {"hit": True, "ttl_seconds": ttl}
+    return hit
+
+
+def _report_cache_put(key: tuple, payload: Dict[str, Any]) -> None:
+    if _report_cache_ttl() <= 0:
+        return
+    if payload.get("status") == "error" or payload.get("type") == "error":
+        return
+    with _report_cache_lock:
+        _report_cache[key] = (time.monotonic(), dict(payload))
+        if len(_report_cache) > 32:
+            oldest = min(_report_cache, key=lambda item: _report_cache[item][0])
+            _report_cache.pop(oldest, None)
 
 
 def set_vanna_factory(factory: Optional[Callable[[], Any]]) -> None:
@@ -148,31 +189,51 @@ def run_manager_report(
                     )
                     self._manager_report_result = None
 
+            cache_key = (int(year), int(month), fmt, branch_code, provider)
+            cached = _report_cache_get(cache_key)
+            if cached is not None:
+                from business_analyzer.ai.bi_telemetry import increment
+
+                increment("report_manager_cache_hit")
+                cached["id"] = cache_id
+                return cached
+
             result = _Runner()._build_manager_report(
                 int(year),
                 int(month),
                 fmt,
                 branch_document_code=branch_code,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("bi manager report failed")
             result = {
                 "status": "error",
-                "message": f"Error generando el informe gerencial: {exc}",
+                "message": "Error generando el informe gerencial.",
             }
-        return _strip_flask_download(
+            cache_key = None
+        payload = _strip_flask_download(
             manager_report_api_payload(result, cache_id), result
         )
+        phase = result.get("phase_ms") if isinstance(result, dict) else None
+        if isinstance(phase, dict):
+            payload["phase_ms"] = phase
+            from business_analyzer.ai.bi_telemetry import increment, observe_ms
+
+            increment("report_manager")
+            observe_ms("report_manager_ms", int(phase.get("report_generate") or 0))
+        if cache_key is not None and result.get("status") == "success":
+            _report_cache_put(cache_key, payload)
+        return payload
 
     if question:
         try:
             vn = _get_vanna()
             result = vn.route_manager_report_question(question)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("bi manager report NL failed")
             result = {
                 "status": "error",
-                "message": f"Error generando el informe gerencial: {exc}",
+                "message": "Error generando el informe gerencial.",
             }
         if result is None:
             return {
@@ -203,7 +264,7 @@ def run_kpi_board(*, iso_year: int, iso_week: int) -> Dict[str, Any]:
         logger.exception("bi kpi board failed")
         result = {
             "status": "error",
-            "message": f"Error generando KPI control board: {exc}",
+            "message": "Error generando KPI control board.",
         }
     return _strip_flask_download(kpi_board_api_payload(result, cache_id), result)
 
@@ -891,12 +952,32 @@ def ask_nl(
     q = (question or "").strip()
     ask_id = _new_cache_id(question=q[:80])
     if not q:
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": "Escribe una pregunta de negocio.",
-            "ok": False,
-        }
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": "Escribe una pregunta de negocio.",
+                "ok": False,
+                "failure_kind": "ambiguous",
+            },
+        )
+
+    from business_analyzer.ai.answer_quality import public_message
+    from business_analyzer.bi_acceptance.runner import refusal_for
+
+    refused = refusal_for(q)
+    if refused:
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": public_message(refused),
+                "ok": False,
+                "failure_kind": refused,
+            },
+        )
 
     engine = vn if vn is not None else _get_vanna()
     try:
@@ -905,20 +986,34 @@ def ask_nl(
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("bi ask generate_sql failed")
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": f"No se pudo generar SQL: {exc}",
-            "ok": False,
-        }
+        from business_analyzer.ai.answer_quality import (
+            classify_exception,
+            public_message,
+        )
+
+        kind = classify_exception(exc)
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": public_message(kind),
+                "ok": False,
+                "failure_kind": kind,
+            },
+        )
 
     if not isinstance(sql, str) or not sql.strip():
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": "El motor no devolvió SQL.",
-            "ok": False,
-        }
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": "El motor no devolvió SQL.",
+                "ok": False,
+                "failure_kind": "ai",
+            },
+        )
 
     looks_like_sql = bool(
         re.search(
@@ -930,41 +1025,52 @@ def ask_nl(
 
     # Manager-report style text answers (prose, not SQL).
     if not looks_like_sql:
-        return {
-            "type": "text",
-            "id": ask_id,
-            "ok": True,
-            "text": sql,
-            "sql": None,
-            "columns": [],
-            "rows": [],
-            "row_count": 0,
-        }
+        return _finish_ask(
+            q,
+            {
+                "type": "text",
+                "id": ask_id,
+                "ok": True,
+                "text": sql,
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+            },
+        )
 
     try:
         sql = prepare_ask_sql(sql, engine=engine)
     except DocumentExclusionError as exc:
         logger.warning("bi ask document exclusion rejected: %s", exc)
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": str(exc),
-            "ok": False,
-            "sql": sql,
-        }
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": str(exc),
+                "ok": False,
+                "failure_kind": "invalid_sql",
+                "sql": sql,
+            },
+        )
 
     # Mandatory app-level read-only gate (cannot be disabled via env/config).
     if not is_read_only_sql(sql):
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": (
-                "Solo se permiten consultas de lectura (SELECT/WITH). "
-                "La SQL generada fue rechazada."
-            ),
-            "ok": False,
-            "sql": sql,
-        }
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": (
+                    "Solo se permiten consultas de lectura (SELECT/WITH). "
+                    "La SQL generada fue rechazada."
+                ),
+                "ok": False,
+                "failure_kind": "invalid_sql",
+                "sql": sql,
+            },
+        )
 
     sql = inject_select_top(sql, row_limit)
 
@@ -972,13 +1078,23 @@ def ask_nl(
         df = _run_ask_sql(engine, sql)
     except Exception as exc:  # noqa: BLE001
         logger.exception("bi ask run_sql failed")
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": f"Error al ejecutar la consulta: {exc}",
-            "ok": False,
-            "sql": sql,
-        }
+        from business_analyzer.ai.answer_quality import (
+            classify_exception,
+            public_message,
+        )
+
+        kind = classify_exception(exc)
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": public_message(kind),
+                "ok": False,
+                "failure_kind": kind,
+                "sql": sql,
+            },
+        )
 
     columns, rows = _dataframe_to_rows(df, limit=row_limit)
     total = None
@@ -990,14 +1106,28 @@ def ask_nl(
     except Exception:  # noqa: BLE001
         total = len(rows)
 
-    return {
-        "type": "df",
-        "id": ask_id,
-        "ok": True,
-        "sql": sql,
-        "columns": columns,
-        "rows": rows,
-        "row_count": len(rows),
-        "total_row_count": total,
-        "truncated": bool(total is not None and total > len(rows)),
-    }
+    return _finish_ask(
+        q,
+        {
+            "type": "df",
+            "id": ask_id,
+            "ok": True,
+            "sql": sql,
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "total_row_count": total,
+            "truncated": bool(total is not None and total > len(rows)),
+        },
+    )
+
+
+def _finish_ask(question: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the Spanish envelope and counters. No row values are recorded."""
+    from business_analyzer.ai.answer_quality import present_answer
+    from business_analyzer.ai.bi_telemetry import increment
+
+    increment("ask_total")
+    if payload.get("ok") is False or payload.get("type") == "error":
+        increment("ask_failure")
+    return cast(Dict[str, Any], present_answer(question, payload))

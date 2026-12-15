@@ -1,0 +1,41 @@
+"""Offline acceptance benchmark. No database and no model."""
+
+from decimal import Decimal
+
+from business_analyzer.bi_acceptance.catalog import DISTRIBUTION
+from business_analyzer.bi_acceptance.compare import judge
+from business_analyzer.bi_acceptance.runner import offline_report, run_question
+
+
+def test_offline_catalog_is_complete():
+    report = offline_report()
+    assert report["errors"] == []
+    assert report["ok"] is True
+    assert report["questions"] >= 100
+    assert report["distribution"] == DISTRIBUTION
+    assert sum(DISTRIBUTION.values()) == 100
+
+
+def test_decimal_comparison_does_not_pass_a_mismatch():
+    item_rows = [{"valor": Decimal("10.00")}]
+    good = judge("decimal_sum", item_rows, {"rows": [{"valor": "10.00"}]})
+    bad = judge("decimal_sum", item_rows, {"rows": [{"valor": "10.05"}]})
+    invented = judge(
+        "unavailable",
+        None,
+        {"ok": False, "failure_kind": "missing"},
+        expect_failure="missing",
+    )
+    assert good["passed"] is True
+    assert bad["passed"] is False
+    assert invented["passed"] is True
+    assert "10.00" not in str(good)
+
+
+def test_exclusion_probe_passes_without_executing_business_sql():
+    from business_analyzer.bi_acceptance.catalog import questions
+
+    item = next(row for row in questions() if row["id"] == "excl-xy")
+    result = run_question(item, surface="offline")
+    assert result["passed"] is True
+    assert result["difference_class"] == "not_applicable"

@@ -1,0 +1,110 @@
+{
+  "updated": "2026-12-15T23:10:00Z",
+  "base": {
+    "database": "218ad98",
+    "inbox": "c995dce"
+  },
+  "deployed": false,
+  "merged": false,
+  "tasks": [
+    {
+      "id": "P0-01",
+      "priority": "P0",
+      "description": "Authenticated Inbox BI end-to-end verification and repeatable Playwright coverage.",
+      "status": "blocked",
+      "acceptance_criteria": "An authorized admin session opens BI, asks an NL question, runs all six reports, downloads a manager file, finishes the manager report inside 180 seconds, and a sales session is denied. Unauthenticated and expired sessions stay on login. Standalone Vanna stays independent.",
+      "evidence": "Playwright project bi-live against 127.0.0.1:3010: 3 passed (login redirect, expired cookies, Vanna HTTP 200), 2 skipped (admin and sales). Vitest 22 passed for answer lines, proxy denial, and screen access. Live BFF sales audience returns 403 on /v1/bi; anonymous BFF returns 401; unauthenticated Inbox BI returns 307.",
+      "blockers": "Export INBOX_E2E_ADMIN_NAME, INBOX_E2E_ADMIN_PASSWORD, and INBOX_E2E_TOTP_SECRET, then rerun e2e/bi-live.spec.ts with INBOX_BI_LIVE=1. Optional sales denial needs INBOX_E2E_SALES_NAME and INBOX_E2E_SALES_PASSWORD. Do not mint a session.",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P0-02",
+      "priority": "P0",
+      "description": "Automatic AI provider failover with bounded retries, timeouts, circuit breaker, Spanish errors, and one real fallback comparison.",
+      "status": "verified_live_partial",
+      "acceptance_criteria": "Controlled failures for 401, 402, 403 billing, 408, 429, 5xx, connection, timeout, malformed completions, and an unexpected error do not leak secrets or execute SQL. One complete request uses an unavailable primary and a real fallback whose result matches an independent read-only total.",
+      "evidence": "tests/ai/test_bi_failover.py 14 passed and tests/ai/test_bi_failover_hardening.py 9 passed. Isolated probe on 2026-12-15: probe=complete provider=ollama sql_executed=true match=true primary=unavailable, about 49 seconds, no amount printed. Running listeners on 8084 and 8000 already have BI_GROQ_FAILOVER=1; this code is not deployed into them.",
+      "blockers": "",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P1-01",
+      "priority": "P1",
+      "description": "Permanent 100-question Spanish business acceptance suite for Vanna and Inbox.",
+      "status": "verified_offline",
+      "acceptance_criteria": "At least 100 distinct questions with the required category counts, read-only reference SQL, Decimal comparison, and CLI modes offline, live, full, category, single, resume, and compare. Sensitive rows stay outside Git.",
+      "evidence": "python -m business_analyzer.bi_acceptance.cli offline returned ok=true, questions=100, error_count=0. tests/bi/test_acceptance_offline.py 3 passed.",
+      "blockers": "The full live 100-question sample was not executed. It requires --confirm-live and a reviewed spend decision.",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P1-02",
+      "priority": "P1",
+      "description": "Canonical business metric dictionary and regression locks for known defects.",
+      "status": "verified_offline",
+      "acceptance_criteria": "25 metrics, branch map Calle 5=FET, Almacén Principal=FED, Sika Center=FEF, exclusions XY AS TS YX ISC, America/Bogota, and no invented formula for unavailable data.",
+      "evidence": "tests/analysis/test_metric_dictionary.py 5 passed. tests/ai/test_invoice_grain.py 7 passed. INFORMATION_SCHEMA on 2026-12-15 reported banco_datos.Fecha as date.",
+      "blockers": "",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P1-03",
+      "priority": "P1",
+      "description": "Spanish answer quality with period, currency, branch, VAT basis, and distinct failure kinds.",
+      "status": "verified_offline",
+      "acceptance_criteria": "Answers name the period, COP formatting, VAT basis, branch, and limitations when known. Empty, zero, missing, unsupported, ambiguous, database, AI, and auth failures stay distinct. No raw exceptions. Vanna and Inbox share the meaning of those kinds.",
+      "evidence": "tests/ai/test_answer_quality.py 4 passed. Inbox lib/bi-answer.test.ts passed inside the 22-test vitest run. Flask SQL and chart errors now return public_message. The Flask table UI still renders rows rather than the full envelope.",
+      "blockers": "",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P1-04",
+      "priority": "P1",
+      "description": "Production-safe health, cost counters, and alerts that do not send unless enabled.",
+      "status": "verified_offline",
+      "acceptance_criteria": "Health checks do not call a model. Counters omit question text, SQL, and row values. Alerts are configurable and stay silent unless BI_ALERTS_SEND=1.",
+      "evidence": "tests/ai/test_bi_jobs_health.py covers health, sales denial, and the webhook staying closed. depotru-bi-status prints the snapshot. No webhook was configured or called.",
+      "blockers": "",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P2-01",
+      "priority": "P2",
+      "description": "Profile the manager report and apply only safe optimizations.",
+      "status": "verified_live_partial",
+      "acceptance_criteria": "An end-to-end profile identifies the bottleneck with durations only. Optimizations do not change production schema. The 180 second timeout remains until async is verified in the desk.",
+      "evidence": "November 2026 data build, cache disabled, no AI and no chart render: total_ms=79478, fetch_ytd_sql=35998, fetch_sql_aggregations=15831, fetch_sales=8754. SQL was not rewritten. Phase timings are now attached to the report metadata. The 90 second success cache remains.",
+      "blockers": "A full generate-plus-AI-plus-HTML timing was not run, because that path calls a paid narrative model. YTD SQL remains the data bottleneck.",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P2-02",
+      "priority": "P2",
+      "description": "Optional asynchronous report jobs with ownership, retention, and synchronous compatibility.",
+      "status": "verified_offline",
+      "acceptance_criteria": "Background jobs expose queued, running, succeeded, failed, expired, and cancelled states, owner isolation, concurrency and TTL bounds, and the existing synchronous routes keep working.",
+      "evidence": "tests/ai/test_bi_jobs_health.py 5 passed, including owner isolation, cancellation, expiry, hidden failure text, sync HTTP 200, and background HTTP 202. Inbox still calls the synchronous manager route with a 180 second timeout.",
+      "blockers": "The Inbox desk has not been switched to background jobs. Do that only after Codex review and a verified admin session.",
+      "commit": "",
+      "pull_request": ""
+    },
+    {
+      "id": "P2-03",
+      "priority": "P2",
+      "description": "Permanent offline regression automation without paid live evals on every commit.",
+      "status": "implemented",
+      "acceptance_criteria": "Pull requests run the offline catalog, metric locks, and provider-failure tests. Ordinary CI has no production secrets. A live schedule is prepared and not activated.",
+      "evidence": ".github/workflows/bi-acceptance.yml runs on pull_request only for the offline job. workflow_dispatch live job exits without a model call. The Monday cron is written in the runbook and is not in the workflow triggers.",
+      "blockers": "The new workflow has not run on GitHub until the pull request is opened. Live acceptance remains a manual command.",
+      "commit": "",
+      "pull_request": ""
+    }
+  ]
+}

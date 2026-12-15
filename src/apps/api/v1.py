@@ -5,12 +5,13 @@ Mounted alongside legacy ``/analyze`` routes in ``api.py``.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from depotru_kernel.auth import Audience, ToolScope, audience_may_use
@@ -294,11 +295,13 @@ class BiManagerBody(BaseModel):
     format: str = "html"
     branch: Optional[str] = None
     question: Optional[str] = None
+    background: bool = False
 
 
 class BiKpiBody(BaseModel):
     iso_year: int
     iso_week: int
+    background: bool = False
 
 
 class BiRotacionBody(BaseModel):
@@ -306,6 +309,7 @@ class BiRotacionBody(BaseModel):
     top_n: int = 50
     demand_mode: str = "warehouse"
     format: str = "html"
+    background: bool = False
 
 
 class BiCarteraBody(BaseModel):
@@ -313,12 +317,14 @@ class BiCarteraBody(BaseModel):
     top_n: int = 25
     dso_days: int = 30
     format: str = "html"
+    background: bool = False
 
 
 class BiInvoiceBody(BaseModel):
     invoices: Any
     document_code: Optional[str] = None
     format: str = "html"
+    background: bool = False
 
 
 class BiBrandBody(BaseModel):
@@ -328,6 +334,58 @@ class BiBrandBody(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     format: str = "html"
+    background: bool = False
+
+
+def _job_owner(request: Request) -> str:
+    raw = request.headers.get("x-api-key") or ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _enqueue(request: Request, audience: Audience, kind: str, fn: Callable[..., Any]):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    job = get_job_runner().submit(kind, _job_owner(request), fn)
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={"audience": audience.value, "job": job.public()},
+    )
+
+
+@router.get("/bi/health")
+def bi_health(audience: Audience = Depends(require_bi_internal)):
+    """Process and optional SELECT 1. Does not call a model."""
+    from business_analyzer.ai.bi_health import collect_health
+
+    return {"audience": audience.value, **collect_health()}
+
+
+@router.get("/bi/jobs/{job_id}")
+def bi_job_status(
+    job_id: str,
+    request: Request,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    job = get_job_runner().store.get(job_id, _job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    return {"audience": audience.value, "job": job.public()}
+
+
+@router.delete("/bi/jobs/{job_id}")
+def bi_job_cancel(
+    job_id: str,
+    request: Request,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    cancelled = get_job_runner().store.cancel(job_id, _job_owner(request))
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    return {"audience": audience.value, "status": "cancelled"}
 
 
 @router.get("/bi/reports/recommended")
@@ -340,106 +398,130 @@ def bi_recommended_reports(audience: Audience = Depends(require_bi_internal)):
 @router.post("/bi/reports/manager")
 def bi_manager_report(
     body: BiManagerBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_manager_report(
+    def _run(progress):
+        progress(25, "Generando informe")
+        return bi_api.run_manager_report(
             year=body.year,
             month=body.month,
             fmt=body.format,
             branch=body.branch,
             question=body.question,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "manager", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/reports/kpi")
 def bi_kpi_board(
     body: BiKpiBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_kpi_board(iso_year=body.iso_year, iso_week=body.iso_week),
-    }
+    def _run(progress):
+        progress(25, "Generando KPI")
+        return bi_api.run_kpi_board(iso_year=body.iso_year, iso_week=body.iso_week)
+
+    if body.background:
+        return _enqueue(request, audience, "kpi", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/reports/rotacion")
 def bi_rotacion(
     body: BiRotacionBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_rotacion(
+    def _run(progress):
+        progress(25, "Generando rotación")
+        return bi_api.run_rotacion(
             as_of_date=body.as_of_date,
             top_n=body.top_n,
             demand_mode=body.demand_mode,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "rotacion", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/reports/cartera")
 def bi_cartera(
     body: BiCarteraBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_cartera(
+    def _run(progress):
+        progress(25, "Generando cartera")
+        return bi_api.run_cartera(
             as_of_date=body.as_of_date,
             top_n=body.top_n,
             dso_days=body.dso_days,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "cartera", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/reports/invoice")
 def bi_invoice(
     body: BiInvoiceBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_invoice_summary(
+    def _run(progress):
+        progress(25, "Generando facturas")
+        return bi_api.run_invoice_summary(
             invoices=body.invoices,
             document_code=body.document_code,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "invoice", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/reports/brand")
 def bi_brand(
     body: BiBrandBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_brand_report(
+    def _run(progress):
+        progress(25, "Generando marca")
+        return bi_api.run_brand_report(
             brand=body.brand,
             year=body.year,
             as_of=body.as_of,
             start_date=body.start_date,
             end_date=body.end_date,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "brand", _run)
+    return {"audience": audience.value, "result": _run(lambda *_args: None)}
 
 
 @router.post("/bi/ask")

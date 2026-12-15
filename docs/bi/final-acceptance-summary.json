@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-15",
+  "merged": false,
+  "deployed": false,
+  "offline_complete": true,
+  "live_failover_match": true,
+  "live_acceptance_100": false,
+  "authenticated_inbox_e2e": false,
+  "manager_data_ms": 79478,
+  "manager_ytd_sql_ms": 35998,
+  "tests": {
+    "database_focused_pytest_passed": 78,
+    "inbox_vitest_passed": 22,
+    "playwright_passed": 3,
+    "playwright_skipped": 2
+  },
+  "report": "docs/bi/final-acceptance-report.md",
+  "status": "docs/bi/production-hardening-status.json"
+}

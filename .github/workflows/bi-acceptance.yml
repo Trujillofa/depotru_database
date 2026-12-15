@@ -1,0 +1,78 @@
+# Offline BI regression on every pull request.
+# Live acceptance and the weekly schedule are prepared but do not run unless a
+# maintainer dispatches the workflow with confirm_live=yes. Ordinary PR jobs
+# do not receive production secrets and do not call paid models.
+
+name: BI acceptance
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      confirm_live:
+        description: Run the bounded live acceptance sample
+        required: true
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Offline BI regression
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y freetds-dev unixodbc-dev
+
+      - name: Sync dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Provider failure, metrics, jobs, and acceptance catalog
+        run: |
+          uv run pytest \
+            tests/ai/test_bi_failover.py \
+            tests/ai/test_bi_failover_hardening.py \
+            tests/ai/test_answer_quality.py \
+            tests/ai/test_bi_jobs_health.py \
+            tests/analysis/test_metric_dictionary.py \
+            tests/bi/test_acceptance_offline.py \
+            -q --tb=short
+
+      - name: Acceptance catalog offline command
+        run: uv run python -m business_analyzer.bi_acceptance.cli offline
+
+  live:
+    name: Optional live BI sample
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_live == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Keep the paid live sample inactive
+        env:
+          BI_LIVE_ENABLED: ${{ secrets.BI_LIVE_ENABLED }}
+        run: |
+          if [ "$BI_LIVE_ENABLED" != "approved" ]; then
+            echo "Live acceptance is configured but not activated."
+            exit 0
+          fi
+          echo "Activation requires a reviewed command. No model call is made here."
+          exit 0
