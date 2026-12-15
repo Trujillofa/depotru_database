@@ -220,6 +220,17 @@ class LLMMixin:
             self.provider
         )
 
+        self._bi_failover = None
+        if self.provider == "groq" and os.getenv("BI_GROQ_FAILOVER") == "1":
+            from .bi_failover import GroqFailover
+
+            self._bi_failover = GroqFailover(
+                self.ai_client,
+                ai_config["model"],
+                os.getenv("BI_GROQ_ALTERNATE", "openai/gpt-oss-120b"),
+                os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b"),
+            )
+
         # 1. ChromaDB for RAG (local, private, fast)
         # Vanna adds SQL examples outside the DDL/documentation budget.
         retrieval = {"n_results_sql": 2} if self.provider == "groq" else {}
@@ -248,6 +259,12 @@ class LLMMixin:
                 sys.exit(1)
 
         print(f"✓ Proveedor AI configurado: {self.provider.upper()}")
+
+    def submit_prompt(self, prompt, **kwargs):
+        router = getattr(self, "_bi_failover", None)
+        if router is not None and not kwargs.get("model") and not kwargs.get("engine"):
+            return router.generate(prompt, self.temperature)
+        return super().submit_prompt(prompt, **kwargs)
 
     def get_ai_client(self):
         """Get the AI client for insights generation."""
