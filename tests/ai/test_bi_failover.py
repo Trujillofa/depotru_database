@@ -112,3 +112,19 @@ def test_all_unavailable_sanitized(router):
         with pytest.raises(fo.GenerationUnavailable) as exc:
             router.generate(PROMPT, 0)
         assert "secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("provider", [None, "groq"])
+def test_manager_respects_report_provider_defaults(monkeypatch, provider):
+    from business_analyzer.ai import bi_api
+    from business_analyzer.ai.manager_report_routing import ManagerReportMixin
+
+    seen = []
+
+    def build(self, *args, **kwargs):
+        seen.append(self.provider)
+        return {"status": "error", "message": "fixture"}
+
+    monkeypatch.setattr(ManagerReportMixin, "_build_manager_report", build)
+    bi_api.run_manager_report(year=2025, month=11, provider=provider)
+    assert seen == [provider]

@@ -143,7 +143,9 @@ def run_manager_report(
 
             class _Runner(ManagerReportMixin):
                 def __init__(self) -> None:
-                    self.provider = provider or "grok"
+                    self.provider = (
+                        provider  # ReportAIInsights resolves configured defaults.
+                    )
                     self._manager_report_result = None
 
             result = _Runner()._build_manager_report(
