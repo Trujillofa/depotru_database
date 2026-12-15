@@ -50,9 +50,41 @@ _DANGEROUS_SQL = (
 )
 
 _BANCO_DATOS_RE = re.compile(r"\bbanco_datos\b", flags=re.IGNORECASE)
-_DOC_NOT_IN_RE = re.compile(
-    r"(?:\b\w+\.)?DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)",
+# Naked FROM/JOIN table refs (optional dbo / brackets / alias).
+_BANCO_TABLE_REF_RE = re.compile(
+    r"\b(from|join)\s+(?:\[?dbo\]?\.)?\[?banco_datos\]?"
+    r"(?:\s+(?:as\s+)?([A-Za-z_][\w]*))?",
     flags=re.IGNORECASE,
+)
+# Safe wrap produced by apply_canonical_document_exclusion.
+_SAFE_BANCO_WRAP_RE = re.compile(
+    r"\(\s*SELECT\s+\*\s+FROM\s+(?:\[?dbo\]?\.)?\[?banco_datos\]?\s+"
+    r"WHERE\s+DocumentosCodigo\s+NOT\s+IN\s*\(([^)]*)\)\s*\)",
+    flags=re.IGNORECASE,
+)
+_SQL_RESERVED_ALIAS = frozenset(
+    {
+        "where",
+        "inner",
+        "left",
+        "right",
+        "full",
+        "cross",
+        "outer",
+        "join",
+        "on",
+        "group",
+        "order",
+        "having",
+        "union",
+        "except",
+        "intersect",
+        "and",
+        "or",
+        "select",
+        "with",
+        "as",
+    }
 )
 
 
@@ -381,88 +413,81 @@ def _not_in_codes(fragment: str) -> set[str]:
 
 
 def verify_canonical_document_exclusions(sql: str) -> bool:
-    """Return True when document queries carry verified canonical exclusions.
+    """Return True when every ``banco_datos`` table ref is source-filtered.
 
-    Non-``banco_datos`` SQL is allowed without a document filter. For
-    ``banco_datos`` (including joins / nested subqueries), every
-    ``DocumentosCodigo NOT IN (...)`` clause must include all five canonical
-    codes, and at least one such clause must exist.
+    Non-``banco_datos`` SQL is allowed without a document filter. For document
+    queries, each ``FROM``/``JOIN banco_datos`` must sit inside a
+    ``(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN (<canonical>))``
+    wrap — presence of some other ``NOT IN`` list alone is not enough (OR and
+    business filters must not be able to bypass exclusions).
     """
     if not sql_requires_document_exclusion(sql):
         return True
+    text = str(sql)
     required = {c.upper() for c in CANONICAL_EXCLUDED_DOCUMENT_CODES}
-    matches = list(_DOC_NOT_IN_RE.finditer(str(sql)))
-    if not matches:
-        return False
-    for match in matches:
+    safe_spans: list[tuple[int, int]] = []
+    for match in _SAFE_BANCO_WRAP_RE.finditer(text):
         found = _not_in_codes(match.group(1))
         if not required.issubset(found):
+            return False
+        safe_spans.append(match.span())
+    if not safe_spans:
+        return False
+
+    def _inside_safe(pos: int) -> bool:
+        return any(start <= pos < end for start, end in safe_spans)
+
+    for match in _BANCO_TABLE_REF_RE.finditer(text):
+        # The FROM/JOIN keyword starts the ref; the table token follows.
+        if not _inside_safe(match.start()):
             return False
     return True
 
 
 def apply_canonical_document_exclusion(sql: str) -> str:
-    """Rewrite / inject canonical document exclusions for ``banco_datos`` SQL."""
-    if not sql:
+    """Wrap every ``banco_datos`` table ref so exclusions apply at row source.
+
+    Preserves existing business predicates (e.g. ``DocumentosCodigo NOT IN
+    ('FV')``). Does **not** rewrite or clobber other ``DocumentosCodigo``
+    filters. Nested/join/OR queries get a filtered subquery per table ref so
+    excluded codes cannot leak through operator precedence.
+    """
+    if not sql or not sql_requires_document_exclusion(sql):
         return sql
-    canonical_filter = canonical_document_filter_sql()
-    normalized = _DOC_NOT_IN_RE.sub(canonical_filter, str(sql))
-    if not sql_requires_document_exclusion(normalized):
-        return normalized
-    if _DOC_NOT_IN_RE.search(normalized):
-        # Normalize any existing clauses to the canonical five-code list.
-        return _DOC_NOT_IN_RE.sub(canonical_filter, normalized)
 
-    lower = normalized.lower()
-    if " where " in lower:
-        return _insert_sql_before_tail(normalized, f"AND {canonical_filter}")
-    return _insert_sql_before_tail(normalized, f"WHERE {canonical_filter}")
+    codes = excluded_document_sql_in_list()
+    wrap_core = f"(SELECT * FROM banco_datos WHERE DocumentosCodigo NOT IN ({codes}))"
 
+    def _replace(match: re.Match[str]) -> str:
+        keyword = match.group(1)
+        alias_raw = match.group(2)
+        if alias_raw and alias_raw.lower() in _SQL_RESERVED_ALIAS:
+            # ``FROM banco_datos WHERE`` / ``JOIN ... ON`` — not an alias.
+            # Keep the reserved token in place after the wrap.
+            return f"{keyword} {wrap_core} AS banco_datos {alias_raw}"
+        alias = alias_raw or "banco_datos"
+        return f"{keyword} {wrap_core} AS {alias}"
 
-def _insert_sql_before_tail(sql: str, fragment: str) -> str:
-    lower = sql.lower()
-    clause_positions = [
-        pos
-        for pos in (
-            lower.find(" group by "),
-            lower.find(" order by "),
-            lower.find(" having "),
-            lower.find(" limit "),
-        )
-        if pos != -1
-    ]
-    insert_at = min(clause_positions) if clause_positions else len(sql)
-    head = sql[:insert_at].rstrip()
-    tail = sql[insert_at:]
-    if head.endswith(";"):
-        head = head[:-1].rstrip()
-    return f"{head} {fragment}{tail}"
+    # One-pass sub: replacement text is not re-scanned, so the inner
+    # ``FROM banco_datos`` inside the wrap stays as the source table.
+    return _BANCO_TABLE_REF_RE.sub(_replace, str(sql))
 
 
 def prepare_ask_sql(sql: str, *, engine: Any = None) -> str:
     """Apply and verify document exclusions before any ``run_sql``.
 
-    Fail-closed: document queries without a verifiable canonical exclusion
-    raise ``DocumentExclusionError``. Non-document queries pass through.
+    Fail-closed: document queries without a verifiable source-level canonical
+    exclusion raise ``DocumentExclusionError``. Engine
+    ``_ensure_document_exclusion`` is intentionally skipped — it rewrites
+    every ``DocumentosCodigo NOT IN (...)`` and can clobber business filters
+    like ``FV``.
     """
+    del engine  # kept for call-site compatibility; must not clobber filters
     text = str(sql).strip()
     if not sql_requires_document_exclusion(text):
         return text
 
-    repaired = text
-    if engine is not None and hasattr(engine, "_ensure_document_exclusion"):
-        try:
-            repaired = engine._ensure_document_exclusion(repaired)
-        except Exception as exc:  # noqa: BLE001
-            raise DocumentExclusionError(
-                "No se pudo aplicar el filtro de documentos excluidos."
-            ) from exc
-    else:
-        repaired = apply_canonical_document_exclusion(repaired)
-
-    # Always normalize to kernel codes even if the engine repair used literals.
-    repaired = apply_canonical_document_exclusion(repaired)
-
+    repaired = apply_canonical_document_exclusion(text)
     if not verify_canonical_document_exclusions(repaired):
         raise DocumentExclusionError(
             "La consulta toca banco_datos sin exclusiones canónicas "
@@ -482,70 +507,109 @@ def ask_query_timeout_seconds() -> int:
 
 
 def bi_ask_readonly_enforced() -> bool:
-    """Whether ask path insists on read-only SQL (default on)."""
-    return os.getenv("BI_ASK_READONLY", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    """Ask path always enforces read-only SQL (not configurable)."""
+    return True
+
+
+def _find_outer_select_index(sql: str) -> Optional[int]:
+    """Index of the outermost SELECT (after CTE defs when present)."""
+    text = str(sql)
+    lower = text.lower()
+    if lower.lstrip().startswith("select"):
+        return len(text) - len(text.lstrip())
+    if not lower.lstrip().startswith("with"):
+        return None
+
+    i = 0
+    n = len(text)
+    depth = 0
+    in_str: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == in_str:
+                # SQL Server doubled quotes escape inside strings.
+                if i + 1 < n and text[i + 1] == in_str:
+                    i += 2
+                    continue
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and lower.startswith("select", i):
+            # Word boundary: previous char non-identifier.
+            prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+            end = i + 6
+            next_ok = end >= n or not (text[end].isalnum() or text[end] == "_")
+            if prev_ok and next_ok:
+                return i
+        i += 1
+    return None
 
 
 def inject_select_top(sql: str, limit: int) -> str:
-    """Best-effort TOP injection for plain SELECT (resource cap before execute)."""
+    """Inject/replace TOP on the outermost SELECT (MSSQL-safe with DISTINCT/CTE)."""
     cap = max(1, int(limit))
     text = str(sql).strip()
-    if re.match(r"(?is)^select\s+top\b", text):
+    outer = _find_outer_select_index(text)
+    if outer is None:
         return text
-    if re.match(r"(?is)^select\b", text):
-        return re.sub(r"(?is)^select\b", f"SELECT TOP {cap}", text, count=1)
-    return text
+
+    head = text[:outer]
+    rest = text[outer:]
+    # Strip any existing TOP n / TOP (n) so CTEs and large TOP cannot bypass cap.
+    rest = re.sub(
+        r"(?is)^select(\s+distinct)?\s+top\s*\(?\s*\d+\s*\)?\s*",
+        lambda m: f"SELECT{m.group(1) or ''} ",
+        rest,
+        count=1,
+    )
+    if re.match(r"(?is)^select\s+distinct\b", rest):
+        rest = re.sub(
+            r"(?is)^select\s+distinct\b",
+            f"SELECT DISTINCT TOP {cap}",
+            rest,
+            count=1,
+        )
+    elif re.match(r"(?is)^select\b", rest):
+        rest = re.sub(r"(?is)^select\b", f"SELECT TOP {cap}", rest, count=1)
+    return head + rest
 
 
 def _run_ask_sql(engine: Any, sql: str) -> Any:
-    """Execute ask SQL with timeout isolation when the engine exposes Database."""
+    """Execute ask SQL read-only with per-call timeout (no global Config mutation)."""
+    if not is_read_only_sql(sql):
+        raise PermissionError("BI ask only allows SELECT/WITH statements.")
+
     timeout = ask_query_timeout_seconds()
     db = getattr(engine, "db", None) or getattr(engine, "_db", None)
-    previous_timeout: Any = None
-    touched_timeout = False
-    try:
-        if db is not None:
-            # Prefer a short-lived timeout for ask without mutating global forever.
-            try:
-                from business_analyzer.core.config import Config as DbConfig
 
-                previous_timeout = getattr(DbConfig, "DB_TIMEOUT", None)
-                DbConfig.DB_TIMEOUT = timeout
-                touched_timeout = True
-            except Exception:  # noqa: BLE001
-                previous_timeout = None
-                touched_timeout = False
-            # Read-only session hint when the driver accepts it (best-effort).
-            if bi_ask_readonly_enforced() and hasattr(db, "execute_query"):
-                try:
-                    db.execute_query(
-                        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-                        fetch=False,
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.debug(
-                        "bi ask: could not set READ COMMITTED isolation", exc_info=True
-                    )
-
-        if hasattr(engine, "_ensure_project_run_sql"):
-            engine._ensure_project_run_sql()
+    if db is not None and hasattr(db, "execute_readonly_query"):
+        rows = db.execute_readonly_query(sql, timeout=timeout)
         try:
-            return engine.run_sql(sql=sql)
-        except TypeError:
-            return engine.run_sql(sql)
-    finally:
-        if touched_timeout and previous_timeout is not None:
-            try:
-                from business_analyzer.core.config import Config as DbConfig
+            import pandas as pd
 
-                DbConfig.DB_TIMEOUT = previous_timeout
-            except Exception:  # noqa: BLE001
-                pass
+            return pd.DataFrame(rows or [])
+        except Exception:  # noqa: BLE001
+            return rows
+
+    if hasattr(engine, "_ensure_project_run_sql"):
+        engine._ensure_project_run_sql()
+    try:
+        return engine.run_sql(sql=sql)
+    except TypeError:
+        return engine.run_sql(sql)
 
 
 def _get_vanna() -> Any:
@@ -694,7 +758,8 @@ def ask_nl(
             "sql": sql,
         }
 
-    if bi_ask_readonly_enforced() and not is_read_only_sql(sql):
+    # Mandatory app-level read-only gate (cannot be disabled via env/config).
+    if not is_read_only_sql(sql):
         return {
             "type": "error",
             "id": ask_id,
