@@ -490,6 +490,10 @@ def test_j3_inventory_maps_rows():
     runner = _runner()
     with patch.object(SalesQueryRunner, "_open_db", return_value=fake):
         inv = runner.fetch_j3system_inventory()
+    sql = cursor.execute.call_args.args[0]
+    assert "PARTITION BY e.ArticulosID, d.AlmacenID ORDER BY d.Ano DESC" in sql
+    assert "SUM(SaldoActual)" in sql and "WHERE rn = 1" in sql
+    assert "a.ArticulosEstado = 0" in sql
     assert inv["SKU1"]["name"] == "Taladro"
     assert inv["SKU1"]["stock_quantity"] == 4.0
 

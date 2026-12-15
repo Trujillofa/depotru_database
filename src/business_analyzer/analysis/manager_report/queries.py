@@ -604,11 +604,22 @@ class SalesQueryRunner:
             cursor = j3_conn.cursor(as_dict=True)
             cursor.execute(
                 """
+                WITH ranked AS (
+                    SELECT e.ArticulosID, d.SaldoActual,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY e.ArticulosID, d.AlmacenID ORDER BY d.Ano DESC
+                           ) AS rn
+                    FROM J3System.dbo.InvExistencias e
+                    JOIN J3System.dbo.InvDetalleExistencias d ON d.ExistenciasID = e.ExistenciasID
+                )
                 SELECT a.ArticulosCodigo, a.ArticulosNombre, a.ArticulosPeso,
-                       e.ExistenciasCantidad AS stock_quantity
+                       COALESCE(s.stock_quantity, 0) AS stock_quantity
                 FROM J3System.dbo.AdmArticulos a
-                LEFT JOIN J3System.dbo.InvExistencias e ON a.ArticulosCodigo = e.ArticulosCodigo
-                WHERE a.ArticulosEstado = 'A'
+                LEFT JOIN (
+                    SELECT ArticulosID, SUM(SaldoActual) AS stock_quantity
+                    FROM ranked WHERE rn = 1 GROUP BY ArticulosID
+                ) s ON s.ArticulosID = a.ArticulosID
+                WHERE a.ArticulosEstado = 0
             """
             )
             rows = list(cursor)
@@ -644,14 +655,15 @@ class SalesQueryRunner:
             cursor = j3_conn.cursor(as_dict=True)
             cursor.execute(
                 """
-                SELECT a.ArticulosCodigo, a.ArticulosNombre, a.ArticulosPeso, a.GruposCodigo,
+                SELECT a.ArticulosCodigo, a.ArticulosNombre, a.ArticulosPeso, g.GruposCodigo,
                        a.ArticulosMarca AS marca,
                        p.TercerosID AS vendor_terceros_id,
                        t.TercerosNombres AS vendor_name
                 FROM J3System.dbo.AdmArticulos a
+                LEFT JOIN J3System.dbo.AdmGrupos g ON g.GruposID = a.GruposID
                 LEFT JOIN J3System.dbo.AdmProveedorArt p ON a.ArticulosID = p.ArticulosID
                 LEFT JOIN J3System.dbo.AdmTerceros t ON p.TercerosID = t.TercerosID
-                WHERE a.ArticulosEstado = 'A'
+                WHERE a.ArticulosEstado = 0
             """
             )
             rows = list(cursor)
