@@ -161,6 +161,7 @@ depotru-mine-chat-guides = "business_analyzer.jobs.chat_log_guides:main"
 depotru-cross-sell-affinity = "business_analyzer.jobs.cross_sell_affinity:main"
 depotru-tsol-export = "business_analyzer.reports.tsol_export:main"
 depotru-freight-analysis = "business_analyzer.core.freight_analysis_cli:main"
+depotru-transport-cost = "business_analyzer.core.transport_cost_cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Trujillofa/depotru_database"
