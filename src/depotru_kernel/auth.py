@@ -70,9 +70,6 @@ _AUDIENCE_SCOPES: Mapping[Audience, FrozenSet[ToolScope]] = {
             ToolScope.SALES_MARGIN,
             ToolScope.SALES_PORTFOLIO,
             ToolScope.ATTRIBUTION,
-            # Transitional: keep BI_INTERNAL so pre-migration Inbox (sales key)
-            # keeps working. Prefer Audience.BI; strip after Inbox BI key ships.
-            ToolScope.BI_INTERNAL,
         }
     ),
     Audience.WAREHOUSE: frozenset(

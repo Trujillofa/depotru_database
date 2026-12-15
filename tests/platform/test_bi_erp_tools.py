@@ -43,7 +43,7 @@ def _fresh_registry():
 
 
 @pytest.mark.unit
-def test_bi_tools_registered_for_bi_and_sales_not_public():
+def test_bi_tools_registered_for_bi_not_sales_or_public():
     reg = get_default_registry()
     bi = {t["name"] for t in reg.list_tools(audience=Audience.BI)}
     sales = {t["name"] for t in reg.list_tools(audience=Audience.SALES)}
@@ -55,19 +55,20 @@ def test_bi_tools_registered_for_bi_and_sales_not_public():
         "bi.order_lookup",
     ):
         assert name in bi
-        assert name in sales  # transitional until Inbox BI key is deployed
+        assert name not in sales
         assert name not in public
         assert reg.get(name).scope == ToolScope.BI_INTERNAL
 
 
 @pytest.mark.unit
-def test_public_cannot_call_bi_tools():
+@pytest.mark.parametrize("audience", [Audience.PUBLIC, Audience.SALES])
+def test_catalog_cannot_call_bi_tools(audience):
     reg = get_default_registry()
     with pytest.raises(ToolPermissionError):
         reg.call(
             "bi.customer_orders",
             {"terceros_id": 1},
-            context=ToolContext(audience=Audience.PUBLIC),
+            context=ToolContext(audience=audience),
         )
 
 
@@ -202,7 +203,7 @@ def test_order_lookup_parses_documento():
 
 
 @pytest.mark.unit
-def test_sales_registry_call_order_lookup():
+def test_bi_registry_call_order_lookup():
     reg = get_default_registry()
 
     class Stub:
