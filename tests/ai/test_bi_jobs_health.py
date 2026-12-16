@@ -1,6 +1,5 @@
 """Background jobs, health, and alert delivery stay bounded."""
 
-import json
 import threading
 import time
 from pathlib import Path
