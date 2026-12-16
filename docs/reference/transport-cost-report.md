@@ -144,6 +144,34 @@ PYTHONPATH=src .venv/bin/python -m business_analyzer.core.transport_cost_cli \
 
 Installed entry point: `depotru-transport-cost`.
 
+## Consultas BI (Depotru Inbox)
+
+The admin-only **Consultas BI** screen in Depotru Inbox has a **Transporte**
+tab (previous month default, editable year/month). It posts to
+`/api/bi/reports/transport` → BFF `POST /v1/bi/reports/transport` with
+`{year, month, format}` (`format`: `html`, `xlsx` or `md`; default `html`).
+The BFF runner is `business_analyzer.ai.bi_api.run_transport_cost_report`.
+
+Input discovery:
+
+- `TRANSPORT_COST_FREIGHT_XLSX` if set, otherwise
+  `TRANSPORT_COST_INPUT_DIR/freight_cargue_<mes>_<año>.xlsx`
+  (`TRANSPORT_COST_INPUT_DIR` defaults to the repo's `reports/`; if absent,
+  also tries `OUTPUT_DIR`).
+- `TRANSPORT_COST_TRIP_LOG` if set, otherwise
+  `trip_log_<mes>_<año>.(xlsx|csv|tsv)` next to the freight workbook.
+- Writes `transport_cost_cargue_<mes>_<año>.{html,xlsx,md}` to `OUTPUT_DIR`
+  (default `~/business_reports`) and returns the primary `filename`,
+  `download_url` under `/v1/bi/reports/files/{filename}`, and all three
+  filenames in `files` for the Excel button. File access stays behind the
+  BFF `bi_internal` key and Inbox admin gate.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/v1/bi/reports/transport \
+  -H "X-API-Key: $BI_KEY" -H "X-Audience: bi" -H "Content-Type: application/json" \
+  -d '{"year": 2026, "month": 11, "format": "html"}'
+```
+
 ## Repeatable monthly run
 
 `scripts/reports/run_scheduled_transport_cost_report.py` resolves the previous

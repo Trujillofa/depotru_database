@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -1291,3 +1292,126 @@ def test_openapi_includes_bi_paths(monkeypatch: pytest.MonkeyPatch):
     assert "/v1/bi/reports/cartera" in paths
     assert "/v1/bi/reports/invoice" in paths
     assert "/v1/bi/reports/brand" in paths
+    assert "/v1/bi/reports/transport" in paths
+
+
+@pytest.mark.unit
+def test_bi_transport_route_mocked(bff_client: TestClient, monkeypatch):
+    from business_analyzer.ai import bi_api
+
+    monkeypatch.setattr(
+        bi_api,
+        "run_transport_cost_report",
+        lambda **kwargs: {
+            "type": "transport_cost",
+            "status_text": "ok",
+            "year": kwargs["year"],
+            "month": kwargs["month"],
+        },
+    )
+    resp = bff_client.post(
+        "/v1/bi/reports/transport",
+        json={"year": 2026, "month": 11},
+        headers={"X-API-Key": "bikey"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["audience"] == "bi"
+    assert body["result"]["type"] == "transport_cost"
+    assert body["result"]["month"] == 11
+
+
+@pytest.mark.unit
+def test_bi_transport_report_composes_payload_and_writes_files(tmp_path, monkeypatch):
+    from business_analyzer.ai import bi_api
+    from business_analyzer.core.config import Config
+    from business_analyzer.reports import transport_cost_report as report_mod
+
+    freight = tmp_path / "freight_cargue_noviembre_2026.xlsx"
+    freight.write_bytes(b"placeholder")
+    trip = tmp_path / "trip_log_noviembre_2026.csv"
+    trip.write_text("Cargue,Dias\nC01,2\n", encoding="utf-8")
+    out_dir = tmp_path / "salida"
+    monkeypatch.setenv("TRANSPORT_COST_INPUT_DIR", str(tmp_path))
+    monkeypatch.delenv("TRANSPORT_COST_FREIGHT_XLSX", raising=False)
+    monkeypatch.delenv("TRANSPORT_COST_TRIP_LOG", raising=False)
+    monkeypatch.setattr(Config, "ensure_output_dir", classmethod(lambda cls: out_dir))
+
+    calls = {}
+    fake_report = {
+        "summary": {
+            "total_cost_real": 26337626.4,
+            "pct_ventas_real": 4.787,
+            "pct_ventas_12m": 4.064,
+            "cobertura_real_pct": 133.5,
+            "total_days": 28.0,
+            "days_source_counts": {
+                "viajes": 14,
+                "archivo": 0,
+                "peajes": 0,
+                "defecto": 0,
+            },
+        }
+    }
+
+    def fake_build(freight_xlsx, **kwargs):
+        calls["freight_xlsx"] = freight_xlsx
+        calls.update(kwargs)
+        return fake_report
+
+    monkeypatch.setattr(report_mod, "run_transport_cost_report", fake_build)
+    monkeypatch.setattr(report_mod, "render_html", lambda _: "<html>ok</html>")
+    monkeypatch.setattr(report_mod, "render_markdown", lambda _: "# ok")
+    monkeypatch.setattr(
+        report_mod,
+        "export_xlsx",
+        lambda _, path: Path(path).write_bytes(b"xlsx"),
+    )
+
+    result = bi_api.run_transport_cost_report(year=2026, month=11)
+
+    assert calls["freight_xlsx"] == freight
+    assert calls["trip_log"] == trip
+    assert result["type"] == "transport_cost"
+    assert result["filename"] == "transport_cost_cargue_noviembre_2026.html"
+    assert (
+        result["download_url"]
+        == "/v1/bi/reports/files/transport_cost_cargue_noviembre_2026.html"
+    )
+    assert result["files"] == [
+        {"format": "html", "filename": "transport_cost_cargue_noviembre_2026.html"},
+        {"format": "xlsx", "filename": "transport_cost_cargue_noviembre_2026.xlsx"},
+        {"format": "md", "filename": "transport_cost_cargue_noviembre_2026.md"},
+    ]
+    assert result["summary"]["days_source_counts"]["viajes"] == 14
+    assert "4,8%" in result["status_text"]  # formatted status uses Spanish decimal
+    assert "4,8%" in result["text"]
+    assert (out_dir / "transport_cost_cargue_noviembre_2026.html").read_text(
+        encoding="utf-8"
+    ) == "<html>ok</html>"
+    assert (out_dir / "transport_cost_cargue_noviembre_2026.md").read_text(
+        encoding="utf-8"
+    ) == "# ok"
+    assert (
+        out_dir / "transport_cost_cargue_noviembre_2026.xlsx"
+    ).read_bytes() == b"xlsx"
+
+
+@pytest.mark.unit
+def test_bi_transport_report_missing_input_and_invalid_format(tmp_path, monkeypatch):
+    from business_analyzer.ai import bi_api
+    from business_analyzer.core.config import Config
+
+    monkeypatch.setenv("TRANSPORT_COST_INPUT_DIR", str(tmp_path))
+    monkeypatch.delenv("TRANSPORT_COST_FREIGHT_XLSX", raising=False)
+    monkeypatch.delenv("TRANSPORT_COST_TRIP_LOG", raising=False)
+    monkeypatch.setattr(
+        Config, "ensure_output_dir", classmethod(lambda cls: tmp_path / "salida")
+    )
+    missing = bi_api.run_transport_cost_report(year=2026, month=11)
+    assert missing["type"] == "error"
+    assert "No existe el reporte de flete" in missing["error"]
+
+    bad = bi_api.run_transport_cost_report(year=2026, month=11, fmt="pdf")
+    assert bad["type"] == "error"
+    assert "Formato no soportado" in bad["error"]
