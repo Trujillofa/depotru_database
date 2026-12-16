@@ -330,6 +330,12 @@ class BiBrandBody(BaseModel):
     format: str = "html"
 
 
+class BiTransportBody(BaseModel):
+    year: Optional[int] = None
+    month: Optional[int] = None
+    format: str = "html"
+
+
 @router.get("/bi/reports/recommended")
 def bi_recommended_reports(audience: Audience = Depends(require_bi_internal)):
     from business_analyzer.ai import bi_api
@@ -437,6 +443,23 @@ def bi_brand(
             as_of=body.as_of,
             start_date=body.start_date,
             end_date=body.end_date,
+            fmt=body.format,
+        ),
+    }
+
+
+@router.post("/bi/reports/transport")
+def bi_transport_cost(
+    body: BiTransportBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_transport_cost_report(
+            year=body.year,
+            month=body.month,
             fmt=body.format,
         ),
     }

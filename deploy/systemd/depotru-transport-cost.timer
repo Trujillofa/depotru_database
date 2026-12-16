@@ -1,0 +1,14 @@
+[Unit]
+Description=Timer: real transport cost per cargue report (monthly, day 2 06:30 America/Bogota)
+# The previous month's freight workbook is expected in reports/ (or
+# TRANSPORT_COST_FREIGHT_XLSX); optional trip log is trip_log_<mes>_<año>.
+# Scheduled the day after the monthly manager report (day 1 06:00).
+
+[Timer]
+OnCalendar=*-*-02 06:30:00 America/Bogota
+Persistent=true
+RandomizedDelaySec=120
+Unit=depotru-transport-cost.service
+
+[Install]
+WantedBy=timers.target

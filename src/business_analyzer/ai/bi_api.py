@@ -23,7 +23,10 @@ from business_analyzer.ai.flask_app import (
     manager_report_api_payload,
     rotacion_api_payload,
 )
-from business_analyzer.ai.recommended_reports import recommended_reports_payload
+from business_analyzer.ai.recommended_reports import (
+    MONTH_NAMES_ES,
+    recommended_reports_payload,
+)
 from depotru_kernel.documents import (
     CANONICAL_EXCLUDED_DOCUMENT_CODES,
     excluded_document_sql_in_list,
@@ -344,6 +347,168 @@ def run_brand_report(
             ),
         }
     return _strip_flask_download(brand_report_api_payload(result, cache_id), result)
+
+
+def _transport_input_dir() -> Path:
+    """Carpeta de entrada configurable para el reporte de costo de transporte."""
+    raw = (os.getenv("TRANSPORT_COST_INPUT_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(__file__).resolve().parents[3] / "reports"
+
+
+def run_transport_cost_report(
+    *,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    fmt: str = "html",
+) -> Dict[str, Any]:
+    """Generar HTML/MD/XLSX del costo real de transporte para Consultas BI.
+
+    Descubre ``freight_cargue_<mes>_<año>.xlsx`` (o
+    ``TRANSPORT_COST_FREIGHT_XLSX``) y ``trip_log_<mes>_<año>.(xlsx|csv|tsv)``
+    en ``TRANSPORT_COST_INPUT_DIR`` / ``reports`` del repo. Los artefactos se
+    escriben en ``OUTPUT_DIR`` para que los sirva ``/v1/bi/reports/files``.
+    """
+    cache_id = _new_cache_id(year=year, month=month, format=fmt)
+    fmt_norm = str(fmt or "html").strip().lower()
+    if fmt_norm == "markdown":
+        fmt_norm = "md"
+    if fmt_norm not in {"html", "md", "xlsx"}:
+        return {
+            "type": "error",
+            "id": cache_id,
+            "error": "Formato no soportado; use html, xlsx o md.",
+        }
+
+    try:
+        from business_analyzer.core.config import Config
+        from business_analyzer.reports.transport_cost_monthly import (
+            default_freight_workbook,
+            discover_trip_log,
+            month_slug,
+            resolve_target_period,
+        )
+        from business_analyzer.reports.transport_cost_report import (
+            TransportCostConfig,
+            export_xlsx,
+            render_html,
+            render_markdown,
+        )
+        from business_analyzer.reports.transport_cost_report import (
+            run_transport_cost_report as build_report,
+        )
+        from depotru_kernel.money import format_cop, format_pct
+
+        target_year, target_month = resolve_target_period(year, month)
+        input_dir = _transport_input_dir()
+        freight_raw = (os.getenv("TRANSPORT_COST_FREIGHT_XLSX") or "").strip()
+        if freight_raw:
+            freight_xlsx = Path(freight_raw).expanduser()
+        else:
+            freight_xlsx = default_freight_workbook(
+                input_dir, target_year, target_month
+            )
+            if not freight_xlsx.is_file():
+                alternate = Config.ensure_output_dir() / freight_xlsx.name
+                if alternate.is_file():
+                    freight_xlsx = alternate
+        if not freight_xlsx.is_file():
+            return {
+                "type": "error",
+                "id": cache_id,
+                "error": (
+                    f"No existe el reporte de flete {freight_xlsx.name}. "
+                    "Genere primero depotru-freight-analysis para ese periodo "
+                    "o configure TRANSPORT_COST_FREIGHT_XLSX."
+                ),
+            }
+
+        trip_raw = (os.getenv("TRANSPORT_COST_TRIP_LOG") or "").strip()
+        if trip_raw:
+            trip_log = Path(trip_raw).expanduser()
+            if not trip_log.is_file():
+                return {
+                    "type": "error",
+                    "id": cache_id,
+                    "error": f"No existe el log de viajes {trip_log}.",
+                }
+        else:
+            trip_log = discover_trip_log(freight_xlsx.parent, target_year, target_month)
+
+        report = build_report(
+            freight_xlsx,
+            trip_log=trip_log,
+            config=TransportCostConfig(),
+        )
+        out_dir = Config.ensure_output_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"transport_cost_cargue_{month_slug(target_month)}_{target_year}"
+        paths = {
+            "html": out_dir / f"{stem}.html",
+            "md": out_dir / f"{stem}.md",
+            "xlsx": out_dir / f"{stem}.xlsx",
+        }
+        paths["html"].write_text(render_html(report), encoding="utf-8")
+        paths["md"].write_text(render_markdown(report), encoding="utf-8")
+        export_xlsx(report, paths["xlsx"])
+    except ValueError as exc:
+        return {
+            "type": "error",
+            "id": cache_id,
+            "error": f"Error generando costo real de transporte: {exc}",
+        }
+    except Exception:  # noqa: BLE001
+        logger.exception("bi transport cost report failed")
+        return {
+            "type": "error",
+            "id": cache_id,
+            "error": (
+                "Error generando costo real de transporte. "
+                "Revise el periodo, el workbook de flete o los logs del servidor."
+            ),
+        }
+
+    month_name = MONTH_NAMES_ES.get(target_month, str(target_month))
+    summary = report.get("summary") or {}
+    primary = paths[fmt_norm]
+    message = (
+        f"Costo real de transporte {month_name} {target_year}: "
+        f"{format_cop(summary.get('total_cost_real'))} = "
+        f"{format_pct(summary.get('pct_ventas_real'))} de las ventas; "
+        f"cobertura flete {format_pct(summary.get('cobertura_real_pct'))}. "
+        f"Base 12m: {format_pct(summary.get('pct_ventas_12m'))}."
+    )
+    payload: Dict[str, Any] = {
+        "type": "transport_cost",
+        "id": cache_id,
+        "text": message,
+        "message": message,
+        "status_text": (
+            f"✓ Costo real de transporte {month_name} {target_year}: "
+            f"{format_cop(summary.get('total_cost_real'))} "
+            f"({format_pct(summary.get('pct_ventas_real'))} ventas) "
+            f"({primary.name})"
+        ),
+        "path": str(primary),
+        "format": fmt_norm,
+        "year": target_year,
+        "month": target_month,
+        "filename": primary.name,
+        "files": [
+            {"format": kind, "filename": paths[kind].name}
+            for kind in ("html", "xlsx", "md")
+        ],
+        "summary": {
+            "total_cost_real": summary.get("total_cost_real"),
+            "pct_ventas_real": summary.get("pct_ventas_real"),
+            "pct_ventas_12m": summary.get("pct_ventas_12m"),
+            "cobertura_real_pct": summary.get("cobertura_real_pct"),
+            "total_days": summary.get("total_days"),
+            "days_source_counts": summary.get("days_source_counts", {}),
+        },
+    }
+    return _strip_flask_download(payload, payload)
 
 
 def is_read_only_sql(sql: str) -> bool:
