@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 EXCLUSIONS = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
@@ -23,7 +25,20 @@ DISTRIBUTION = {
     "ambiguedad_no_soportado": 6,
 }
 
-_SURFACES = ["vanna", "inbox"]
+_SURFACES = ["engine", "vanna_http", "bff_http", "inbox_http"]
+REPORTING_CUTOFF = "2026-11-30"
+_EXECUTED = {
+    "decimal_sum",
+    "integer",
+    "ratio",
+    "percentage",
+    "pair",
+    "grouped",
+    "ranking",
+    "member_set",
+    "zero",
+    "empty",
+}
 
 
 def _q(
@@ -36,6 +51,7 @@ def _q(
     metric_id: str | None = None,
     notes: str = "",
     expect_failure: str | None = None,
+    phrases: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": qid,
@@ -46,8 +62,9 @@ def _q(
         "comparison": comparison,
         "metric_id": metric_id,
         "expect_failure": expect_failure,
+        "expected_phrases": list(phrases) if phrases else None,
         "notes": notes,
-        "execute_reference": comparison in {"decimal_sum", "integer", "ratio", "pair"},
+        "execute_reference": comparison in _EXECUTED and isinstance(sql, str),
     }
 
 
@@ -219,20 +236,33 @@ def questions() -> list[dict[str, Any]]:
                 metric_id="ventas_con_iva",
             ),
             _q(
-                "sucursal-fet-cantidad",
+                "sucursal-conjunto",
                 "sucursal",
-                "¿Cuál fue la cantidad neta de Calle 5 en noviembre de 2026?",
-                "decimal_sum",
-                sql=_sum("Cantidad", f"{period} AND DocumentosCodigo = 'FET'"),
-                metric_id="cantidad_neta",
+                "¿Qué sucursales FED, FEF o FET tuvieron líneas en noviembre de 2026?",
+                "member_set",
+                sql=f"""
+SELECT DISTINCT DocumentosCodigo AS clave
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND DocumentosCodigo IN ('FED', 'FEF', 'FET')
+""",
+                metric_id="sucursal_fed",
+                notes="Conjunto de sucursales, sin nombres de clientes.",
             ),
             _q(
-                "sucursal-fef-costo",
+                "sucursal-grupo",
                 "sucursal",
-                "¿Cuál fue el costo de Sika Center en noviembre de 2026?",
-                "decimal_sum",
-                sql=_sum("ValorCosto", f"{period} AND DocumentosCodigo = 'FEF'"),
-                metric_id="costo",
+                "¿Cuál fue la venta sin IVA de cada sucursal FED, FEF y FET en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT DocumentosCodigo AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND DocumentosCodigo IN ('FED', 'FEF', 'FET')
+GROUP BY DocumentosCodigo
+""",
+                metric_id="ventas_sin_iva",
             ),
             _q(
                 "sucursal-fed-docs",
@@ -308,7 +338,7 @@ WHERE {period}
                 "marca-vacia",
                 "marca",
                 "¿Cuál fue la venta sin IVA de la marca ZZNOEXISTE999 en noviembre de 2026?",
-                "decimal_sum",
+                "zero",
                 sql=_sum(
                     "TotalSinIva",
                     f"{period} AND UPPER(LTRIM(RTRIM(marca))) = 'ZZNOEXISTE999'",
@@ -425,10 +455,18 @@ WHERE {period} AND DocumentosCodigo = 'FEF' AND {EXCLUSIONS}
             _q(
                 "cat-ranking",
                 "categoria",
-                "¿Cuál categoría exacta lideró las ventas de noviembre de 2026?",
-                "unsupported",
-                expect_failure="unsupported",
-                notes="Un nombre de categoría no es la cifra de aceptación de este ítem.",
+                "¿Cuáles fueron las tres categorías con mayor venta sin IVA en noviembre de 2026?",
+                "ranking",
+                sql=f"""
+SELECT TOP 3 UPPER(LTRIM(RTRIM(categoria))) AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period} AND {EXCLUSIONS}
+  AND NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL
+GROUP BY UPPER(LTRIM(RTRIM(categoria)))
+ORDER BY valor DESC, clave ASC
+""",
+                notes="Orden y valor. El juicio no publica los nombres.",
             ),
         ]
     )
@@ -446,7 +484,7 @@ WHERE {period} AND DocumentosCodigo = 'FEF' AND {EXCLUSIONS}
                 "margen-ratio",
                 "margen",
                 "¿Cuál fue el margen bruto en noviembre de 2026?",
-                "ratio",
+                "percentage",
                 sql=f"""
 SELECT
   CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS numerador,
@@ -570,9 +608,10 @@ WHERE {period} AND {EXCLUSIONS}
                 "dev-neto-incluye",
                 "devoluciones",
                 "¿El total de ventas sin IVA de noviembre de 2026 incluye las devoluciones?",
-                "dictionary",
+                "text",
                 metric_id="devoluciones",
-                notes="La respuesta canónica es sí. No se ejecuta SQL de motor.",
+                phrases=("incluye", "devoluciones", "neto"),
+                notes="La respuesta sale del diccionario de métricas, no de una cifra.",
             ),
         ]
     )
@@ -592,8 +631,9 @@ WHERE {period} AND {EXCLUSIONS}
             "excl-lista",
             "exclusiones",
             "¿Cuáles códigos de documento se excluyen siempre de las ventas?",
-            "dictionary",
+            "text",
             metric_id="exclusiones_documentales",
+            phrases=("XY", "AS", "TS", "YX", "ISC"),
         )
     )
     items.extend(
@@ -816,8 +856,9 @@ WHERE {period} AND DocumentosCodigo = 'FED' AND {EXCLUSIONS}
                 "ticket-lineas",
                 "factura_ticket",
                 "¿El ticket promedio de noviembre de 2026 se calcula por línea o por documento?",
-                "dictionary",
+                "text",
                 metric_id="conteo_documentos",
+                phrases=("documento",),
             ),
             _q(
                 "ticket-docs-oct",
@@ -1011,3 +1052,28 @@ def distribution() -> dict[str, int]:
     for item in questions():
         counts[item["category"]] = counts.get(item["category"], 0) + 1
     return counts
+
+
+def _fingerprint(rows: list[dict[str, Any]]) -> str:
+    payload = json.dumps(rows, ensure_ascii=True, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def dataset_fingerprint() -> str:
+    rows = [
+        {
+            "id": item["id"],
+            "question": item["question"],
+            "comparison": item["comparison"],
+            "phrases": item.get("expected_phrases"),
+        }
+        for item in questions()
+    ]
+    return _fingerprint(rows)
+
+
+def reference_version() -> str:
+    rows = [
+        {"id": item["id"], "sql": item.get("reference_sql")} for item in questions()
+    ]
+    return _fingerprint(rows)

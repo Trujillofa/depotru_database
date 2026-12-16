@@ -24,7 +24,7 @@ Authenticated callers can also `GET /v1/bi/health`. Sales and anonymous callers 
 
 ## Provider failover
 
-`GroqFailover` runs only when `AI_PROVIDER=groq` and `BI_GROQ_FAILOVER=1`. Cloud retries are disabled (`max_retries=0`). The per-call timeout is 12 seconds and the generation deadline defaults to 46 seconds. A connection, timeout, billing, 401, or 5xx failure opens the circuit and falls through to local Ollama at `127.0.0.1:11434` without forwarding the cloud credential. Content-filter refusals do not fall through. The generator never executes SQL.
+`GroqFailover` runs only when `AI_PROVIDER=groq` and `BI_GROQ_FAILOVER=1`. Cloud retries are disabled (`max_retries=0`). Each cloud call uses the smaller of 12 seconds and the time left on the generation deadline (default 46 seconds). A connection, timeout, billing, 401, or 5xx failure opens the circuit and falls through to local Ollama at `127.0.0.1:11434` without forwarding the cloud credential. Content-filter refusals do not fall through. The generator never executes SQL.
 
 Narrative generation uses the same Groq failover path when the flag is on, then the existing `REPORT_AI_FALLBACK_PROVIDERS` chain. Failures log the provider name and exception type, not the response body.
 
@@ -38,10 +38,12 @@ Synchronous report routes remain the default. The Inbox proxy keeps a 180 second
 
 Optional background jobs:
 
-- Send `"background": true` on a report POST. The response is HTTP 202 with a job id.
+- Background execution stays off unless `BI_JOBS_ENABLED=1`. Without that flag the route returns HTTP 403.
+- The owner is the signed-in Inbox agent. Inbox signs `actor.expiry` with `BI_ACTOR_SECRET` and sends `X-BI-Actor-Id`, `X-BI-Actor-Exp`, and `X-BI-Actor-Mac`. The BFF checks the MAC. An unsigned `X-User-Id` is ignored. The API key is not the owner and is not hashed into the owner.
+- Two users who share the BFF credential cannot read each other's job, cancel it, or download its file. A missing or expired grant returns 404.
+- Synchronous report JSON still works without an actor. Download URLs are removed unless the actor MAC is valid.
 - Poll `GET /v1/bi/jobs/{job_id}`. Cancel a queued job with `DELETE`.
 - States: `queued`, `running`, `succeeded`, `failed`, `expired`, `cancelled`.
-- The owner is a hash of the API key. Another key receives 404. A sales audience is rejected before lookup.
 - Concurrency defaults to 2 (`BI_JOB_CONCURRENCY`). Retention defaults to 3600 seconds (`BI_JOB_TTL_SECONDS`).
 - The store is sqlite at `BI_JOB_DB` or `OUTPUT_DIR/bi_jobs.sqlite`.
 - The Inbox desk does not send `background: true`.
@@ -90,7 +92,7 @@ INBOX_BI_LIVE=1 PLAYWRIGHT_BASE_URL=http://127.0.0.1:3010 \
   npx playwright test e2e/bi-live.spec.ts --project=bi-live
 ```
 
-The admin path also needs `INBOX_E2E_ADMIN_NAME`, `INBOX_E2E_ADMIN_PASSWORD`, and `INBOX_E2E_TOTP_SECRET`. A sales denial check needs `INBOX_E2E_SALES_NAME` and `INBOX_E2E_SALES_PASSWORD`. Do not invent a session cookie. Without those variables the admin and sales tests skip, and the unauthenticated, expired-session, and standalone Vanna checks still run.
+The live project also needs `INBOX_E2E_ADMIN_NAME`, `INBOX_E2E_ADMIN_PASSWORD`, `INBOX_E2E_TOTP_SECRET`, `INBOX_E2E_INVOICE`, `INBOX_E2E_SALES_NAME`, and `INBOX_E2E_SALES_PASSWORD`. Do not invent a session cookie and do not submit an empty invoice. If any of those variables is missing, the authenticated tests raise `ACCEPTANCE_INCOMPLETE` and the project exits non-zero. The offline spec `e2e/bi-acceptance-offline.spec.ts` runs without those variables and proves that an HTTP 200 error payload fails the same assertions.
 
 ## Isolated failover probe
 
@@ -98,4 +100,4 @@ The admin path also needs `INBOX_E2E_ADMIN_NAME`, `INBOX_E2E_ADMIN_PASSWORD`, an
 PYTHONPATH=src python scripts/ops/bi_failover_live_probe.py
 ```
 
-This forces the primary cloud client down, asks Ollama for one read-only total, and compares it with reference SQL. It prints `match=true` or `match=false` and does not print the amount. It is not a production outage test and does not bind port 8084 or 8000.
+This forces the primary cloud client down and makes one `GroqFailover.generate` call. It does not try a second model or a second cloud client. Reference SQL uses `execute_readonly_query`. On 2026-12-16 the local SQL was rejected as unsafe, so nothing was executed and the probe printed `match=false`. It does not print an amount. It is not a production outage test and does not bind port 8084 or 8000.

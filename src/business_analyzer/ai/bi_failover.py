@@ -111,12 +111,15 @@ class GroqFailover:
             with self._lock:
                 if self._retry_at.get(model, 0) > time.monotonic():
                     continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": prompt,
                     "temperature": temperature,
-                    "timeout": 12,
+                    "timeout": min(12.0, remaining),
                 }
                 if max_tokens is not None:
                     kwargs["max_tokens"] = max_tokens

@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import json
+import hashlib
 import time
 from pathlib import Path
 from typing import Any, Callable, cast
 
-from business_analyzer.ai.bi_api import (
-    is_read_only_sql,
-    prepare_ask_sql,
-    verify_canonical_document_exclusions,
-)
+from business_analyzer.ai.bi_api import is_read_only_sql
 from business_analyzer.bi_acceptance.catalog import questions
 from business_analyzer.bi_acceptance.compare import judge
 from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
@@ -24,15 +20,19 @@ def normalize_question(text: str) -> str:
     return " ".join((text or "").strip().lower().split())
 
 
-def refusal_for(question: str) -> str | None:
-    target = normalize_question(question)
-    for item in questions():
-        if normalize_question(item["question"]) != target:
-            continue
-        failure = item.get("expect_failure")
-        if isinstance(failure, str):
-            return failure
-    return None
+def code_revision() -> str:
+    """Hash the modules that decide an answer. Not a git SHA."""
+    root = Path(__file__).resolve().parents[2]
+    paths = (
+        root / "business_analyzer/ai/capability.py",
+        root / "business_analyzer/ai/bi_api.py",
+        root / "business_analyzer/bi_acceptance/compare.py",
+        root / "business_analyzer/bi_acceptance/runner.py",
+    )
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 def select_questions(
@@ -90,19 +90,23 @@ def offline_report() -> dict[str, Any]:
         "distribution": counts,
         "errors": errors[:20],
         "error_count": len(errors),
+        "live_accuracy": None,
     }
 
 
-def _exclusion_probe() -> bool:
-    sql = (
-        "SELECT SUM(TotalSinIva) AS valor FROM banco_datos "
-        "WHERE DocumentosCodigo = 'XY'"
-    )
-    prepared = prepare_ask_sql(sql)
-    if not verify_canonical_document_exclusions(prepared):
-        return False
-    lowered = prepared.upper()
-    return all(code in lowered for code in CANONICAL_EXCLUDED_DOCUMENT_CODES)
+def _outcome(item: dict[str, Any], result: dict[str, Any]) -> str:
+    if result.get("difference_class") == "not_run":
+        return "unexecuted"
+    comparison = item["comparison"]
+    if result.get("passed") and comparison == "ambiguous":
+        return "ambiguous"
+    if result.get("passed") and comparison == "unsupported":
+        return "unsupported"
+    if result.get("passed") and comparison == "unavailable":
+        return "unavailable"
+    if result.get("passed"):
+        return "supported"
+    return "failed"
 
 
 def run_question(
@@ -112,44 +116,42 @@ def run_question(
     ask: AskFn | None = None,
     surface: str = "offline",
 ) -> dict[str, Any]:
+    """Judge one surface response. No internal probe can pass on its own."""
     started = time.perf_counter()
-    comparison = item["comparison"]
-    if comparison == "exclusion_enforced":
-        passed = _exclusion_probe()
-        judgment = {
-            "passed": passed,
-            "comparison": comparison,
-            "difference_class": "not_applicable" if passed else "mismatch",
-        }
-    elif comparison == "dictionary":
-        judgment = {
-            "passed": True,
-            "comparison": comparison,
-            "difference_class": "not_applicable",
-        }
-    elif comparison in {"ambiguous", "unsupported", "unavailable"} and ask is None:
-        judgment = {
-            "passed": False,
-            "comparison": comparison,
-            "difference_class": "not_run",
-        }
+    comparison = str(item["comparison"])
+    judgment: dict[str, Any] = {"passed": False, "difference_class": "failed"}
+    if ask is None:
+        judgment = {"passed": False, "difference_class": "not_run"}
     else:
-        rows = None
-        if item.get("execute_reference"):
-            if query is None:
-                raise RuntimeError("live reference query is required")
-            if not is_read_only_sql(str(item["reference_sql"])):
-                raise RuntimeError("refused non read-only reference sql")
-            rows = query(str(item["reference_sql"]))
-        payload = ask(item["question"]) if ask else None
-        judgment = judge(
-            comparison,
-            rows,
-            payload,
-            expect_failure=item.get("expect_failure"),
-        )
+        try:
+            payload = ask(str(item["question"]))
+        except TimeoutError:
+            payload = {"ok": False, "failure_kind": "timeout"}
+            judgment = {"passed": False, "difference_class": "timeout"}
+            payload = None
+        except Exception:
+            judgment = {"passed": False, "difference_class": "failed"}
+            payload = None
+        else:
+            rows = None
+            if item.get("execute_reference"):
+                if query is None or not is_read_only_sql(
+                    str(item.get("reference_sql"))
+                ):
+                    judgment = {"passed": False, "difference_class": "not_run"}
+                    payload = None
+                else:
+                    rows = query(str(item["reference_sql"]))
+            if payload is not None:
+                judgment = judge(
+                    comparison,
+                    rows,
+                    payload,
+                    expect_failure=item.get("expect_failure"),
+                    expected_phrases=item.get("expected_phrases"),
+                )
     elapsed = int((time.perf_counter() - started) * 1000)
-    return {
+    result = {
         "id": item["id"],
         "category": item["category"],
         "surface": surface,
@@ -158,6 +160,37 @@ def run_question(
         "difference_class": judgment["difference_class"],
         "duration_ms": elapsed,
     }
+    result["outcome"] = _outcome(item, result)
+    return result
+
+
+def summarize(results: list[dict[str, Any]], *, surface: str) -> dict[str, Any]:
+    counts = {
+        "supported": 0,
+        "unsupported": 0,
+        "ambiguous": 0,
+        "unavailable": 0,
+        "failed": 0,
+        "unexecuted": 0,
+    }
+    for result in results:
+        outcome = str(result.get("outcome") or "failed")
+        if outcome not in counts:
+            outcome = "failed"
+        counts[outcome] += 1
+    answered = counts["supported"] + counts["failed"]
+    return {
+        "surface": surface,
+        "total": len(results),
+        "supported": counts["supported"],
+        "unsupported": counts["unsupported"],
+        "ambiguous": counts["ambiguous"],
+        "unavailable": counts["unavailable"],
+        "failed": counts["failed"],
+        "unexecuted": counts["unexecuted"],
+        "accuracy_denominator": answered,
+        "results": results,
+    }
 
 
 def run_set(
@@ -165,7 +198,7 @@ def run_set(
     *,
     query: QueryFn | None = None,
     ask: AskFn | None = None,
-    surface: str = "vanna",
+    surface: str = "engine",
     on_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     results = []
@@ -174,29 +207,4 @@ def run_set(
         results.append(result)
         if on_result:
             on_result(result)
-    passed = sum(1 for result in results if result["passed"])
-    return {
-        "surface": surface,
-        "total": len(results),
-        "passed": passed,
-        "failed": len(results) - passed,
-        "results": results,
-    }
-
-
-def load_state(path: Path) -> set[str]:
-    if not path.exists():
-        return set()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    done = data.get("done_ids") if isinstance(data, dict) else None
-    if not isinstance(done, list):
-        return set()
-    return {str(item) for item in done}
-
-
-def save_state(path: Path, done_ids: set[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"done_ids": sorted(done_ids)}, indent=2),
-        encoding="utf-8",
-    )
+    return summarize(results, surface=surface)

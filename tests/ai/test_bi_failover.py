@@ -128,3 +128,10 @@ def test_manager_respects_report_provider_defaults(monkeypatch, provider):
     monkeypatch.setattr(ManagerReportMixin, "_build_manager_report", build)
     bi_api.run_manager_report(year=2025, month=11, provider=provider)
     assert seen == [provider]
+
+
+def test_provider_timeout_cannot_exceed_the_request_deadline(router):
+    call = router.client.chat.completions.create
+    call.return_value = answer("SELECT 1")
+    assert router.generate(PROMPT, 0, deadline_s=3) == "SELECT 1"
+    assert call.call_args.kwargs["timeout"] <= 3

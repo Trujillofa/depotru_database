@@ -29,13 +29,20 @@ def test_decimal_comparison_does_not_pass_a_mismatch():
     assert good["passed"] is True
     assert bad["passed"] is False
     assert invented["passed"] is True
+    missing_is_not_a_refusal = judge(
+        "unsupported",
+        None,
+        {"ok": False, "failure_kind": "missing"},
+        expect_failure="unsupported",
+    )
+    assert missing_is_not_a_refusal["passed"] is False
     assert "10.00" not in str(good)
 
 
-def test_exclusion_probe_passes_without_executing_business_sql():
+def test_exclusion_without_a_surface_is_not_a_pass():
     from business_analyzer.bi_acceptance.catalog import questions
 
     item = next(row for row in questions() if row["id"] == "excl-xy")
     result = run_question(item, surface="offline")
-    assert result["passed"] is True
-    assert result["difference_class"] == "not_applicable"
+    assert result["passed"] is False
+    assert result["outcome"] == "unexecuted"

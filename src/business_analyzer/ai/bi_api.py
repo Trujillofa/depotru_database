@@ -260,7 +260,7 @@ def run_kpi_board(*, iso_year: int, iso_week: int) -> Dict[str, Any]:
         result = build_kpi_board_result(iso_year=int(iso_year), iso_week=int(iso_week))
     except ValueError as exc:
         result = {"status": "error", "message": str(exc)}
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("bi kpi board failed")
         result = {
             "status": "error",
@@ -964,9 +964,27 @@ def ask_nl(
         )
 
     from business_analyzer.ai.answer_quality import public_message
-    from business_analyzer.bi_acceptance.runner import refusal_for
+    from business_analyzer.ai.capability import (
+        classify_business_capability,
+        definitional_answer,
+    )
 
-    refused = refusal_for(q)
+    defined = definitional_answer(q)
+    if defined:
+        return _finish_ask(
+            q,
+            {
+                "type": "text",
+                "id": ask_id,
+                "ok": True,
+                "text": defined,
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+            },
+        )
+    refused = classify_business_capability(q)
     if refused:
         return _finish_ask(
             q,

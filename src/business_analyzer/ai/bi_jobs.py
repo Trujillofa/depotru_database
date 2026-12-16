@@ -72,6 +72,16 @@ class JobStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS file_grants (
+                    filename TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (filename, owner)
+                )
+                """
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, check_same_thread=False)
@@ -145,6 +155,9 @@ class JobStore:
 
     def complete(self, job_id: str, result: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
+            owner_row = conn.execute(
+                "SELECT owner FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
             conn.execute(
                 """
                 UPDATE jobs
@@ -154,6 +167,8 @@ class JobStore:
                 """,
                 (json.dumps(result, default=str), time.time(), job_id),
             )
+            if owner_row is not None:
+                _grant_files(conn, str(owner_row["owner"]), filenames_in(result))
 
     def fail(self, job_id: str, message: str) -> None:
         with self._lock, self._connect() as conn:
@@ -192,7 +207,56 @@ class JobStore:
                 """,
                 (time.time(), cutoff),
             )
+            conn.execute("DELETE FROM file_grants WHERE expires_at < ?", (time.time(),))
             return cur.rowcount
+
+    def grant_file(self, filename: str, owner: str) -> None:
+        ttl = float(os.getenv("BI_JOB_TTL_SECONDS", "3600"))
+        with self._lock, self._connect() as conn:
+            _grant_files(conn, owner, [filename], ttl=ttl)
+
+    def file_allowed(self, filename: str, owner: str) -> bool:
+        self.expire_due()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM file_grants
+                WHERE filename = ? AND owner = ? AND expires_at >= ?
+                """,
+                (filename, owner, time.time()),
+            ).fetchone()
+        return row is not None
+
+
+def filenames_in(result: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    filename = result.get("filename")
+    if isinstance(filename, str) and filename.strip():
+        names.append(Path(filename).name)
+    download = result.get("download_url")
+    if isinstance(download, str) and download.strip():
+        names.append(Path(download.split("?", 1)[0]).name)
+    return [name for name in dict.fromkeys(names) if name not in {"", ".", ".."}]
+
+
+def _grant_files(
+    conn: sqlite3.Connection,
+    owner: str,
+    names: list[str],
+    *,
+    ttl: float | None = None,
+) -> None:
+    lifetime = float(os.getenv("BI_JOB_TTL_SECONDS", "3600") if ttl is None else ttl)
+    expires = time.time() + lifetime
+    for name in names:
+        conn.execute(
+            """
+            INSERT INTO file_grants (filename, owner, expires_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(filename, owner) DO UPDATE SET expires_at = excluded.expires_at
+            """,
+            (name, owner, expires),
+        )
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:

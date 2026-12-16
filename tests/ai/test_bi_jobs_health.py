@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -147,30 +148,88 @@ def test_health_and_background_manager_routes(
     )
     assert sync.status_code == 200
     assert sync.json()["result"]["status"] == "success"
-    background = client.post(
+    disabled = client.post(
         "/v1/bi/reports/manager",
         headers={"X-API-Key": "bikey", "X-Audience": "bi"},
         json={"year": 2026, "month": 11, "background": True},
     )
-    assert background.status_code == 202
-    job_id = background.json()["job"]["id"]
+    assert disabled.status_code == 403
+    monkeypatch.setenv("BI_JOBS_ENABLED", "1")
+    monkeypatch.setenv("BI_ACTOR_SECRET", "actor-secret")
+    unsigned = client.post(
+        "/v1/bi/reports/manager",
+        headers={"X-API-Key": "bikey", "X-Audience": "bi", "X-User-Id": "alice"},
+        json={"year": 2026, "month": 11, "background": True},
+    )
+    assert unsigned.status_code == 401
+
+
+def _actor(actor_id: str) -> dict[str, str]:
+    from business_analyzer.ai.bi_actor import sign_actor
+
+    exp = int(time.time()) + 120
+    return {
+        "X-API-Key": "bikey",
+        "X-Audience": "bi",
+        "X-BI-Actor-Id": actor_id,
+        "X-BI-Actor-Exp": str(exp),
+        "X-BI-Actor-Mac": sign_actor(actor_id, "actor-secret", exp),
+    }
+
+
+def test_two_users_share_a_service_key_without_sharing_jobs(monkeypatch, tmp_path):
+    monkeypatch.setenv("PLATFORM_API_KEYS", "saleskey:sales,bikey:bi,b2bkey:b2b")
+    monkeypatch.setenv("BI_JOB_DB", str(tmp_path / "jobs.sqlite"))
+    monkeypatch.setenv("BI_JOBS_ENABLED", "1")
+    monkeypatch.setenv("BI_ACTOR_SECRET", "actor-secret")
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path))
+    reset_job_runner()
+    from apps.api.bff import create_app
+    from business_analyzer.ai import bi_api
+
+    report = tmp_path / "informe.html"
+    report.write_text("<html>ok</html>", encoding="utf-8")
+
+    def _report(**_kwargs):
+        return {
+            "status": "success",
+            "filename": report.name,
+            "download_url": f"/v1/bi/reports/files/{report.name}",
+        }
+
+    monkeypatch.setattr(bi_api, "run_manager_report", _report)
+    client = TestClient(create_app())
+    created = client.post(
+        "/v1/bi/reports/manager",
+        headers=_actor("user-a"),
+        json={"year": 2026, "month": 11, "background": True},
+    )
+    assert created.status_code == 202
+    job_id = created.json()["job"]["id"]
     for _ in range(50):
-        polled = client.get(
-            f"/v1/bi/jobs/{job_id}",
-            headers={"X-API-Key": "bikey", "X-Audience": "bi"},
-        )
+        polled = client.get(f"/v1/bi/jobs/{job_id}", headers=_actor("user-a"))
         if polled.json()["job"]["status"] == "succeeded":
             break
-    assert polled.json()["job"]["status"] == "succeeded"
-    foreign = client.get(
-        f"/v1/bi/jobs/{job_id}",
-        headers={"X-API-Key": "saleskey", "X-Audience": "sales"},
+    assert polled.status_code == 200
+    other = client.get(f"/v1/bi/jobs/{job_id}", headers=_actor("user-b"))
+    assert other.status_code == 404
+    download = client.get(
+        f"/v1/bi/reports/files/{report.name}", headers=_actor("user-a")
     )
-    assert foreign.status_code == 403
-    missing = client.get(
-        f"/v1/bi/jobs/{job_id}",
-        headers={"X-API-Key": "bikey", "X-Audience": "bi"},
-    )
-    # same owner can read; a second bi key is not in this fixture
-    assert missing.status_code == 200
-    assert "secret" not in json.dumps(polled.json())
+    assert download.status_code == 200
+    assert download.content
+    stolen = client.get(f"/v1/bi/reports/files/{report.name}", headers=_actor("user-b"))
+    assert stolen.status_code == 404
+    cancelled = client.delete(f"/v1/bi/jobs/{job_id}", headers=_actor("user-b"))
+    assert cancelled.status_code == 404
+
+
+def test_restart_reads_the_same_owner_and_expiry_clears_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("BI_JOB_TTL_SECONDS", "-1")
+    first = JobStore(str(tmp_path / "jobs.sqlite"))
+    job = first.create(kind="manager", owner="user-a")
+    first.complete(job.id, {"filename": "informe.html", "status": "success"})
+    restarted = JobStore(str(tmp_path / "jobs.sqlite"))
+    assert restarted.get(job.id, "user-a") is not None
+    assert restarted.get(job.id, "user-b") is None
+    assert restarted.file_allowed("informe.html", "user-a") is False

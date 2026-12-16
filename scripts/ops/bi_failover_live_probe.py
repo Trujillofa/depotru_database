@@ -11,8 +11,6 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from openai import OpenAI
-
 PROMPT = [
     {
         "role": "system",
@@ -133,38 +131,6 @@ def main() -> int:
             request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
             raise APIConnectionError(request=request)
 
-    class _PrimaryLimited:
-        """429 the named primary once, then use the real cloud client."""
-
-        def __init__(self, real, blocked: str):
-            self.real = real
-            self.blocked = blocked
-
-        def with_options(self, **kwargs):
-            self.real = self.real.with_options(**kwargs)
-            return self
-
-        @property
-        def chat(self):
-            return self
-
-        @property
-        def completions(self):
-            return self
-
-        def create(self, **kwargs):
-            import httpx
-            from openai import APIStatusError
-
-            if kwargs.get("model") == self.blocked:
-                request = httpx.Request("POST", "https://api.groq.com/openai/v1")
-                raise APIStatusError(
-                    "rate limit",
-                    response=httpx.Response(429, request=request),
-                    body=None,
-                )
-            return self.real.chat.completions.create(**kwargs)
-
     from business_analyzer.core.database import QueryError
 
     def _usable(sql: str) -> str | None:
@@ -189,64 +155,35 @@ def main() -> int:
             return None
         return prepared if isinstance(prepared, str) else None
 
-    reference_rows = db.execute_query(REFERENCE_SQL)
+    reference_rows = db.execute_readonly_query(REFERENCE_SQL, timeout=30)
     reference = _decimal(reference_rows[0]["valor"]) if reference_rows else None
-
-    def _score(prepared: str) -> bool | None:
-        try:
-            model_rows = db.execute_query(prepared)
-        except QueryError:
-            return None
-        produced = _first_decimal(model_rows[0]) if model_rows else None
-        if produced is None or reference is None:
-            return None
-        return abs(reference - produced) <= Decimal("0.01")
-
-    outcome: tuple[str, bool] | None = None
-    for model in ("qwen2.5:3b", "qwen2.5:14b-instruct-q4_K_M"):
-        router = GroqFailover(_Down(), "primary-down", "alternate-down", model)
-        try:
-            generated = router.generate(PROMPT, 0, max_tokens=256, deadline_s=70)
-        except GenerationUnavailable:
-            continue
-        prepared = _usable(generated)
-        if not prepared:
-            continue
-        matched = _score(prepared)
-        if matched is None:
-            continue
-        outcome = ("ollama", matched)
-        if matched:
-            break
-
-    from business_analyzer.core.config import Config
-
-    alternate = os.getenv("GROQ_MODEL", "")
-    if (outcome is None or not outcome[1]) and Config.GROQ_API_KEY and alternate:
-        real = OpenAI(api_key=Config.GROQ_API_KEY, base_url=Config.GROQ_BASE_URL)
-        router = GroqFailover(
-            _PrimaryLimited(real, "primary-down"),
-            "primary-down",
-            alternate,
-            "",
-        )
-        try:
-            generated = router.generate(PROMPT, 0, max_tokens=256, deadline_s=30)
-        except GenerationUnavailable:
-            generated = ""
-        prepared = _usable(generated) if generated else None
-        if prepared and (outcome is None or not outcome[1]):
-            matched = _score(prepared)
-            if matched is not None:
-                outcome = ("groq-alternate", matched)
-    if outcome is None:
+    local = os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b")
+    # One application request. The router chooses the fallback. Do not retry
+    # models until the SQL happens to match.
+    router = GroqFailover(_Down(), "primary-down", "alternate-down", local)
+    try:
+        generated = router.generate(PROMPT, 0, max_tokens=256, deadline_s=40)
+    except GenerationUnavailable:
         print("probe=fail_closed provider=none sql_executed=false match=false")
         return 1
-    provider, matched = outcome
+    prepared = _usable(generated)
+    if not prepared:
+        print("probe=rejected reason=unsafe_sql sql_executed=false match=false")
+        return 1
+    try:
+        model_rows = db.execute_readonly_query(prepared, timeout=30)
+    except QueryError:
+        print("probe=rejected reason=invalid_sql sql_executed=false match=false")
+        return 1
+    produced = _first_decimal(model_rows[0]) if model_rows else None
+    matched = (
+        reference is not None
+        and produced is not None
+        and abs(reference - produced) <= Decimal("0.01")
+    )
     print(
-        "probe=complete "
-        f"provider={provider} sql_executed=true "
-        f"match={str(matched).lower()} primary=unavailable"
+        "probe=complete provider=ollama sql_executed=true "
+        f"match={str(matched).lower()} primary=unavailable calls=1"
     )
     return 0 if matched else 1
 

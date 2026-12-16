@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-15T23:20:00Z",
+  "updated": "2026-12-16T14:00:00Z",
   "base": {
     "database": "218ad98",
     "inbox": "c995dce"
@@ -13,9 +13,9 @@
       "description": "Authenticated Inbox BI end-to-end verification and repeatable Playwright coverage.",
       "status": "blocked",
       "acceptance_criteria": "An authorized admin session opens BI, asks an NL question, runs all six reports, downloads a manager file, finishes the manager report inside 180 seconds, and a sales session is denied. Unauthenticated and expired sessions stay on login. Standalone Vanna stays independent.",
-      "evidence": "Playwright project bi-live against 127.0.0.1:3010: 3 passed (login redirect, expired cookies, Vanna HTTP 200), 2 skipped (admin and sales). Vitest 22 passed for answer lines, proxy denial, and screen access. Live BFF sales audience returns 403 on /v1/bi; anonymous BFF returns 401; unauthenticated Inbox BI returns 307.",
-      "blockers": "Export INBOX_E2E_ADMIN_NAME, INBOX_E2E_ADMIN_PASSWORD, and INBOX_E2E_TOTP_SECRET, then rerun e2e/bi-live.spec.ts with INBOX_BI_LIVE=1. Optional sales denial needs INBOX_E2E_SALES_NAME and INBOX_E2E_SALES_PASSWORD. Do not mint a session.",
-      "commit": "fcc5beceb9f475fa0afeafb3f4c006fd27b6625d",
+      "evidence": "Offline Playwright e2e/bi-acceptance-offline.spec.ts: 2 passed. A simulated HTTP 200 error payload fails the shared assertions. Vitest 26 passed, including a signed actor header that does not contain the secret. The live project now raises ACCEPTANCE_INCOMPLETE when admin, TOTP, invoice, or sales variables are missing. It was not executed against the desk.",
+      "blockers": "Export INBOX_E2E_ADMIN_NAME, INBOX_E2E_ADMIN_PASSWORD, INBOX_E2E_TOTP_SECRET, INBOX_E2E_INVOICE, INBOX_E2E_SALES_NAME, and INBOX_E2E_SALES_PASSWORD, then rerun e2e/bi-live.spec.ts with INBOX_BI_LIVE=1. Do not mint a session and do not submit an empty invoice.",
+      "commit": "b89f597f57f31d6dd7a8a8db080f67dda0dfa292",
       "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
     },
     {
@@ -24,8 +24,8 @@
       "description": "Automatic AI provider failover with bounded retries, timeouts, circuit breaker, Spanish errors, and one real fallback comparison.",
       "status": "verified_live_partial",
       "acceptance_criteria": "Controlled failures for 401, 402, 403 billing, 408, 429, 5xx, connection, timeout, malformed completions, and an unexpected error do not leak secrets or execute SQL. One complete request uses an unavailable primary and a real fallback whose result matches an independent read-only total.",
-      "evidence": "tests/ai/test_bi_failover.py 14 passed and tests/ai/test_bi_failover_hardening.py 9 passed. Isolated probe on 2026-12-15: probe=complete provider=ollama sql_executed=true match=true primary=unavailable, about 49 seconds, no amount printed. Running listeners on 8084 and 8000 already have BI_GROQ_FAILOVER=1; this code is not deployed into them.",
-      "blockers": "",
+      "evidence": "tests/ai/test_bi_failover.py 15 passed, including a provider timeout that cannot exceed the remaining deadline. tests/ai/test_bi_failover_hardening.py 9 passed. One live request on 2026-12-16 forced the primary down and called GroqFailover.generate once. The local SQL was rejected as unsafe: probe=rejected reason=unsafe_sql sql_executed=false match=false. The earlier multi-model loop is withdrawn. Listeners on 8084 and 8000 still run 218ad98.",
+      "blockers": "The single automatic fallback did not produce SQL that passed the read-only gate. It was not retried against another model.",
       "commit": "12d17c80af78207f2fe21bd97527ea920a20399e",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
@@ -35,8 +35,8 @@
       "description": "Permanent 100-question Spanish business acceptance suite for Vanna and Inbox.",
       "status": "verified_offline",
       "acceptance_criteria": "At least 100 distinct questions with the required category counts, read-only reference SQL, Decimal comparison, and CLI modes offline, live, full, category, single, resume, and compare. Sensitive rows stay outside Git.",
-      "evidence": "python -m business_analyzer.bi_acceptance.cli offline returned ok=true, questions=100, error_count=0. tests/bi/test_acceptance_offline.py 3 passed.",
-      "blockers": "The full live 100-question sample was not executed. It requires --confirm-live and a reviewed spend decision.",
+      "evidence": "offline CLI ok=true, questions=100, error_count=0, live_accuracy=null. tests/bi: adversarial 6, checkpoint 5, offline 3. Production ask_nl does not import the catalog. Surfaces are engine, vanna_http, bff_http, and inbox_http. Reference reads use execute_readonly_query.",
+      "blockers": "The full live 100-question sample was not executed. HTTP surfaces were not configured, so they are unexecuted rather than passed.",
       "commit": "12d17c80af78207f2fe21bd97527ea920a20399e",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
@@ -90,8 +90,8 @@
       "description": "Optional asynchronous report jobs with ownership, retention, and synchronous compatibility.",
       "status": "verified_offline",
       "acceptance_criteria": "Background jobs expose queued, running, succeeded, failed, expired, and cancelled states, owner isolation, concurrency and TTL bounds, and the existing synchronous routes keep working.",
-      "evidence": "tests/ai/test_bi_jobs_health.py 5 passed, including owner isolation, cancellation, expiry, hidden failure text, sync HTTP 200, and background HTTP 202. Inbox still calls the synchronous manager route with a 180 second timeout.",
-      "blockers": "The Inbox desk has not been switched to background jobs. Do that only after Codex review and a verified admin session.",
+      "evidence": "tests/ai/test_bi_jobs_health.py 7 passed. Background is 403 unless BI_JOBS_ENABLED=1. Two signed actors sharing the BI API key cannot read, cancel, or download each other's job. Restart plus a negative TTL clears the file grant. The API key is not hashed. Inbox still calls the synchronous manager route.",
+      "blockers": "Keep BI_JOBS_ENABLED unset until an admin session has verified the desk. The Inbox UI does not send background=true.",
       "commit": "12d17c80af78207f2fe21bd97527ea920a20399e",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
@@ -110,5 +110,11 @@
   "pull_requests": {
     "database": "https://github.com/Trujillofa/depotru_database/pull/157",
     "inbox": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+  },
+  "codex_review": {
+    "database_reviewed_head": "4136782f64ccd2a248f9dbd3ad76e74850647590",
+    "inbox_reviewed_head": "fcc5beceb9f475fa0afeafb3f4c006fd27b6625d",
+    "decision": "changes_requested_addressed_awaiting_rereview",
+    "ci_safe_pytest": "2077 passed, 4 skipped, 36 deselected"
   }
 }

@@ -11,6 +11,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 _CACHE = Path(
     os.getenv("BI_ACCEPTANCE_CACHE", "~/.cache/depotru-bi-acceptance")
@@ -41,7 +42,9 @@ def _parser() -> argparse.ArgumentParser:
 def _live_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--confirm-live", action="store_true")
     parser.add_argument(
-        "--surface", choices=("vanna", "inbox", "both"), default="vanna"
+        "--surface",
+        choices=("engine", "vanna_http", "bff_http", "inbox_http", "all"),
+        default="engine",
     )
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
@@ -75,41 +78,45 @@ def _acceptance():
 
 
 def _query(sql: str) -> list[dict]:
-    from business_analyzer.core.db_factory import get_database
+    from business_analyzer.bi_acceptance.surfaces import readonly_query
 
-    db = get_database()
-    rows = db.execute_query(sql)
-    return list(rows or [])
+    return cast(list[dict[str, Any]], readonly_query(sql))
 
 
-def _ask_vanna(question: str) -> dict:
-    from business_analyzer.ai.bi_api import ask_nl
-
-    result = ask_nl(question)
-    return result if isinstance(result, dict) else {"ok": False, "failure_kind": "ai"}
-
-
-def _ask_inbox(question: str) -> dict:
-    import urllib.request
-
-    base = os.environ["BI_BENCH_BFF_URL"].rstrip("/")
-    key = os.environ["BI_BENCH_API_KEY"]
-    audience = os.getenv("BI_BENCH_AUDIENCE", "bi")
-    body = json.dumps({"question": question}).encode("utf-8")
-    request = urllib.request.Request(
-        f"{base}/v1/bi/ask",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": key,
-            "X-Audience": audience,
-        },
-        method="POST",
+def _context(surface: str):
+    from business_analyzer.bi_acceptance.catalog import (
+        REPORTING_CUTOFF,
+        dataset_fingerprint,
+        reference_version,
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    result = payload.get("result") if isinstance(payload, dict) else None
-    return result if isinstance(result, dict) else {"ok": False, "failure_kind": "ai"}
+    from business_analyzer.bi_acceptance.checkpoint import RunContext
+    from business_analyzer.bi_acceptance.runner import code_revision
+
+    return RunContext(
+        surface=surface,
+        dataset_fingerprint=dataset_fingerprint(),
+        code_revision=code_revision(),
+        reference_version=reference_version(),
+        reporting_cutoff=REPORTING_CUTOFF,
+    )
+
+
+def _public_summary(summary: dict) -> dict:
+    return {
+        key: summary[key]
+        for key in (
+            "surface",
+            "total",
+            "supported",
+            "unsupported",
+            "ambiguous",
+            "unavailable",
+            "failed",
+            "unexecuted",
+            "accuracy_denominator",
+        )
+        if key in summary
+    }
 
 
 def _live(args: argparse.Namespace, items: list[dict]) -> int:
@@ -118,40 +125,53 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
         return 2
     if args.limit:
         items = items[: args.limit]
-    state_path = _CACHE / "state.json"
-    acceptance = _acceptance()
-    done = (
-        acceptance.load_state(state_path)
-        if args.resume or args.command == "resume"
-        else set()
-    )
-    if done:
-        items = [item for item in items if item["id"] not in done]
-    surfaces = ["vanna", "inbox"] if args.surface == "both" else [args.surface]
+    from business_analyzer.bi_acceptance.checkpoint import Checkpoint
+    from business_analyzer.bi_acceptance.surfaces import SURFACES, ask_for
+
+    selected = list(SURFACES) if args.surface == "all" else [args.surface]
+    resume = args.resume or args.command == "resume"
     summaries = []
-    for surface in surfaces:
-        ask = _ask_inbox if surface == "inbox" else _ask_vanna
+    for surface in selected:
+        checkpoint = Checkpoint(
+            _CACHE / f"{surface}-checkpoint.json", _context(surface)
+        )
+        pending = checkpoint.pending(items) if resume else list(items)
+        ask = ask_for(surface)
 
-        def _remember(result: dict, surface: str = surface) -> None:
-            done.add(f"{surface}:{result['id']}")
-            acceptance.save_state(state_path, done)
+        def _remember(result: dict, checkpoint: Checkpoint = checkpoint) -> None:
+            checkpoint.record(result)
 
-        summary = acceptance.run_set(
-            items, query=_query, ask=ask, surface=surface, on_result=_remember
+        summary = _acceptance().run_set(
+            pending,
+            query=_query,
+            ask=ask,
+            surface=surface,
+            on_result=_remember,
         )
         artifact = _CACHE / f"{surface}-latest.json"
         artifact.parent.mkdir(parents=True, exist_ok=True)
-        artifact.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        summaries.append(
+        temporary = artifact.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        os.replace(temporary, artifact)
+        public = _public_summary(summary)
+        public["executed_now"] = len(pending)
+        public["reused_success"] = len(items) - len(pending)
+        summaries.append(public)
+    print(
+        json.dumps(
             {
-                "surface": surface,
-                "total": summary["total"],
-                "passed": summary["passed"],
-                "failed": summary["failed"],
-            }
+                "mode": "live",
+                "surfaces_exercised": selected,
+                "summaries": summaries,
+            },
+            indent=2,
         )
-    print(json.dumps({"mode": "live", "summaries": summaries}, indent=2))
-    return 0 if all(item["failed"] == 0 for item in summaries) else 1
+    )
+    return (
+        0
+        if all(item["failed"] == 0 and item["unexecuted"] == 0 for item in summaries)
+        else 1
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
