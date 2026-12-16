@@ -13,9 +13,10 @@ de J3System:
   repartidos entre placas según sus días con peajes.
 - Día operativo: costo mensual / días hábiles del mes (lunes a sábado sin
   festivos colombianos).
-- Cargue: costo diario × días reales del viaje. Los días salen de la columna
-  ``Dias`` del archivo o, si falta, de las fechas de los recibos de peaje
-  escritas en el detalle contable.
+- Cargue: costo diario × días reales del viaje. Los días salen, en orden, del
+  log de viajes explícito (despachos), de la columna ``Dias`` del archivo, de
+  las fechas de los recibos de peaje escritas en el detalle contable o del
+  valor por defecto.
 
 Solo lectura. Las consultas están parametrizadas con ``%s`` y excluyen los
 documentos canónicos de prueba/traslados y los cierres ``CIE``.
@@ -24,7 +25,9 @@ documentos canónicos de prueba/traslados y los cierres ``CIE``.
 from __future__ import annotations
 
 import calendar
+import csv
 import html as html_lib
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -162,6 +165,13 @@ _FREIGHT_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "dias": ("dias", "dias_cargue", "dias_por_cargue"),
 }
 
+_TRIP_LOG_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "cargue": ("cargue", "cargue_id", "id_cargue", "viaje", "despacho", "documento"),
+    "fecha": ("fecha", "fecha_cargue", "fecha_viaje", "fecha_despacho"),
+    "vehiculo": ("vehiculo", "placa", "placa_vehiculo"),
+    "dias": ("dias", "dias_viaje", "dias_cargue", "dias_por_cargue", "dias_reales"),
+}
+
 
 @dataclass(frozen=True)
 class TransportCostConfig:
@@ -178,6 +188,17 @@ class TransportCostConfig:
             raise ValueError("working_days debe ser positivo")
         if self.trailing_months <= 0:
             raise ValueError("trailing_months debe ser positivo")
+
+
+@dataclass(frozen=True)
+class TripDayLogEntry:
+    """Fila del log de viajes explícito de despachos."""
+
+    row_number: int
+    cargue: str = ""
+    fecha: date | None = None
+    vehiculo: str = ""
+    dias: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -374,6 +395,187 @@ def load_freight_cargues(path: str | Path) -> list[FreightCargueInput]:
     if not cargues:
         raise ValueError("La hoja Por_Cargue no contiene filas de cargue.")
     return cargues
+
+
+def _read_trip_log_rows(source: Path) -> list[list[Any]]:
+    suffix = source.suffix.lower()
+    if suffix in {".csv", ".tsv"}:
+        text = source.read_text(encoding="utf-8-sig")
+        lines = text.splitlines()
+        if not lines:
+            return []
+        delimiter = max((",", ";", "\t"), key=lines[0].count)
+        return [list(row) for row in csv.reader(lines, delimiter=delimiter)]
+    if suffix in {".xlsx", ".xlsm"}:
+        wb = openpyxl.load_workbook(source, data_only=True, read_only=True)
+        try:
+            if not wb.sheetnames:
+                return []
+            sheet_name = (
+                "Viajes"
+                if "Viajes" in wb.sheetnames
+                else next(
+                    (
+                        name
+                        for name in wb.sheetnames
+                        if _norm_header(name) in {"viajes", "dias", "log_viajes"}
+                    ),
+                    wb.sheetnames[0],
+                )
+            )
+            ws = wb[sheet_name]
+            return [list(row) for row in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+    raise ValueError(
+        "Formato de log de viajes no soportado; use .csv, .tsv, .xlsx o .xlsm."
+    )
+
+
+def load_trip_day_log(path: str | Path) -> list[TripDayLogEntry]:
+    """Leer log de viajes explícito de despachos (CSV/TSV/XLSX).
+
+    Debe traer ``Dias`` y, por fila, ``Cargue`` o la pareja ``Fecha`` +
+    ``Vehiculo``. Una fila con ``Cargue`` usa ese identificador; si se omite,
+    la fecha y placa deben identificar un único cargue o se reparten los días
+    entre los cargues de esa placa y fecha.
+    """
+    source = Path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"No existe el log de viajes: {source}")
+    rows = _read_trip_log_rows(source)
+    header_idx: int | None = None
+    col_map: dict[str, int] = {}
+    for idx, row in enumerate(rows[:20]):
+        norm_headers = {c: _norm_header(value) for c, value in enumerate(row)}
+        found: dict[str, int] = {}
+        for field, aliases in _TRIP_LOG_HEADER_ALIASES.items():
+            for c, header in norm_headers.items():
+                if header in aliases:
+                    found[field] = c
+                    break
+        if "dias" in found and (
+            "cargue" in found or {"fecha", "vehiculo"} <= set(found)
+        ):
+            header_idx = idx
+            col_map = found
+            break
+    if header_idx is None:
+        raise ValueError(
+            "El log de viajes debe traer la columna Dias y Cargue (o Fecha y "
+            "Vehiculo). Ejemplo: Cargue,Vehiculo,Fecha,Dias"
+        )
+
+    entries: list[TripDayLogEntry] = []
+    for row_index, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+        if not row or all(value is None or str(value).strip() == "" for value in row):
+            continue
+
+        def cell(field: str) -> Any:
+            col = col_map.get(field)
+            if col is None or col >= len(row):
+                return None
+            return row[col]
+
+        cargue = str(cell("cargue") or "").strip()
+        if cargue.upper().startswith("TOTAL"):
+            continue
+        vehiculo = str(cell("vehiculo") or "").strip()
+        fecha_raw = cell("fecha")
+        fecha: date | None = None
+        if fecha_raw is not None and str(fecha_raw).strip():
+            try:
+                fecha = _parse_date(fecha_raw)
+            except ValueError as exc:
+                raise ValueError(f"Log de viajes fila {row_index}: {exc}") from exc
+        if not cargue and not (fecha and vehiculo):
+            raise ValueError(
+                f"Log de viajes fila {row_index}: indique Cargue o Fecha+Vehiculo."
+            )
+        dias = _as_float(cell("dias"), default=0.0)
+        if not math.isfinite(dias) or dias <= 0:
+            raise ValueError(
+                f"Log de viajes fila {row_index}: Dias debe ser un numero mayor a cero."
+            )
+        entries.append(
+            TripDayLogEntry(
+                row_number=row_index,
+                cargue=cargue,
+                fecha=fecha,
+                vehiculo=vehiculo,
+                dias=dias,
+            )
+        )
+    if not entries:
+        raise ValueError("El log de viajes no contiene filas de dias por cargue.")
+    return entries
+
+
+def resolve_trip_day_log(
+    cargues: Sequence[FreightCargueInput],
+    entries: Sequence[TripDayLogEntry],
+) -> dict[int, float]:
+    """Asignar días del log explícito a los índices de cargues de ``Por_Cargue``."""
+    exact: dict[str, list[int]] = defaultdict(list)
+    short: dict[str, list[int]] = defaultdict(list)
+    for idx, cargue in enumerate(cargues):
+        label_key = _norm_token(cargue.label)
+        exact[label_key].append(idx)
+        token = label_key.split(" ", 1)[0]
+        if token and token != label_key:
+            short[token].append(idx)
+
+    overrides: dict[int, float] = defaultdict(float)
+    for entry in entries:
+        if entry.cargue:
+            key = _norm_token(entry.cargue)
+            matches = exact.get(key) or short.get(key) or []
+            if not matches:
+                raise ValueError(
+                    f"Log de viajes fila {entry.row_number}: el cargue "
+                    f"{entry.cargue!r} no existe en Por_Cargue."
+                )
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Log de viajes fila {entry.row_number}: el cargue "
+                    f"{entry.cargue!r} coincide con varios cargues de Por_Cargue."
+                )
+            idx = matches[0]
+            cargue = cargues[idx]
+            if entry.fecha is not None and entry.fecha != cargue.fecha:
+                raise ValueError(
+                    f"Log de viajes fila {entry.row_number}: la fecha "
+                    f"{entry.fecha.isoformat()} no coincide con el cargue "
+                    f"{cargue.label!r} ({cargue.fecha.isoformat()})."
+                )
+            if entry.vehiculo and _norm_token(entry.vehiculo) != _norm_token(
+                cargue.vehiculo
+            ):
+                raise ValueError(
+                    f"Log de viajes fila {entry.row_number}: la placa "
+                    f"{entry.vehiculo!r} no coincide con el cargue "
+                    f"{cargue.label!r} ({cargue.vehiculo!r})."
+                )
+            overrides[idx] += entry.dias
+            continue
+
+        vehicle_key = _norm_token(entry.vehiculo)
+        matches = [
+            idx
+            for idx, cargue in enumerate(cargues)
+            if cargue.fecha == entry.fecha
+            and _norm_token(cargue.vehiculo) == vehicle_key
+        ]
+        if not matches:
+            raise ValueError(
+                f"Log de viajes fila {entry.row_number}: no existe cargue para "
+                f"{entry.fecha.isoformat() if entry.fecha else 'sin fecha'} / "
+                f"{entry.vehiculo!r} en Por_Cargue."
+            )
+        share = entry.dias / len(matches)
+        for idx in matches:
+            overrides[idx] += share
+    return dict(overrides)
 
 
 def _resolve_period(cargues: Sequence[FreightCargueInput]) -> dict[str, Any]:
@@ -842,18 +1044,24 @@ def run_transport_cost_report(
     *,
     db_j3: Any | None = None,
     days_per_cargue: float = 1.0,
+    trip_log: str | Path | None = None,
     config: TransportCostConfig | None = None,
 ) -> dict[str, Any]:
     """Construir el reporte de costo operativo real a partir de ``Por_Cargue``.
 
-    Días por cargue, en orden de prioridad: columna ``Dias`` del archivo,
-    días reconstruidos con los peajes de J3System y, si no hay peajes,
-    ``days_per_cargue``.
+    Días por cargue, en orden de prioridad: log de viajes explícito, columna
+    ``Dias`` del archivo, días reconstruidos con los peajes de J3System y, si
+    no hay peajes, ``days_per_cargue``.
     """
     if days_per_cargue <= 0:
         raise ValueError("days_per_cargue debe ser positivo")
     cfg = config or TransportCostConfig()
     cargues = load_freight_cargues(freight_xlsx)
+    trip_log_entries: list[TripDayLogEntry] = []
+    trip_log_overrides: dict[int, float] = {}
+    if trip_log:
+        trip_log_entries = load_trip_day_log(trip_log)
+        trip_log_overrides = resolve_trip_day_log(cargues, trip_log_entries)
     period = _resolve_period(cargues)
     start: date = period["start"]
     end_exclusive: date = period["end_exclusive"]
@@ -939,8 +1147,12 @@ def run_transport_cost_report(
     cargue_days: list[float] = []
     cargue_day_source: list[str] = []
     cargue_trip_note: list[str] = []
-    for item, (toll_days, note) in zip(cargues, inferred):
-        if item.days is not None:
+    for idx, (item, (toll_days, note)) in enumerate(zip(cargues, inferred)):
+        if idx in trip_log_overrides:
+            cargue_days.append(float(trip_log_overrides[idx]))
+            cargue_day_source.append("viajes")
+            cargue_trip_note.append("log de viajes")
+        elif item.days is not None:
             cargue_days.append(float(item.days))
             cargue_day_source.append("archivo")
             cargue_trip_note.append(note)
@@ -1167,7 +1379,7 @@ def run_transport_cost_report(
     util_after_12m = total_util_before - total_cost_12m
     days_source_counts = {
         source: cargue_day_source.count(source)
-        for source in ("archivo", "peajes", "defecto")
+        for source in ("viajes", "archivo", "peajes", "defecto")
     }
     summary = {
         "cargues_count": len(by_cargue),
@@ -1288,7 +1500,7 @@ def run_transport_cost_report(
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     inputs_required = [
         "Facturas despachadas por cargue (factura, fecha, placa, kilos): alimentan ventas netas, utilidad antes de transporte y flete cobrado. En este reporte se tomaron de la hoja Por_Cargue del archivo de flete.",
-        "Dias reales por cargue/viaje: columna opcional Dias en Por_Cargue; si falta, se reconstruyen con las fechas de los recibos de peaje (cuenta 52559501, fecha escrita en el detalle contable); si tampoco hay peajes, se usa --days-per-cargue.",
+        "Dias reales por cargue/viaje, en orden de prioridad: log de viajes explicito (--trip-log, columnas Cargue o Fecha+Vehiculo y Dias); columna opcional Dias en Por_Cargue; fechas reconstruidas de los recibos de peaje (cuenta 52559501, fecha escrita en el detalle contable); si tampoco hay peajes, --days-per-cargue.",
         f"Nomina mensual J3System documento NOO: sueldo (520506), horas extras (520515) y auxilio de transporte (520527) por conductor y por centro de costo. El reporte usa el valor monetario de horas extras ya contabilizado y aplica el factor {cfg.loading_factor:g} al core.",
         "Contabilidad J3System por placa/centro de costo: combustible y lubricantes, peajes, mantenimiento, seguros/SOAT, depreciacion, impuesto de vehiculos, viajes/comidas/parqueo, cargue/descargue y otros costos de clase 5.",
         "Centro generico VEHICULOS (nomina de conductores sin placa y auxiliares + gastos comunes): se reparte entre las placas segun sus dias con peajes en el mes.",
@@ -1317,6 +1529,8 @@ def run_transport_cost_report(
                 "days": int(period["days"]),
             },
             "days_per_cargue_default": float(days_per_cargue),
+            "trip_log": str(Path(trip_log)) if trip_log else None,
+            "trip_log_rows": len(trip_log_entries),
             "loading_factor": cfg.loading_factor,
             "working_days": working_days,
             "trailing_months": cfg.trailing_months,
@@ -1365,7 +1579,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"**Periodo contable:** {period['start']} a {period['end']} ({period['label']}); "
         f"**dias operativos del mes:** {meta['working_days']}; "
         f"**factor conductor:** {meta['loading_factor']:g}x; "
-        f"**dias por cargue sin peajes:** {meta['days_per_cargue_default']:g}.",
+        f"**dias por cargue por defecto (ultimo recurso):** {meta['days_per_cargue_default']:g}.",
         "",
         "---",
         "",
@@ -1379,8 +1593,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"cobrado: {format_pct(s['pct_ventas_neto_flete_real'])}.",
         f"- **Cargues:** {s['cargues_count']} cargues de {s['plates_count']} placas; "
         f"{_fmt_num(s['total_days'], 1)} dias de viaje (fuente: "
-        f"{s['days_source_counts']['peajes']} por peajes, "
+        f"{s['days_source_counts']['viajes']} por log de viajes, "
         f"{s['days_source_counts']['archivo']} por archivo, "
+        f"{s['days_source_counts']['peajes']} por peajes, "
         f"{s['days_source_counts']['defecto']} por defecto). Las placas suman "
         f"{s['road_days_plates_total']} dias con peajes en el mes.",
         f"- **Ventas y margen antes de transporte:** ventas netas {format_cop(s['ventas'])}; "
@@ -1446,7 +1661,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "vehicle_12m_dia       = (vehicle_12m_total / 12) / dias_operativos",
             "generico_placa        = centro VEHICULOS x dias_peaje_placa / dias_peaje_flota",
             "generico_dia          = generico_placa / dias_operativos",
-            "dias_cargue           = Dias del archivo | dias reconstruidos con peajes | defecto",
+            "dias_cargue           = log de viajes | Dias del archivo | peajes reconstruidos | defecto",
             "costo_cargue          = (driver_dia_est + vehicle_dia_real + generico_dia) x dias_cargue",
             "costo_cargue_12m      = (driver_dia_est + vehicle_12m_dia + generico_12m_dia) x dias_cargue",
             "pct_ventas            = costo_cargue / ventas_netas_cargue",
@@ -1677,11 +1892,13 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"- Periodo contable: {period['start']} a {period['end']}.",
             f"- Dias operativos para conductor, vehiculo y centro generico: "
             f"{meta['working_days']} (lunes a sabado sin festivos).",
-            "- Dias por cargue: columna Dias del archivo; si falta, bloque de dias "
-            "consecutivos con peajes que empieza entre la fecha del cargue y "
+            "- Dias por cargue, en orden de prioridad: log de viajes explicito "
+            "(`--trip-log`); columna Dias del archivo; bloque de dias consecutivos "
+            "con peajes que empieza entre la fecha del cargue y "
             f"{meta['trip_lookahead_days']} dias despues, sin pasar el siguiente "
-            "cargue de la misma placa. Cargues contiguos de una placa pueden "
-            "intercambiar +/-1 dia; el total por placa es robusto.",
+            "cargue de la misma placa; por defecto --days-per-cargue. Cargues "
+            "contiguos de una placa pueden intercambiar +/-1 dia; el total por "
+            "placa es robusto.",
             "- La depreciacion de equipo de transporte registrada en administracion "
             "solo se muestra como sensibilidad (sin detalle por activo).",
             f"- Ventana de promedio movil de vehiculos: {meta['trailing_months']} meses.",
@@ -1748,6 +1965,12 @@ def render_html(report: dict[str, Any]) -> str:
     inputs_html = "".join(
         f"<li>{html_lib.escape(i)}</li>" for i in report["inputs_required"]
     )
+    trip_log_html = (
+        f" · Log viajes: {html_lib.escape(Path(meta['trip_log']).name)} "
+        f"({meta.get('trip_log_rows', 0)} filas)"
+        if meta.get("trip_log")
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1782,7 +2005,7 @@ ul {{ line-height: 1.6; }}
 <div class="meta">
 Generado: {html_lib.escape(meta['generated_at'])}<br>
 Periodo: {period['start']} a {period['end']} ({html_lib.escape(period['label'])}) · Dias operativos: {meta['working_days']} · Factor conductor: {meta['loading_factor']:g}x<br>
-Fuente: {html_lib.escape(Path(meta['source_workbook']).name)} + J3System Contabilidad y Nomina
+Fuente: {html_lib.escape(Path(meta['source_workbook']).name)} + J3System Contabilidad y Nomina{trip_log_html}
 </div>
 <div class="cards">
 <div class="card"><div class="label">Costo transporte % ventas</div><div class="value">{format_pct(s['pct_ventas_real'])}</div><div class="sub">{format_pct(s['pct_ventas_12m'])} base 12m · anterior {format_pct(s['pct_ventas_prior'])}</div></div>
@@ -1862,6 +2085,8 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
         ),
         ("dias_operativos", meta["working_days"]),
         ("factor_conductor", meta["loading_factor"]),
+        ("trip_log", meta.get("trip_log") or ""),
+        ("trip_log_rows", meta.get("trip_log_rows", 0)),
         ("dias_por_cargue_default", meta["days_per_cargue_default"]),
         ("cargues_count", s["cargues_count"]),
         ("plates_count", s["plates_count"]),
@@ -1909,8 +2134,9 @@ def export_xlsx(report: dict[str, Any], output_path: str | Path) -> Path:
             round(s["depreciation_unallocated_month"], 2),
         ),
         ("road_days_plates_total", s["road_days_plates_total"]),
-        ("dias_fuente_peajes", s["days_source_counts"]["peajes"]),
+        ("dias_fuente_viajes", s["days_source_counts"]["viajes"]),
         ("dias_fuente_archivo", s["days_source_counts"]["archivo"]),
+        ("dias_fuente_peajes", s["days_source_counts"]["peajes"]),
         ("dias_fuente_defecto", s["days_source_counts"]["defecto"]),
         ("tarifa_equilibrio_real_cop_t", round(s["tarifa_equilibrio_real_cop_t"], 2)),
     ]

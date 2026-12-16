@@ -10,8 +10,10 @@ from business_analyzer.reports.transport_cost_report import (
     TransportCostConfig,
     export_xlsx,
     load_freight_cargues,
+    load_trip_day_log,
     render_html,
     render_markdown,
+    resolve_trip_day_log,
     run_transport_cost_report,
 )
 
@@ -31,12 +33,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reporte de flete existente en Excel con hoja Por_Cargue",
     )
     parser.add_argument(
+        "--trip-log",
+        default="",
+        help=(
+            "Log de viajes explícito CSV/TSV/XLSX con Cargue (o Fecha+Vehiculo) "
+            "y Dias; tiene prioridad sobre la columna Dias y los peajes"
+        ),
+    )
+    parser.add_argument(
         "--days-per-cargue",
         type=float,
         default=1.0,
         help=(
-            "Días por cargue cuando no hay columna Dias ni peajes reconocibles "
-            "(default 1)"
+            "Días por cargue cuando no hay log de viajes, columna Dias ni peajes "
+            "reconocibles (default 1)"
         ),
     )
     parser.add_argument(
@@ -89,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         cargues = load_freight_cargues(args.freight_xlsx)
+        trip_entries = load_trip_day_log(args.trip_log) if args.trip_log else []
+        overrides = resolve_trip_day_log(cargues, trip_entries) if trip_entries else {}
         preview = {
             "mode": "dry_run",
             "freight_xlsx": str(Path(args.freight_xlsx)),
@@ -101,6 +113,15 @@ def main(argv: list[str] | None = None) -> int:
             "total_flete_cobrado": sum(c.flete_cobrado for c in cargues),
             "loading_factor": args.loading_factor,
         }
+        if args.trip_log:
+            preview.update(
+                {
+                    "trip_log": str(Path(args.trip_log)),
+                    "trip_log_rows": len(trip_entries),
+                    "trip_log_cargues_matched": len(overrides),
+                    "trip_log_total_days": sum(overrides.values()),
+                }
+            )
         print(json.dumps(preview, indent=2, ensure_ascii=False))
         return 0
 
@@ -111,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_transport_cost_report(
         args.freight_xlsx,
         days_per_cargue=args.days_per_cargue,
+        trip_log=args.trip_log or None,
         config=cfg,
     )
     if args.json:

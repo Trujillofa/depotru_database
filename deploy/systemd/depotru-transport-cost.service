@@ -1,0 +1,16 @@
+[Unit]
+Description=Depotru: real transport cost per cargue report (Contabilidad + Nomina)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/depotru_database
+EnvironmentFile=-%h/.config/depotru/transport-cost.env
+Environment=PYTHONPATH=src
+ExecStart=%h/Projects/depotru_database/.venv/bin/python scripts/reports/run_scheduled_transport_cost_report.py
+Nice=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
