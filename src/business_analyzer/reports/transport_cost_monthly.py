@@ -178,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         year, month = resolve_target_period(args.year, args.month)
     except ValueError as exc:
         parser.error(str(exc))
+        return 2
 
     input_dir_raw = (
         args.input_dir
