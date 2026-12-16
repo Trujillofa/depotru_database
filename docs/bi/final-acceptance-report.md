@@ -7,7 +7,7 @@ Pull requests, open for review and not merged:
 - Database: https://github.com/Trujillofa/depotru_database/pull/157 (`feat/bi-harden-platform`)
 - Inbox: https://github.com/Trujillofa/depotru-inbox/pull/146 (`feat/bi-harden-e2e`)
 
-Inbox review-fix commit: `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`. Codex requested changes on database `4136782` and inbox `fcc5bec`. The database review-fix SHA is the commit that contains this report's code; the summary file records it once that commit exists.
+Review-fix commits: database `a4dec7fe21173ef33205e15133e7d7b6c4764ca0`, inbox `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`. Codex requested changes on database `4136782` and inbox `fcc5bec`.
 
 ## Result
 

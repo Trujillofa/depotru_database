@@ -27,7 +27,7 @@
   "commits": {
     "database_reviewed": "4136782f64ccd2a248f9dbd3ad76e74850647590",
     "inbox_reviewed": "fcc5beceb9f475fa0afeafb3f4c006fd27b6625d",
-    "database_review_fix": "",
+    "database_review_fix": "a4dec7fe21173ef33205e15133e7d7b6c4764ca0",
     "inbox_review_fix": "b89f597f57f31d6dd7a8a8db080f67dda0dfa292"
   }
 }
