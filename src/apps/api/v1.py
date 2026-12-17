@@ -588,18 +588,20 @@ def bi_brand(
 @router.post("/bi/reports/transport")
 def bi_transport_cost(
     body: BiTransportBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_transport_cost_report(
+    result = _remember_files(
+        _optional_actor(request),
+        bi_api.run_transport_cost_report(
             year=body.year,
             month=body.month,
             fmt=body.format,
         ),
-    }
+    )
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/ask")

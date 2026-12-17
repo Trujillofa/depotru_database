@@ -1374,10 +1374,8 @@ def test_bi_transport_report_composes_payload_and_writes_files(tmp_path, monkeyp
     assert calls["trip_log"] == trip
     assert result["type"] == "transport_cost"
     assert result["filename"] == "transport_cost_cargue_noviembre_2026.html"
-    assert (
-        result["download_url"]
-        == "/v1/bi/reports/files/transport_cost_cargue_noviembre_2026.html"
-    )
+    assert result["artifact_id"]
+    assert result["download_url"] == f"/v1/bi/reports/files/{result['artifact_id']}"
     assert result["files"] == [
         {"format": "html", "filename": "transport_cost_cargue_noviembre_2026.html"},
         {"format": "xlsx", "filename": "transport_cost_cargue_noviembre_2026.xlsx"},
