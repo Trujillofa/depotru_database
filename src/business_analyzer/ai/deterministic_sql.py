@@ -10,7 +10,10 @@ import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from depotru_kernel.documents import excluded_document_sql_in_list
+from depotru_kernel.documents import (
+    commercial_invoice_sql_in_list,
+    excluded_document_sql_in_list,
+)
 
 _MONTHS = {
     "enero": 1,
@@ -184,6 +187,8 @@ def deterministic_sql(question: str) -> str | None:
     text = _fold(question)
     if not text or _blocked(text) or re.search(r"\bpor\b", text):
         return None
+    if _unimplemented_qualifier(text):
+        return None
     text, has_sin, has_con = _split_tax(text)
     if has_sin and has_con:
         return None
@@ -219,6 +224,7 @@ def deterministic_sql(question: str) -> str | None:
         extra.add(str(rank_n))
     if not _leftover_ok(text, extra):
         return None
+    invoice_only = metric in {"count_docs", "avg_sin", "avg_con"}
     sql = _render(
         metric,
         periods,
@@ -229,6 +235,7 @@ def deterministic_sql(question: str) -> str | None:
         ascending,
         branch_negative=branch_negative,
         exclude_returns=exclude_returns,
+        invoice_only=invoice_only,
     )
     if sql is None or not _equivalent(
         metric,
@@ -238,6 +245,7 @@ def deterministic_sql(question: str) -> str | None:
         sql,
         branch_negative=branch_negative,
         exclude_returns=exclude_returns,
+        invoice_only=invoice_only,
     ):
         return None
     return sql
@@ -257,6 +265,15 @@ def _fold(question: str) -> str:
         text = text.replace(src, dst)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return " ".join(text.split())
+
+
+def _unimplemented_qualifier(text: str) -> bool:
+    """Refuse grouping, sign, and individual-document qualifiers."""
+    if re.search(r"\b(cada|individual|individuales)\b", text):
+        return True
+    if re.search(r"\b(negativ[oa]s?|positiv[oa]s?)\b", text):
+        return True
+    return False
 
 
 def _blocked(text: str) -> bool:
@@ -384,6 +401,8 @@ def _filters(text: str) -> tuple[str | None, list[str]]:
     ):
         if not re.search(rf"\b{keyword}\b", text):
             continue
+        if len(re.findall(rf"\b{keyword}\b", text)) > 1:
+            return None, []
         match = re.search(rf"\b{keyword}\s+([a-z0-9]{{2,24}})\b", text)
         if match is None or not _token_ok(match.group(1)):
             return None, []
@@ -510,6 +529,8 @@ def _rank_n(text: str) -> int | None:
 
 
 def _leftover_ok(text: str, extra: set[str]) -> bool:
+    if re.search(r"\bo\b", text):
+        return False
     allowed = _ALLOWED | set(_MONTHS) | extra
     return all(token in allowed for token in text.split())
 
@@ -527,10 +548,15 @@ def _equivalent(
     *,
     branch_negative: bool,
     exclude_returns: bool,
+    invoice_only: bool,
 ) -> bool:
     """Reject a company-wide sum that dropped a requested dimension."""
     folded = sql.lower()
     if "documentoscodigo not in" not in folded:
+        return False
+    if invoice_only and "documentoscodigo in ('fed', 'fef', 'fet')" not in folded:
+        return False
+    if invoice_only and "numerodocumento is not null" not in folded:
         return False
     if metric == "count_docs" and "sum(totalsiniva)" in folded:
         return False
@@ -563,6 +589,7 @@ def _render(
     *,
     branch_negative: bool,
     exclude_returns: bool,
+    invoice_only: bool,
 ) -> str | None:
     ranges = [_window(year, month) for year, month in periods]
     where = _where(
@@ -571,6 +598,7 @@ def _render(
         branch,
         branch_negative=branch_negative,
         exclude_returns=exclude_returns,
+        invoice_only=invoice_only,
     )
     if comparison:
         column = _column(metric)
@@ -663,6 +691,7 @@ def _where(
     *,
     branch_negative: bool,
     exclude_returns: bool,
+    invoice_only: bool = False,
 ) -> str:
     dates = [f"(Fecha >= '{start}' AND Fecha < '{end}')" for start, end in ranges]
     # The OR group must be one predicate. Without the outer parentheses,
@@ -671,6 +700,9 @@ def _where(
     if branch:
         operator = "<>" if branch_negative else "="
         parts.append(f"DocumentosCodigo {operator} '{branch}'")
+    if invoice_only:
+        parts.append(f"DocumentosCodigo IN ({commercial_invoice_sql_in_list()})")
+        parts.append("NumeroDocumento IS NOT NULL")
     if exclude_returns:
         parts.append("Cantidad >= 0")
     parts.extend(filters)

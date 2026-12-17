@@ -147,6 +147,7 @@ def main() -> int:
         "SELECT COUNT(DISTINCT CASE WHEN NumeroDocumento IS NOT NULL "
         "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END) AS valor "
         "FROM banco_datos WHERE Fecha >= '2026-11-01' AND Fecha < '2026-12-01' "
+        "AND DocumentosCodigo IN ('FED', 'FEF', 'FET') "
         f"AND DocumentosCodigo NOT IN ({excluded})"
     )
     pair_sql = (

@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 EXCLUSIONS = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
+INVOICES = "DocumentosCodigo IN ('FED', 'FEF', 'FET')"
 
 # Minimum questions per business area. The catalog may exceed these counts.
 DISTRIBUTION = {
@@ -834,7 +835,7 @@ SELECT
   CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS numerador,
   COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
 FROM banco_datos
-WHERE {period} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
+WHERE {period} AND {INVOICES} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
 """,
                 metric_id="ticket_promedio_con_iva",
             ),
@@ -848,7 +849,7 @@ SELECT
   CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS numerador,
   COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
 FROM banco_datos
-WHERE {period} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
+WHERE {period} AND {INVOICES} AND {EXCLUSIONS} AND NumeroDocumento IS NOT NULL
 """,
                 metric_id="ticket_promedio_sin_iva",
             ),
@@ -862,7 +863,7 @@ SELECT
   CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS numerador,
   COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
 FROM banco_datos
-WHERE {period} AND DocumentosCodigo = 'FED' AND {EXCLUSIONS}
+WHERE {period} AND DocumentosCodigo = 'FED' AND {INVOICES} AND {EXCLUSIONS}
   AND NumeroDocumento IS NOT NULL
 """,
                 metric_id="ticket_promedio_con_iva",
@@ -901,7 +902,7 @@ SELECT
   CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS numerador,
   COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS denominador
 FROM banco_datos
-WHERE {period} AND DocumentosCodigo = 'FET' AND {EXCLUSIONS}
+WHERE {period} AND DocumentosCodigo = 'FET' AND {INVOICES} AND {EXCLUSIONS}
   AND NumeroDocumento IS NOT NULL
 """,
                 metric_id="ticket_promedio_sin_iva",
