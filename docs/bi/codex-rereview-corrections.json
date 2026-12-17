@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-17",
-  "verdict_addressed": "CHANGES REQUESTED on database 595f3bbbbf573eccf66af54701261c4ad88313be and inbox 83db686ad3e1feedb7639a2d9fa2716a178dd3cf. R15-R17 implementation is 0a4f9446d6c5fb0ad09439c0dc1e49ba1d6e3f4f. R18 implementation is 6755c4779eb252f5294cf3e05380242002352e6f.",
+  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19-R20 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R21 implementation is f1fb920ad94262c1516ec39a0ecf2b51fc84bdce.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -218,6 +218,42 @@
       "evidence": "The wrong metric with the expected number failed. The correct metric with the wrong number failed. The JSON-encoded dataframe passed. Null did not equal zero. Extra rows failed. $1.234,50 compared as 1234.50.",
       "remaining_limitations": "Authenticated Playwright was not run. The live Vanna check still needs a plain-decimal reference supplied out of band.",
       "commit": "6755c4779eb252f5294cf3e05380242002352e6f",
+      "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+    },
+    {
+      "id": "R19",
+      "status": "implemented",
+      "original_defect": "Invoice counts included return series. The Codex fixture of FET, FED, and DVE returned 3 instead of 2.",
+      "reproduction": "¿Cuántas facturas hubo en noviembre 2026? on FET 1, FED 1, and DVE 1.",
+      "implementation": "Invoice counts and average tickets restrict both the count and the amount to commercial series FED, FEF, and FET, with a non-null document number. Net sales still sum signed amounts across non-excluded documents. The failover reference count uses the same invoice series. All-document catalog counts stay separate.",
+      "regression_tests": "tests/ai/test_invoice_counts_r19.py through ask_nl with a simulated primary failure.",
+      "evidence": "The unrestricted count on the Codex fixture was 3. ask_nl returned 2. Net sales on that fixture stayed 95. The mixed fixture counted 4 invoices, 2 Calle 5 invoices, and an average ticket of 8.",
+      "remaining_limitations": "The fixture is in-memory SQLite. The live failover probe was not rerun against production.",
+      "commit": "74180637d0b7e5da7568ba7987c2b04de44eaaae",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R20",
+      "status": "implemented",
+      "original_defect": "Allowlisted words such as cada and negativas were ignored, so cada factura and ventas negativas returned a company-wide total.",
+      "reproduction": "Ventas sin IVA de cada factura en noviembre 2026 and Ventas sin IVA negativas en noviembre 2026.",
+      "implementation": "Grouping with cada or individuales, sign qualifiers, leftover OR, and repeated filter keywords refuse before SQL. Supported totals and combined AND filters still answer.",
+      "regression_tests": "tests/ai/test_qualifier_refusal_r20.py.",
+      "evidence": "cada factura, cada producto, cada cliente, cada vendedor, negativas, positivas, facturas individuales, OR filters, and conflicting brand filters executed no SQL. The company total and the Calle 5 plus marca SIKA question still answered.",
+      "remaining_limitations": "Unsupported grouping is refused rather than expanded into invoice-level rows.",
+      "commit": "74180637d0b7e5da7568ba7987c2b04de44eaaae",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R21",
+      "status": "implemented",
+      "original_defect": "The generic alias valor was accepted for TotalSinIva even when the SQL summed TotalMasIva.",
+      "reproduction": "sql SELECT SUM(TotalMasIva) AS valor with rows [{valor: 42}] and expected metric TotalSinIva.",
+      "implementation": "Exact columns still win. valor is accepted only when the projected SUM is the expected source column, or trusted metric metadata names that metric. Comments, predicates, wrong aggregates, missing evidence, conflicting aliases, and ambiguous 1.234 fail. JSON dataframes and Colombian currency still parse.",
+      "regression_tests": "e2e/bi-acceptance-offline.spec.ts.",
+      "evidence": "TotalMasIva AS valor failed. TotalSinIva AS valor passed. AVG, missing evidence, comment-only metric names, and 1.234 failed. $1.234,50 still compared as 1234.50.",
+      "remaining_limitations": "Authenticated Playwright was not run.",
+      "commit": "f1fb920ad94262c1516ec39a0ecf2b51fc84bdce",
       "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
     }
   ]
