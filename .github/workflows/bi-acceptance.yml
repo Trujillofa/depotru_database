@@ -24,7 +24,7 @@ permissions:
 jobs:
   offline:
     name: Offline BI regression
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
