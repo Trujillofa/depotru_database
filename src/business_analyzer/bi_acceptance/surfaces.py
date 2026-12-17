@@ -37,36 +37,66 @@ def _budget(timeout_s: float) -> float:
     return float(min(float(timeout_s), max(0.0, float(remaining))))
 
 
-def _limit(fn: Callable[[], dict[str, Any]], timeout_s: float) -> dict[str, Any]:
-    """Return at the deadline and keep timed-out workers inside a fixed cap."""
+def _release_orphan() -> None:
     global _orphans
-    timeout_s = _budget(timeout_s)
-    if timeout_s <= 0:
+    with _orphan_lock:
+        _orphans = max(0, _orphans - 1)
+
+
+def _limit(fn: Callable[[], dict[str, Any]], timeout_s: float) -> dict[str, Any]:
+    """Return at the deadline and keep timed-out workers inside a fixed cap.
+
+    The leftover reservation is taken before the worker starts, under the same
+    lock as the check, so simultaneous callers cannot all pass a stale count.
+    Semaphore waiting consumes the same deadline as the work itself.
+    """
+    global _orphans
+    deadline = time.monotonic() + _budget(timeout_s)
+    if deadline <= time.monotonic():
         return _timeout()
     with _orphan_lock:
         if _orphans >= _MAX_ORPHANS:
             return _timeout()
-    if not _SLOTS.acquire(timeout=timeout_s):
-        return _timeout()
-    box: dict[str, Any] = {}
-    done = threading.Event()
+        _orphans += 1
+    acquired = False
+    started = False
+    release_slot = False
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not _SLOTS.acquire(timeout=remaining):
+            return _timeout()
+        acquired = True
+        release_slot = True
+        if time.monotonic() >= deadline:
+            return _timeout()
+        box: dict[str, Any] = {}
+        done = threading.Event()
 
-    def run() -> None:
-        try:
-            box["value"] = fn()
-        except Exception as exc:  # noqa: BLE001
-            box["error"] = exc
-        finally:
-            done.set()
+        def run() -> None:
+            try:
+                box["value"] = fn()
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = exc
+            finally:
+                _release_orphan()
+                done.set()
 
-    context = contextvars.copy_context()
-    worker = threading.Thread(
-        target=lambda: context.run(run), name="bi-accept", daemon=True
-    )
-    started = time.monotonic()
-    worker.start()
-    if done.wait(max(0.0, timeout_s - (time.monotonic() - started))):
-        _SLOTS.release()
+        context = contextvars.copy_context()
+        worker = threading.Thread(
+            target=lambda: context.run(run), name="bi-accept", daemon=True
+        )
+        worker.start()
+        started = True
+        remaining = deadline - time.monotonic()
+        if not done.wait(max(0.0, remaining)) or time.monotonic() >= deadline:
+            release_slot = False
+
+            def reap() -> None:
+                worker.join()
+                _SLOTS.release()
+
+            threading.Thread(target=reap, name="bi-accept-reap", daemon=True).start()
+            return _timeout()
         if "error" in box:
             return {
                 "ok": False,
@@ -75,18 +105,11 @@ def _limit(fn: Callable[[], dict[str, Any]], timeout_s: float) -> dict[str, Any]
             }
         value = box.get("value")
         return value if isinstance(value, dict) else unexecuted("malformed_surface")
-    with _orphan_lock:
-        _orphans += 1
-
-    def reap() -> None:
-        global _orphans
-        worker.join()
-        with _orphan_lock:
-            _orphans = max(0, _orphans - 1)
-        _SLOTS.release()
-
-    threading.Thread(target=reap, name="bi-accept-reap", daemon=True).start()
-    return _timeout()
+    finally:
+        if not started:
+            _release_orphan()
+        if acquired and release_slot:
+            _SLOTS.release()
 
 
 def _json_request(

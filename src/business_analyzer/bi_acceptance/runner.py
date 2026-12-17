@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -31,6 +33,7 @@ def code_revision() -> str:
         root / "business_analyzer/ai/deterministic_sql.py",
         root / "business_analyzer/bi_acceptance/compare.py",
         root / "business_analyzer/bi_acceptance/runner.py",
+        root / "business_analyzer/bi_acceptance/surfaces.py",
     )
     digest = hashlib.sha256()
     for path in paths:
@@ -101,6 +104,38 @@ def offline_report() -> dict[str, Any]:
     }
 
 
+def _bounded_call(fn: Callable[[], Any]) -> Any:
+    """Run ``fn`` only while the shared deadline still has time left."""
+    left = remaining_seconds()
+    if left is not None and left <= 0:
+        raise TimeoutError
+    if left is None:
+        return fn()
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            done.set()
+
+    context = contextvars.copy_context()
+    threading.Thread(
+        target=lambda: context.run(run), name="bi-accept-ref", daemon=True
+    ).start()
+    if not done.wait(left):
+        raise TimeoutError
+    after = remaining_seconds()
+    if after is not None and after <= 0:
+        raise TimeoutError
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def _outcome(item: dict[str, Any], result: dict[str, Any]) -> str:
     if result.get("difference_class") == "not_run":
         return "unexecuted"
@@ -169,7 +204,8 @@ def run_question(
                         answer = None
                     else:
                         try:
-                            rows = query(str(item["reference_sql"]))
+                            reference_sql = str(item["reference_sql"])
+                            rows = _bounded_call(lambda: query(reference_sql))
                         except TimeoutError:
                             judgment = {
                                 "passed": False,
@@ -182,6 +218,10 @@ def run_question(
                                 "difference_class": "reference_failure",
                             }
                             answer = None
+                left_after = remaining_seconds()
+                if answer is not None and left_after is not None and left_after <= 0:
+                    judgment = {"passed": False, "difference_class": "timeout"}
+                    answer = None
                 if answer is not None:
                     judgment = judge(
                         comparison,

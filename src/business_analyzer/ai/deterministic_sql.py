@@ -7,6 +7,8 @@ instead of substituting a company-wide sales total.
 from __future__ import annotations
 
 import re
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from depotru_kernel.documents import excluded_document_sql_in_list
 
@@ -180,26 +182,27 @@ def clarification(question: str) -> str | None:
 def deterministic_sql(question: str) -> str | None:
     """Return SQL only when every part of the question is recognized."""
     text = _fold(question)
-    if not text or _blocked(text):
+    if not text or _blocked(text) or re.search(r"\bpor\b", text):
         return None
-    branch_text, branch = _branch(text)
-    if branch_text is None:
+    text, has_sin, has_con = _split_tax(text)
+    if has_sin and has_con:
         return None
-    text = branch_text
-    filtered, filters = _filters(text)
-    if filtered is None:
+    parsed = _exclusions(text)
+    if parsed is None:
         return None
-    text = filtered
+    text, branch, branch_negative, filters, exclude_returns = parsed
     periods = _periods(text)
-    if periods is None:
+    if periods is None or any(
+        not _month_is_closed(year, month) for year, month in periods
+    ):
         return None
     comparison = _comparison(text)
     if comparison and len(periods) != 2:
         return None
     if not comparison and len(periods) != 1:
         return None
-    metric = _metric(text)
-    if metric is None:
+    metric = _metric(text, has_sin=has_sin, has_con=has_con)
+    if metric is None or (exclude_returns and metric == "returns"):
         return None
     if comparison and metric not in {"sales_sin", "sales_con", "profit", "returns"}:
         return None
@@ -216,8 +219,26 @@ def deterministic_sql(question: str) -> str | None:
         extra.add(str(rank_n))
     if not _leftover_ok(text, extra):
         return None
-    sql = _render(metric, periods, filters, branch, comparison, rank_n, ascending)
-    if sql is None or not _equivalent(metric, comparison, branch, filters, sql):
+    sql = _render(
+        metric,
+        periods,
+        filters,
+        branch,
+        comparison,
+        rank_n,
+        ascending,
+        branch_negative=branch_negative,
+        exclude_returns=exclude_returns,
+    )
+    if sql is None or not _equivalent(
+        metric,
+        comparison,
+        branch,
+        filters,
+        sql,
+        branch_negative=branch_negative,
+        exclude_returns=exclude_returns,
+    ):
         return None
     return sql
 
@@ -250,6 +271,81 @@ def _blocked(text: str) -> bool:
     if "sin iva" in text and "con iva" in text:
         return True
     return False
+
+
+def _business_today() -> date:
+    """Closed months follow the business clock, not the server's UTC date."""
+    return datetime.now(ZoneInfo("America/Bogota")).date()
+
+
+def _month_is_closed(year: int, month: int) -> bool:
+    today = _business_today()
+    return (year, month) < (today.year, today.month)
+
+
+def _split_tax(text: str) -> tuple[str, bool, bool]:
+    has_sin = "sin iva" in text
+    has_con = "con iva" in text
+    return _remove(_remove(text, "sin iva"), "con iva"), has_sin, has_con
+
+
+def _exclusions(
+    text: str,
+) -> tuple[str, str | None, bool, list[str], bool] | None:
+    """Pull explicit negations out of the question. Unknown ``sin`` refuses."""
+    exclude_returns = bool(re.search(r"\bsin devoluciones?\b", text))
+    if exclude_returns:
+        text = _remove(_remove(text, "sin devoluciones"), "sin devolucion")
+    branch: str | None = None
+    negative = False
+    for phrase, code in _BRANCHES:
+        marker = f"sin {phrase}"
+        if re.search(rf"\b{re.escape(marker)}\b", text):
+            if branch is not None and branch != code:
+                return None
+            branch = code
+            negative = True
+            text = _remove(text, marker)
+    filters: list[str] = []
+    for keyword, column in (
+        ("marca", "marca"),
+        ("proveedor", "proveedor"),
+        ("articulo", "ArticulosCodigo"),
+        ("producto", "ArticulosCodigo"),
+        ("bodega", "AlmacenCodigo"),
+    ):
+        match = re.search(rf"\bsin {keyword}\s+([a-z0-9]{{2,24}})\b", text)
+        if match is None:
+            continue
+        token = match.group(1)
+        if not _token_ok(token):
+            return None
+        filters.append(f"{column} <> '{token.upper()}'")
+        text = _remove(text, match.group(0))
+    if re.search(r"\bsin\b", text):
+        return None
+    if negative:
+        rest, positive = _branch(text)
+        if rest is None or positive is not None:
+            return None
+        text = rest
+    else:
+        rest, positive = _branch(text)
+        if rest is None:
+            return None
+        text = rest
+        branch = positive
+    filtered, positive_filters = _filters(text)
+    if filtered is None:
+        return None
+    filters.extend(positive_filters)
+    seen: set[str] = set()
+    for item in filters:
+        column = item.split(" ", 1)[0]
+        if column in seen:
+            return None
+        seen.add(column)
+    return filtered, branch, negative, filters, exclude_returns
 
 
 def _branch(text: str) -> tuple[str | None, str | None]:
@@ -335,9 +431,7 @@ def _comparison(text: str) -> bool:
     return bool(re.search(r"\b(compara|comparar|comparacion|contra|versus|vs)\b", text))
 
 
-def _metric(text: str) -> str | None:
-    has_sin = "sin iva" in text
-    has_con = "con iva" in text
+def _metric(text: str, *, has_sin: bool, has_con: bool) -> str | None:
     kinds: list[str] = []
     if re.search(r"\b(cuantas|cuantos|numero|cantidad)\b", text) and "factur" in text:
         kinds.append("count_docs")
@@ -430,6 +524,9 @@ def _equivalent(
     branch: str | None,
     filters: list[str],
     sql: str,
+    *,
+    branch_negative: bool,
+    exclude_returns: bool,
 ) -> bool:
     """Reject a company-wide sum that dropped a requested dimension."""
     folded = sql.lower()
@@ -446,7 +543,11 @@ def _equivalent(
         return False
     if not comparison and metric != "ranking" and " as valor" not in folded:
         return False
-    if branch and f"documentoscodigo = '{branch.lower()}'" not in folded:
+    if branch:
+        operator = "<>" if branch_negative else "="
+        if f"documentoscodigo {operator} '{branch.lower()}'" not in folded:
+            return False
+    if exclude_returns and "cantidad >= 0" not in folded:
         return False
     return all(item.lower() in folded for item in filters)
 
@@ -459,9 +560,18 @@ def _render(
     comparison: bool,
     rank_n: int | None,
     ascending: bool,
+    *,
+    branch_negative: bool,
+    exclude_returns: bool,
 ) -> str | None:
     ranges = [_window(year, month) for year, month in periods]
-    where = _where(ranges, filters, branch)
+    where = _where(
+        ranges,
+        filters,
+        branch,
+        branch_negative=branch_negative,
+        exclude_returns=exclude_returns,
+    )
     if comparison:
         column = _column(metric)
         if column is None:
@@ -547,12 +657,22 @@ def _window(year: int, month: int) -> tuple[str, str]:
 
 
 def _where(
-    ranges: list[tuple[str, str]], filters: list[str], branch: str | None
+    ranges: list[tuple[str, str]],
+    filters: list[str],
+    branch: str | None,
+    *,
+    branch_negative: bool,
+    exclude_returns: bool,
 ) -> str:
     dates = [f"(Fecha >= '{start}' AND Fecha < '{end}')" for start, end in ranges]
-    parts = [" OR ".join(dates)]
+    # The OR group must be one predicate. Without the outer parentheses,
+    # AND binds only to the second period and the first period is unfiltered.
+    parts = [f"({' OR '.join(dates)})"]
     if branch:
-        parts.append(f"DocumentosCodigo = '{branch}'")
+        operator = "<>" if branch_negative else "="
+        parts.append(f"DocumentosCodigo {operator} '{branch}'")
+    if exclude_returns:
+        parts.append("Cantidad >= 0")
     parts.extend(filters)
     parts.append(f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})")
     return " AND ".join(parts)

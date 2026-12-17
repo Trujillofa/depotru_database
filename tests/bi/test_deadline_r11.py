@@ -29,6 +29,8 @@ def _wait_idle() -> None:
 
 
 def test_repeated_timeouts_do_not_accumulate_workers():
+    _wait_idle()
+
     def slow():
         time.sleep(0.4)
         return {"ok": True}
