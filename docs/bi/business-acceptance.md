@@ -61,7 +61,7 @@ Live commands require `--confirm-live`. Raw rows stay under `BI_ACCEPTANCE_CACHE
 
 - Offline catalog on 2026-12-17: 132 questions, every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
 - CI-safe pytest on 2026-12-17: 2104 passed, 4 skipped, 36 deselected. The four skips remain the pre-existing formatting tests.
-- One isolated failover request on 2026-12-17. The primary cloud call was forced down. One generation ran. Its SQL was not executed. A read-only November total template passed the same gate, matched the independent reference, and printed no amounts: `provider=deterministic match=true calls=1`.
+- One application failover probe on 2026-12-17 calls `ask_nl` with the primary forced down. It does not choose the SQL itself. The supported total, Calle 5 filter, invoice count, and explicit comparison matched independent read-only references. An untaxed comparison and an unsupported question executed no SQL. `local_model=not_invoked`. No amounts were printed.
 - One manager data profile for November 2026, measured on 2026-12-15. Only phase durations were printed. See the operations runbook.
 - The full 100-question live sample was not executed.
 

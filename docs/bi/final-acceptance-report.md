@@ -7,11 +7,13 @@ Pull requests, open for review and not merged:
 - Database: https://github.com/Trujillofa/depotru_database/pull/157 (`feat/bi-harden-platform`)
 - Inbox: https://github.com/Trujillofa/depotru-inbox/pull/146 (`feat/bi-harden-e2e`)
 
-Second-review implementation: database `086126f65e77249f9877c632647c193efe995a9a`, then `d6fbdf097009f3181dc4a3fd5ae05556060c1481` and `310d9ab8a01f43b7bd4ad490bcbb8d5722776353`, including the merge of main `2d4ba5bb67d5cf30a354601f298b2d8a76d42609`. Inbox `3c501dcdf03fb0a0316873cebd1f932b120e78cc` includes the merge of master. Codex had requested changes on database `fad49056128722ed14d7b44e54ec1da5a66bf7a3` and inbox `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`. The item-by-item record is `docs/bi/codex-rereview-corrections.json`.
+Second-review implementation: database `086126f65e77249f9877c632647c193efe995a9a`, then `d6fbdf097009f3181dc4a3fd5ae05556060c1481` and `310d9ab8a01f43b7bd4ad490bcbb8d5722776353`, including the merge of main `2d4ba5bb67d5cf30a354601f298b2d8a76d42609`. Inbox `3c501dcdf03fb0a0316873cebd1f932b120e78cc` includes the merge of master. Codex had requested changes on database `fad49056128722ed14d7b44e54ec1da5a66bf7a3` and inbox `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`.
+
+Third-review implementation, after Codex requested changes on database `c1f18ed557984ae49e824eef93a99b53a75968ef` and inbox `3c501dcdf03fb0a0316873cebd1f932b120e78cc`: database `73439e302c2f095b5ba2e93139530104c71639ef` and inbox `83db686ad3e1feedb7639a2d9fa2716a178dd3cf`. The item-by-item record is `docs/bi/codex-rereview-corrections.json`.
 
 ## Result
 
-The second review's R1–R8 items are implemented in the worktrees. Resume follows the newest attempt. Grouped duplicates cannot pass. Each report copy has its own id. The catalog has 132 questions. One primary-down request matched through a read-only template. Report jobs stay disabled until `BI_JOBS_ENABLED=1`. The authenticated desk was not run.
+The second review's R1–R8 items stay in place. R9–R14 are implemented on top. A provider timeout no longer substitutes one company-wide total. Each report requester gets a new artifact. Timed-out acceptance workers are capped. Resume follows the newest attempt. Grouped duplicates cannot pass. The catalog has 132 questions. Report jobs stay disabled until `BI_JOBS_ENABLED=1`. The authenticated desk was not run.
 
 The authenticated Inbox desk was not run. The full 100-question live sample was not run. One single-shot failover request fell through to the local model, and that SQL was rejected before execution.
 
@@ -30,18 +32,18 @@ The authenticated Inbox desk was not run. The full 100-question live sample was 
 
 | Check | Result |
 |---|---|
-| `pytest tests/ -m "not requires_db and not requires_api"` on 2026-12-17 | 2104 passed, 4 skipped, 36 deselected, 98.55s |
+| `pytest tests/ -m "not requires_db and not requires_api"` on 2026-12-17 after R9–R14 | 2143 passed, 4 skipped, 36 deselected, 89.27s. The earlier run on the reviewed HEAD was 2104 passed, 4 skipped, 36 deselected. |
 | Failover `tests/ai/test_bi_failover.py` | 15 passed, including the deadline cap |
 | Failover hardening | 9 passed |
 | Jobs and health | 7 passed, including two actors and restart expiry |
 | Acceptance adversarial, checkpoint, offline | 6 + 5 + 3 passed |
-| Answer quality, dictionary, BI routes, invoice grain | 4 + 5 + 31 + 7 passed |
+| Answer quality, dictionary, BI routes, invoice grain | Passed inside the 2143-test run, including the exclusion-failure refusal |
 | `bi_acceptance.cli offline` | 132 questions, category minimums met, `live_accuracy` null, `business_accuracy` null |
 | mypy on the touched BI modules, `--follow-imports=skip` | no issues in 12 files |
 | flake8 E9, F63, F7, F82, F841 on the touched modules | 0 |
-| Inbox vitest `bi-proxy`, `bi-answer`, `screen-access`, `bff-bi` | 26 passed |
-| Playwright `e2e/bi-acceptance-offline.spec.ts` | 5 passed, including period-only, fake PDF, and text-only failures |
-| Single-shot failover probe, 2026-12-17 | `probe=complete provider=deterministic sql_executed=true match=true primary=unavailable calls=1`. The local model SQL was not used. One read-only template for the November total was. No amounts were printed. |
+| Inbox vitest BI, BFF, proxy, picker, and screen access | 27 passed |
+| Playwright `e2e/bi-acceptance-offline.spec.ts` | 9 passed. The original five remain, plus PDF extraction, wrong magnitude, and slow generation. |
+| `ask_nl` failover probe, 2026-12-17 | Exit 0. `path=ask_nl fallback=deterministic local_model=not_invoked`. Total, FET branch, invoice count, and explicit pair matched independent read-only references. The untaxed comparison and the unsupported question executed no SQL. Unsafe SQL was rejected. No amounts printed. The script does not call `deterministic_sql`. |
 | Manager data profile, November 2026, measured 2026-12-15 | `total_ms=79478`, largest phase `fetch_ytd_sql=35998` |
 | `banco_datos.Fecha` | `date` |
 

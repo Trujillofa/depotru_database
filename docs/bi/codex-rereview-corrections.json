@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-17",
-  "verdict_addressed": "CHANGES REQUESTED on database fad49056128722ed14d7b44e54ec1da5a66bf7a3 and inbox b89f597f57f31d6dd7a8a8db080f67dda0dfa292",
+  "verdict_addressed": "CHANGES REQUESTED on database c1f18ed557984ae49e824eef93a99b53a75968ef and inbox 3c501dcdf03fb0a0316873cebd1f932b120e78cc. R9-R14 implementation is 73439e302c2f095b5ba2e93139530104c71639ef and 83db686ad3e1feedb7639a2d9fa2716a178dd3cf.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -84,21 +84,93 @@
       "implementation": "ask_nl and the probe try one deterministic read-only total for a named month after the model SQL fails the gate. The template still passes prepare_ask_sql and the exclusion check. Destructive text such as borra todo does not use it.",
       "regression_tests": "tests/ai/test_bi_failover.py::test_unsafe_sql_uses_one_deterministic_template_and_stays_read_only",
       "evidence": "2026-12-17 probe: probe=complete provider=deterministic sql_executed=true match=true primary=unavailable calls=1. Elapsed about 17s. No financial values printed. The local model did not supply the executed SQL.",
-      "remaining_limitations": "The local model is not a reliable SQL generator for this question. Only the closed-month total intent has a template. Other questions still fail closed.",
+      "remaining_limitations": "The morning probe selected the template in the script. R9 replaces that path. The local model was not shown generating the SQL.",
       "commit": "086126f65e77249f9877c632647c193efe995a9a",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
     {
       "id": "R8",
-      "status": "implemented_pending_ci",
+      "status": "implemented",
       "original_defect": "Inbox PR 146 conflicted with master in lib/bi-proxy.ts. Database CodeQL reported unused payload assignments and an unused remember variable.",
       "reproduction": "git merge-tree showed the conflict. Code scanning comments 371-375 named runner.py and test_acceptance_checkpoint.py.",
       "implementation": "Inbox merged origin/master and kept actor headers, BI_INTERNAL, and the 180s timeout for manager and transport. Database merged origin/main at 2d4ba5b. The unused payload assignment and remember variable are gone. hashlib is not used to hash the API key.",
       "regression_tests": "Inbox lib/bi-proxy.test.ts and components/bi-picker.test.tsx, 10 passed. Playwright offline 5 passed. TypeScript check passed.",
-      "evidence": "Conflict markers are gone. Transport remains in the report kind list.",
-      "remaining_limitations": "Exact-HEAD GitHub CI is recorded after the push. The local Next production build needs webpack because the worktree node_modules symlink is outside the Turbopack root.",
+      "evidence": "Conflict markers are gone. Transport remains. On the reviewed database HEAD c1f18ed, workflow_dispatch CI run 50080548193 passed and offline BI acceptance run 50080555407 passed with the live job skipped. Inbox push run 50080282329 and pull_request run 50080301237 passed on 3c501dc. CodeQL did not enqueue on that HEAD.",
+      "remaining_limitations": "The local Next production build needs webpack because the worktree node_modules symlink is outside the Turbopack root.",
       "commit": "3c501dcdf03fb0a0316873cebd1f932b120e78cc",
       "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+    },
+    {
+      "id": "R9",
+      "status": "implemented",
+      "original_defect": "A simulated provider timeout made four different questions return ok with the same company-wide SUM(TotalSinIva).",
+      "reproduction": "ask_nl with generate_sql raising TimeoutError for Calle 5 sales, invoice count, SIKA sales, and a November comparison.",
+      "implementation": "deterministic_sql returns SQL only when the month, year, metric, tax basis, and every filter are explicit. Anything else is a Spanish refusal. Profit and margin use TotalSinIva. Canonical exclusions stay in the SQL.",
+      "regression_tests": "tests/ai/test_ask_fallback_r9.py and tests/ai/test_failover_ask_r13.py, both through ask_nl.",
+      "evidence": "Calle 5 SQL contains DocumentosCodigo = 'FET'. The invoice question is COUNT DISTINCT and not SUM(TotalSinIva). SIKA without marca and the untaxed comparison return ok false and execute nothing. The closed November total still succeeds.",
+      "remaining_limitations": "A question that is not fully recognized is refused. The local model is not used for these answers.",
+      "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R10",
+      "status": "implemented",
+      "original_defect": "A second administrator received the first administrator's artifact id from the shared report cache, and assign_owner then failed.",
+      "reproduction": "Two run_manager_report calls for November 2026 inside the 90 second TTL.",
+      "implementation": "The cache stores report content and the work file, not artifact ids or download URLs. Every response publishes a new artifact. assign_owner false removes the download URL. Each generation uses its own bi_work directory.",
+      "regression_tests": "tests/ai/test_manager_cache_r10.py",
+      "evidence": "Two admins get different artifact ids, both resolve for their owner, and the other owner gets FileNotFoundError. A failed assignment returns no download URL. Concurrent renders keep separate chart bytes. The first artifact bytes stay after a rebuild.",
+      "remaining_limitations": "Background jobs stay off unless BI_JOBS_ENABLED=1. Live processes do not have BI_ACTOR_SECRET set.",
+      "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R11",
+      "status": "implemented",
+      "original_defect": "A timeout returned while the worker thread kept running, with no cap on how many could accumulate.",
+      "reproduction": "Repeated _limit calls with a 0.01 second deadline and a longer sleep.",
+      "implementation": "Acceptance work uses daemon threads, a four-slot semaphore, and a cap of two timed-out workers. Generation, execution, and reference SQL share one monotonic deadline. A late worker cannot replace the timeout receipt.",
+      "regression_tests": "tests/bi/test_deadline_r11.py and tests/bi/test_acceptance_rereview.py::test_blocking_work_does_not_wait_out_a_short_deadline",
+      "evidence": "Six short timeouts leave at most two bi-accept threads. The returned receipt stays a timeout after the worker finishes. BFF HTTP uses the time remaining on the shared deadline.",
+      "remaining_limitations": "Python threads cannot be cancelled. The cap stops new timed-out work; a running query ends when its own driver timeout fires.",
+      "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R12",
+      "status": "implemented",
+      "original_defect": "Generation time started after the response existed, and PDF business text was checked in the raw bytes. A number was accepted because one was present.",
+      "reproduction": "Offline fixtures for a delayed response, a PDF comment, a wrong magnitude, and a slow generation.",
+      "implementation": "The timer starts before Consultar and stops when the response body is read. PDF text comes from stream operators. requireNumber needs an expected metric and magnitude.",
+      "regression_tests": "e2e/bi-acceptance-offline.spec.ts, 9 passed. The original five cases remain.",
+      "evidence": "A 40ms delayed fixture measures generationMs of at least 30. Extracted PDF text must contain the period. A comment that contains the words does not pass. Expected 20 against rows of 10 fails. The live spec still raises ACCEPTANCE_INCOMPLETE without credentials and was not run.",
+      "remaining_limitations": "Authenticated production Playwright was not run. The numerical live check needs INBOX_E2E_EXPECTED_TOTAL or INBOX_E2E_VANNA_REFERENCE as a plain decimal.",
+      "commit": "83db686ad3e1feedb7639a2d9fa2716a178dd3cf",
+      "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+    },
+    {
+      "id": "R13",
+      "status": "verified_one_request",
+      "original_defect": "The failover probe called the router and then chose deterministic_sql itself.",
+      "reproduction": "scripts/ops/bi_failover_live_probe.py on 2026-12-17 morning.",
+      "implementation": "The probe calls ask_nl once per case with a primary that raises TimeoutError. It does not import deterministic_sql. Reference SQL is a separate read-only query.",
+      "regression_tests": "tests/ai/test_failover_ask_r13.py plus the live probe.",
+      "evidence": "2026-12-17 probe exit 0: total match=true provider=deterministic calls=1; branch shape=fet match=true; count sales_sum=false match=true; untaxed compare safe=true single_period_total=false; explicit pair match=true; unsupported safe=true; unsafe rejected=true sql_executed=false. local_model=not_invoked on every line. No amounts printed.",
+      "remaining_limitations": "The local model was not invoked and is not claimed as a SQL generator. Listeners on 8084 and 8000 still run 218ad98.",
+      "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R14",
+      "status": "implemented_pending_ci",
+      "original_defect": "The reviewed HEADs needed a fresh CI-safe run, conflict check, and CodeQL evidence after R9-R13.",
+      "reproduction": "Codex reviewed database c1f18ed and inbox 3c501dc.",
+      "implementation": "CodeQL workflow_dispatch was added so the new database HEAD can be analyzed. Transporte tests stayed in the suite. Docs record the new implementation commits.",
+      "regression_tests": "Full CI-safe pytest, Inbox vitest, offline Playwright, tsc, and next build --webpack.",
+      "evidence": "Local pytest: 2143 passed, 4 skipped, 36 deselected, 89.27s. Inbox vitest 27 passed. Playwright offline 9 passed. Webpack production build succeeded. Exact-HEAD GitHub runs are checked after the push.",
+      "remaining_limitations": "Database pull_request events have not been enqueueing. CodeQL has no schedule that covers this branch until a dispatch or a pull_request event runs. Paid live acceptance was not run.",
+      "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     }
   ]
 }
