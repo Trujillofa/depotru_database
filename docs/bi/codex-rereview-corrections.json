@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-17",
-  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19-R20 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R21 implementation is f1fb920ad94262c1516ec39a0ecf2b51fc84bdce.",
+  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R20 implementation is aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0. R21 implementation is 7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -237,11 +237,11 @@
       "status": "implemented",
       "original_defect": "Allowlisted words such as cada and negativas were ignored, so cada factura and ventas negativas returned a company-wide total.",
       "reproduction": "Ventas sin IVA de cada factura en noviembre 2026 and Ventas sin IVA negativas en noviembre 2026.",
-      "implementation": "Grouping with cada or individuales, sign qualifiers, leftover OR, and repeated filter keywords refuse before SQL. Supported totals and combined AND filters still answer.",
+      "implementation": "Grouping with cada or individuales, sign qualifiers, leftover OR, repeated filter keywords, and sales questions that mention invoices without an invoice metric refuse before SQL. Supported totals and combined AND filters still answer.",
       "regression_tests": "tests/ai/test_qualifier_refusal_r20.py.",
-      "evidence": "cada factura, cada producto, cada cliente, cada vendedor, negativas, positivas, facturas individuales, OR filters, and conflicting brand filters executed no SQL. The company total and the Calle 5 plus marca SIKA question still answered.",
+      "evidence": "cada factura, cada producto, cada cliente, cada vendedor, negativas, positivas, facturas individuales, invoice-qualified sales, OR filters, and conflicting brand filters executed no SQL. The company total and the Calle 5 plus marca SIKA question still answered.",
       "remaining_limitations": "Unsupported grouping is refused rather than expanded into invoice-level rows.",
-      "commit": "74180637d0b7e5da7568ba7987c2b04de44eaaae",
+      "commit": "aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
     {
@@ -249,11 +249,11 @@
       "status": "implemented",
       "original_defect": "The generic alias valor was accepted for TotalSinIva even when the SQL summed TotalMasIva.",
       "reproduction": "sql SELECT SUM(TotalMasIva) AS valor with rows [{valor: 42}] and expected metric TotalSinIva.",
-      "implementation": "Exact columns still win. valor is accepted only when the projected SUM is the expected source column, or trusted metric metadata names that metric. Comments, predicates, wrong aggregates, missing evidence, conflicting aliases, and ambiguous 1.234 fail. JSON dataframes and Colombian currency still parse.",
+      "implementation": "Exact columns still win. valor is accepted only when the projected SUM is the expected source column. Trusted metric metadata can name the metric only when SQL is absent. A present SQL projection cannot be overridden by metadata. Comments, predicates, wrong aggregates, missing evidence, conflicting aliases, and ambiguous 1.234 fail. JSON dataframes and Colombian currency still parse.",
       "regression_tests": "e2e/bi-acceptance-offline.spec.ts.",
-      "evidence": "TotalMasIva AS valor failed. TotalSinIva AS valor passed. AVG, missing evidence, comment-only metric names, and 1.234 failed. $1.234,50 still compared as 1234.50.",
+      "evidence": "TotalMasIva AS valor failed. TotalSinIva AS valor passed. AVG, missing evidence, comment-only metric names, contradictory metadata, an incorrect metric with value 42, and 1.234 failed. $1.234,50 still compared as 1234.50.",
       "remaining_limitations": "Authenticated Playwright was not run.",
-      "commit": "f1fb920ad94262c1516ec39a0ecf2b51fc84bdce",
+      "commit": "7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d",
       "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
     }
   ]
