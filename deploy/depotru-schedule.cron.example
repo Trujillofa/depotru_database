@@ -15,6 +15,11 @@
 # the J3 mart refresh above; the new job reads banco_datos and never writes J3.
 # 30 2 * * * cd /home/yderf/Projects/depotru_database && set -a && . deploy/bff/env.bff && set +a && PYTHONPATH=src .venv/bin/python -m business_analyzer.jobs.cross_sell_affinity --apply >> ~/business_reports/cross_sell_affinity.log 2>&1
 
+ # Monthly real transport cost report — day 2 at 06:30 America/Bogota (after freight workbook).
+ # Prefer systemd: ./scripts/ops/install_transport_cost_timer.sh
+ # CRON_TZ=America/Bogota
+ # 30 6 2 * * cd /home/yderf/Projects/depotru_database && PYTHONPATH=src .venv/bin/python scripts/reports/run_scheduled_transport_cost_report.py >> ~/business_reports/transport_cost/run.log 2>&1
+
 # Monday cash pack — 08:45 America/Bogota (opt-in; draft only, never --send)
 # Prefer systemd: ./scripts/ops/install_monday_cash_pack_timer.sh  (does not enable)
 # CRON_TZ=America/Bogota

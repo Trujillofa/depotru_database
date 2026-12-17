@@ -437,6 +437,12 @@ def bi_job_cancel(
     return {"audience": audience.value, "status": "cancelled"}
 
 
+class BiTransportBody(BaseModel):
+    year: Optional[int] = None
+    month: Optional[int] = None
+    format: str = "html"
+
+
 @router.get("/bi/reports/recommended")
 def bi_recommended_reports(audience: Audience = Depends(require_bi_internal)):
     from business_analyzer.ai import bi_api
@@ -577,6 +583,23 @@ def bi_brand(
         return _enqueue(request, audience, "brand", _run)
     result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
     return {"audience": audience.value, "result": result}
+
+
+@router.post("/bi/reports/transport")
+def bi_transport_cost(
+    body: BiTransportBody,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai import bi_api
+
+    return {
+        "audience": audience.value,
+        "result": bi_api.run_transport_cost_report(
+            year=body.year,
+            month=body.month,
+            fmt=body.format,
+        ),
+    }
 
 
 @router.post("/bi/ask")

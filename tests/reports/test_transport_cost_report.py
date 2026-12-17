@@ -14,12 +14,15 @@ from business_analyzer.core import transport_cost_cli
 from business_analyzer.reports.transport_cost_report import (
     FreightCargueInput,
     TransportCostConfig,
+    TripDayLogEntry,
     export_xlsx,
     infer_trip_days,
     load_freight_cargues,
+    load_trip_day_log,
     parse_toll_date,
     render_html,
     render_markdown,
+    resolve_trip_day_log,
     run_transport_cost_report,
     working_days_in_month,
 )
@@ -304,11 +307,13 @@ def _run(
     fake: _FakeTransportDB,
     *,
     days_per_cargue: float = 1.0,
+    trip_log: str | Path | None = None,
 ) -> dict[str, Any]:
     return run_transport_cost_report(
         xlsx_path,
         db_j3=fake,
         days_per_cargue=days_per_cargue,
+        trip_log=trip_log,
         config=TransportCostConfig(loading_factor=1.5),
     )
 
@@ -451,7 +456,12 @@ def test_cost_uses_toll_days_working_days_and_generic_center(tmp_path: Path):
     assert summary["pct_ventas_neto_flete_real"] == pytest.approx(
         (total - 1_500_000) / 35_000_000 * 100
     )
-    assert summary["days_source_counts"] == {"archivo": 0, "peajes": 2, "defecto": 1}
+    assert summary["days_source_counts"] == {
+        "viajes": 0,
+        "archivo": 0,
+        "peajes": 2,
+        "defecto": 1,
+    }
     # Depreciacion fuera de flota: 2.300.000 / 2 centros de placa / 23 dias.
     dep_day = 2_300_000 / 2 / wd
     assert summary["depreciation_unallocated_month"] == pytest.approx(2_300_000.0)
@@ -476,6 +486,121 @@ def test_cost_uses_toll_days_working_days_and_generic_center(tmp_path: Path):
     for _, params in vehicle_queries:
         assert {11, 22, 99} <= set(params)
     assert any("'CIE'" in sql for sql, _ in vehicle_queries)
+
+
+def test_trip_log_overrides_dias_and_toll_days(tmp_path: Path):
+    xlsx_path, fake = _prepare(tmp_path, include_days=True)
+    trip_log = tmp_path / "trip_log_noviembre_2026.csv"
+    trip_log.write_text(
+        "Cargue,Vehiculo,Fecha,Dias\n" "C01,THS 524,2026-11-04,3\n" "C02,,,2\n",
+        encoding="utf-8",
+    )
+    entries = load_trip_day_log(trip_log)
+    assert [(entry.cargue, entry.dias) for entry in entries] == [
+        ("C01", 3.0),
+        ("C02", 2.0),
+    ]
+    report = _run(xlsx_path, fake, trip_log=trip_log)
+    by_cargue = report["by_cargue"]
+    assert [(row["dias"], row["dias_fuente"]) for row in by_cargue] == [
+        (3.0, "viajes"),
+        (2.0, "viajes"),
+        (1.0, "archivo"),
+    ]
+    assert by_cargue[0]["viaje_peajes"] == "log de viajes"
+    summary = report["summary"]
+    assert summary["days_source_counts"] == {
+        "viajes": 2,
+        "archivo": 1,
+        "peajes": 0,
+        "defecto": 0,
+    }
+    assert summary["total_days"] == pytest.approx(6.0)
+    assert report["meta"]["trip_log"] == str(trip_log)
+    assert report["meta"]["trip_log_rows"] == 2
+    ths = next(p for p in report["by_plate"] if p["vehiculo"] == "THS 524")
+    ths_day = (
+        ths["driver_standard_monthly"]
+        + ths["vehicle_monthly_total"]
+        + ths["generic_monthly"]
+    ) / WORKING_DAYS_NOV_2026
+    assert by_cargue[0]["total_cost_real"] == pytest.approx(3 * ths_day)
+
+
+def test_trip_log_xlsx_loader_and_date_plate_split(tmp_path: Path):
+    trip_log = tmp_path / "trip_log_noviembre_2026.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Viajes"
+    ws.append(["Log de viajes despachos"])
+    ws.append(["Cargue", "Dias"])
+    ws.append(["C03", 2.5])
+    wb.save(trip_log)
+    wb.close()
+    entries = load_trip_day_log(trip_log)
+    assert [(entry.cargue, entry.dias) for entry in entries] == [("C03", 2.5)]
+
+    d = date(2026, 11, 4)
+    cargues = [
+        _cargue("A", d, "THS 524"),
+        _cargue("B", d, "THS 524"),
+        _cargue("C", date(2026, 11, 5), "THS 524"),
+    ]
+    shared = [
+        TripDayLogEntry(
+            row_number=2,
+            fecha=d,
+            vehiculo="THS 524",
+            dias=5.0,
+        )
+    ]
+    assert resolve_trip_day_log(cargues, shared) == {0: 2.5, 1: 2.5}
+
+
+def test_trip_log_fails_closed_on_bad_rows(tmp_path: Path):
+    bad_days = tmp_path / "bad_days.csv"
+    bad_days.write_text("Cargue,Dias\nC01,0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mayor a cero"):
+        load_trip_day_log(bad_days)
+
+    missing_cols = tmp_path / "missing.csv"
+    missing_cols.write_text("Cargue,Fecha\nC01,2026-11-04\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="columna Dias"):
+        load_trip_day_log(missing_cols)
+
+    cargues_dir = tmp_path / "cargues"
+    cargues_dir.mkdir()
+    xlsx_path, _ = _prepare(cargues_dir)
+    cargues = load_freight_cargues(xlsx_path)
+    with pytest.raises(ValueError, match="no existe en Por_Cargue"):
+        resolve_trip_day_log(
+            cargues,
+            [TripDayLogEntry(row_number=2, cargue="C99", dias=1.0)],
+        )
+    with pytest.raises(ValueError, match="no existe cargue"):
+        resolve_trip_day_log(
+            cargues,
+            [
+                TripDayLogEntry(
+                    row_number=2,
+                    fecha=date(2026, 11, 7),
+                    vehiculo="THS 524",
+                    dias=1.0,
+                )
+            ],
+        )
+    with pytest.raises(ValueError, match="no coincide con el cargue"):
+        resolve_trip_day_log(
+            cargues,
+            [
+                TripDayLogEntry(
+                    row_number=2,
+                    cargue="C01",
+                    vehiculo="IBK 845",
+                    dias=1.0,
+                )
+            ],
+        )
 
 
 def test_days_column_overrides_tolls_and_default_days(tmp_path: Path):
@@ -562,10 +687,42 @@ def test_renderers_export_and_cli_smoke(
     assert dry["cargues_count"] == 3
     assert dry["plates"] == ["IBK 845", "THS 524"]
 
+    trip_log = tmp_path / "trip_log.csv"
+    trip_log.write_text("Cargue,Dias\nC01,3\n", encoding="utf-8")
+    assert (
+        transport_cost_cli.main(
+            [
+                "--freight-xlsx",
+                str(xlsx_path),
+                "--trip-log",
+                str(trip_log),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    dry_log = json.loads(capsys.readouterr().out)
+    assert dry_log["trip_log_rows"] == 1
+    assert dry_log["trip_log_cargues_matched"] == 1
+    assert dry_log["trip_log_total_days"] == pytest.approx(3.0)
+
     monkeypatch.setattr(
         "business_analyzer.reports.transport_cost_report.get_database",
         lambda target=None: fake,
     )
-    assert transport_cost_cli.main(["--freight-xlsx", str(xlsx_path), "--json"]) == 0
+    assert (
+        transport_cost_cli.main(
+            [
+                "--freight-xlsx",
+                str(xlsx_path),
+                "--trip-log",
+                str(trip_log),
+                "--json",
+            ]
+        )
+        == 0
+    )
     full = json.loads(capsys.readouterr().out)
     assert full["summary"]["cargues_count"] == 3
+    assert full["by_cargue"][0]["dias_fuente"] == "viajes"
+    assert full["by_cargue"][0]["dias"] == pytest.approx(3.0)
