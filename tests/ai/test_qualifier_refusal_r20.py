@@ -55,6 +55,8 @@ def _ask(monkeypatch, question):
         "Ventas sin IVA de la marca SIKA o del proveedor ACME en noviembre 2026",
         "Ventas sin IVA de la marca SIKA y de la marca PINTUCO en noviembre 2026",
         "Ventas sin IVA del articulo ABC123 o del articulo XYZ999 en noviembre 2026",
+        "Ventas sin IVA solo de facturas en noviembre 2026",
+        "Ventas sin IVA de las facturas en noviembre 2026",
     ],
 )
 def test_unimplemented_qualifiers_execute_no_sql(monkeypatch, question):

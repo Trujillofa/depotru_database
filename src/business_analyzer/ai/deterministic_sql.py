@@ -209,6 +209,8 @@ def deterministic_sql(question: str) -> str | None:
     metric = _metric(text, has_sin=has_sin, has_con=has_con)
     if metric is None or (exclude_returns and metric == "returns"):
         return None
+    if "factur" in text and metric not in {"count_docs", "avg_sin", "avg_con"}:
+        return None
     if comparison and metric not in {"sales_sin", "sales_con", "profit", "returns"}:
         return None
     rank_n = None
