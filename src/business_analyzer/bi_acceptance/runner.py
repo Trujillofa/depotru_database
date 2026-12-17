@@ -142,34 +142,31 @@ def run_question(
                 payload = ask(str(item["question"]))
             except TimeoutError:
                 judgment = {"passed": False, "difference_class": "timeout"}
-                payload = None
             except Exception:
                 judgment = {"passed": False, "difference_class": "failed"}
-                payload = None
             else:
-                kind = (
-                    payload.get("failure_kind") if isinstance(payload, dict) else None
-                )
+                answer: dict[str, Any] | None = payload
+                kind = answer.get("failure_kind") if isinstance(answer, dict) else None
                 if kind == "unexecuted":
                     judgment = {"passed": False, "difference_class": "not_run"}
-                    payload = None
+                    answer = None
                 elif kind == "timeout":
                     judgment = {"passed": False, "difference_class": "timeout"}
-                    payload = None
+                    answer = None
                 elif kind == "auth":
                     judgment = {"passed": False, "difference_class": "auth"}
-                    payload = None
+                    answer = None
                 left = remaining_seconds()
-                if payload is not None and left is not None and left <= 0:
+                if answer is not None and left is not None and left <= 0:
                     judgment = {"passed": False, "difference_class": "timeout"}
-                    payload = None
+                    answer = None
                 rows = None
-                if payload is not None and item.get("execute_reference"):
+                if answer is not None and item.get("execute_reference"):
                     if query is None or not is_read_only_sql(
                         str(item.get("reference_sql"))
                     ):
                         judgment = {"passed": False, "difference_class": "not_run"}
-                        payload = None
+                        answer = None
                     else:
                         try:
                             rows = query(str(item["reference_sql"]))
@@ -178,18 +175,18 @@ def run_question(
                                 "passed": False,
                                 "difference_class": "timeout",
                             }
-                            payload = None
+                            answer = None
                         except Exception:
                             judgment = {
                                 "passed": False,
                                 "difference_class": "reference_failure",
                             }
-                            payload = None
-                if payload is not None:
+                            answer = None
+                if answer is not None:
                     judgment = judge(
                         comparison,
                         rows,
-                        payload,
+                        answer,
                         expect_failure=item.get("expect_failure"),
                         expected_phrases=item.get("expected_phrases"),
                     )

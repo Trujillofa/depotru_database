@@ -225,7 +225,7 @@ def test_concurrent_renders_keep_separate_chart_bytes(tmp_path, monkeypatch):
         try:
             result = mixin._build_manager_report(2026, 11, "html")
             found.append(str(result["path"]))
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     threads = [threading.Thread(target=run) for _ in range(2)]

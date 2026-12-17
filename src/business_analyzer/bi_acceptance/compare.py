@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from decimal import Decimal
 from typing import Any
@@ -24,7 +25,7 @@ def _decimal(value: Any) -> Decimal | None:
     if isinstance(value, int):
         return Decimal(value)
     if isinstance(value, float):
-        if value != value or value in {float("inf"), float("-inf")}:
+        if math.isnan(value) or math.isinf(value):
             return None
         return _finite(Decimal(str(value)))
     if isinstance(value, str):

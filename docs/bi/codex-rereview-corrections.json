@@ -167,8 +167,8 @@
       "reproduction": "Codex reviewed database c1f18ed and inbox 3c501dc.",
       "implementation": "CodeQL workflow_dispatch was added so the new database HEAD can be analyzed. Transporte tests stayed in the suite. Docs record the new implementation commits.",
       "regression_tests": "Full CI-safe pytest, Inbox vitest, offline Playwright, tsc, and next build --webpack.",
-      "evidence": "Local pytest: 2143 passed, 4 skipped, 36 deselected, 89.27s. Inbox vitest 27 passed. Playwright offline 9 passed. Webpack production build succeeded. Exact-HEAD GitHub runs are checked after the push.",
-      "remaining_limitations": "Database pull_request events have not been enqueueing. CodeQL has no schedule that covers this branch until a dispatch or a pull_request event runs. Paid live acceptance was not run.",
+      "evidence": "Local pytest: 2143 passed, 4 skipped, 36 deselected, 89.27s. The CodeQL follow-up re-ran 65 acceptance and fallback tests. Inbox vitest 27 passed. Playwright offline 9 passed. Webpack production build succeeded. CodeQL on 0185e43 reported four new alerts: unused payload assignments in runner.py, a NaN self-comparison in compare.py, and a BaseException catch in the cache test. Those four are removed. Empty-except alert 348 in v1.py is the same finding already open on main.",
+      "remaining_limitations": "Database pull_request events have not been enqueueing, so CI and CodeQL are dispatched on the branch. Pre-existing main alerts, including the transport-report string findings and v1.py alert 348, were not rewritten. Paid live acceptance was not run.",
       "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     }
