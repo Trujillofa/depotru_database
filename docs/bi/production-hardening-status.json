@@ -1,5 +1,6 @@
 {
-  "updated": "2026-12-16T14:00:00Z",
+  "updated": "2026-12-17T15:00:00Z",
+  "rereview": "docs/bi/codex-rereview-corrections.json",
   "base": {
     "database": "218ad98",
     "inbox": "c995dce"

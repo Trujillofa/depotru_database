@@ -1,0 +1,104 @@
+{
+  "updated": "2026-12-17",
+  "verdict_addressed": "CHANGES REQUESTED on database fad49056128722ed14d7b44e54ec1da5a66bf7a3 and inbox b89f597f57f31d6dd7a8a8db080f67dda0dfa292",
+  "merged": false,
+  "deployed": false,
+  "items": [
+    {
+      "id": "R1",
+      "status": "implemented",
+      "original_defect": "A later failed attempt left the earlier success in place, so resume reported PASS and executed zero questions.",
+      "reproduction": "Record a passing receipt, record a failing receipt for the same question and context, then resume. The old code reused the success.",
+      "implementation": "Schema 3 stores append-only history. Resume uses only the newest compatible attempt. A newer failure is pending. Other contexts stay in history. Writes use an exclusive lock and os.replace.",
+      "regression_tests": "tests/bi/test_acceptance_checkpoint.py and tests/bi/test_acceptance_rereview.py::test_successful_resume_reuses_without_a_new_call",
+      "evidence": "Success then failure leaves history[0] passed and latest failed, and pending retries the question. A full success resume makes zero new calls and keeps a populated summary. Empty selection returns exit 2.",
+      "remaining_limitations": "Receipts store sanitized status fields only. They are not a raw evidence archive.",
+      "commit": "086126f65e77249f9877c632647c193efe995a9a",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R2",
+      "status": "implemented",
+      "original_defect": "Grouped comparison built a dict and dropped a duplicate key, so an extra value of 99 still passed against a reference of 1.",
+      "reproduction": "Reference [{clave:A, valor:1}] versus engine rows [{clave:A, valor:99},{clave:A, valor:1}] returned PASS.",
+      "implementation": "Duplicate keys, cardinality, missing columns, nulls, and unexpected numeric columns fail. Ranking compares the returned order. Membership rejects duplicate keys and name columns. Colombian currency is parsed only when the format is explicit. The string 1.234 is rejected as ambiguous.",
+      "regression_tests": "tests/bi/test_acceptance_rereview.py",
+      "evidence": "The duplicate-key case returns difference_class duplicate. $1.234.567,89 and $ 123.456 compare equal to the plain amounts. 1.234 does not pass.",
+      "remaining_limitations": "A one-dot three-digit string without a currency mark is rejected rather than guessed.",
+      "commit": "086126f65e77249f9877c632647c193efe995a9a",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R3",
+      "status": "implemented",
+      "original_defect": "Two owners could be granted the same predictable filename, and a later write replaced the bytes behind an older grant.",
+      "reproduction": "Publish informe.html, grant it, overwrite the source, and the old grant still read the new bytes.",
+      "implementation": "Each finished file is copied under bi_artifacts/{id} with owner, request, type, created, expires, and token. Downloads authorize the id. Cleanup deletes only expired artifact directories. Background jobs stay off unless BI_JOBS_ENABLED=1. Transport uses the same download id.",
+      "regression_tests": "tests/ai/test_bi_artifacts.py, tests/ai/test_bi_jobs_health.py::test_two_users_share_a_service_key_without_sharing_jobs, report endpoint tests",
+      "evidence": "After the source file is overwritten, the first artifact still returns the first bytes. A second user receives 404. The friendly name URL returns 404.",
+      "remaining_limitations": "Live processes do not have BI_ACTOR_SECRET set. Actor downloads fail closed until that secret is configured outside this repo. BI_JOBS_ENABLED is not 1.",
+      "commit": "310d9ab8a01f43b7bd4ad490bcbb8d5722776353",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R4",
+      "status": "implemented",
+      "original_defect": "ThreadPoolExecutor shutdown waited for the worker, so a 300ms sleep returned after about 300ms despite a 10ms deadline. A reference SQL exception aborted the run.",
+      "reproduction": "Call the limiter with a 0.3s sleep and a 0.01s timeout.",
+      "implementation": "The pool shuts down without waiting. HTTP generate and execute share one deadline. Unconfigured surfaces do not run reference SQL. Reference exceptions become reference_failure and the next question continues.",
+      "regression_tests": "tests/bi/test_acceptance_rereview.py::test_blocking_work_does_not_wait_out_a_short_deadline and the reference-isolation tests",
+      "evidence": "The 300ms sleep against a 10ms deadline returns timeout with elapsed time under 0.2s. A raising reference query does not drop the next question.",
+      "remaining_limitations": "A timed-out worker can still finish in the background. It is not joined, and its result is discarded.",
+      "commit": "086126f65e77249f9877c632647c193efe995a9a",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R5",
+      "status": "implemented_offline",
+      "original_defect": "KPI file checks were off, a payload could pass with only a period or only a marker, downloads were decoded from the first 4000 bytes, and standalone Vanna could pass without a number.",
+      "reproduction": "Offline fixtures: period without the business marker, a text body labeled as PDF, and a text answer when a number is required.",
+      "implementation": "Assertions require both the period and the business marker, check HTML, PDF magic, JSON, and Markdown on the full body, and return generation, download, and total times. The live spec requires a file for all six reports, asserts the manager generation is under 180s, and compares a Vanna number only when INBOX_E2E_VANNA_REFERENCE is set. Missing credentials still raise ACCEPTANCE_INCOMPLETE.",
+      "regression_tests": "e2e/bi-acceptance-offline.spec.ts, 5 passed",
+      "evidence": "The three negative fixtures throw ACCEPTANCE_FAILED. The positive HTML fixture passes. The live project was not executed.",
+      "remaining_limitations": "Authenticated desk, invoice download, sales denial, and the numerical Vanna comparison were not run. A compressed PDF whose text is not visible in the raw bytes fails closed.",
+      "commit": "3c501dcdf03fb0a0316873cebd1f932b120e78cc",
+      "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+    },
+    {
+      "id": "R6",
+      "status": "implemented_offline",
+      "original_defect": "The 100-question catalog was concentrated in decimal sums and had one grouped, one ranking, one membership, and one percentage comparison.",
+      "reproduction": "distribution() was exactly the old 14 categories totaling 100.",
+      "implementation": "132 questions. Minimums: sales 12, profitability 12, inventory 12, customer 10, receivables 10, product 10, supplier 8, branch 8, returns 8, invoices 6, refusal 4. Current counts meet them. Unavailable metrics stay missing. Customer membership uses SHA-256 of TercerosID.",
+      "regression_tests": "tests/bi/test_acceptance_offline.py",
+      "evidence": "offline report has no structural errors. live_accuracy and business_accuracy stay null. Comparison counts include grouped 4, ranking 4, member_set 2, percentage 2, pair 5.",
+      "remaining_limitations": "No live numerical accuracy was computed. Structural validation is not business accuracy.",
+      "commit": "086126f65e77249f9877c632647c193efe995a9a",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R7",
+      "status": "verified_one_request",
+      "original_defect": "The 2026-12-16 primary-down probe ended unsafe_sql. Safety rejected the SQL and no business answer was shown.",
+      "reproduction": "Force the primary connection to fail and call GroqFailover.generate once.",
+      "implementation": "ask_nl and the probe try one deterministic read-only total for a named month after the model SQL fails the gate. The template still passes prepare_ask_sql and the exclusion check. Destructive text such as borra todo does not use it.",
+      "regression_tests": "tests/ai/test_bi_failover.py::test_unsafe_sql_uses_one_deterministic_template_and_stays_read_only",
+      "evidence": "2026-12-17 probe: probe=complete provider=deterministic sql_executed=true match=true primary=unavailable calls=1. Elapsed about 17s. No financial values printed. The local model did not supply the executed SQL.",
+      "remaining_limitations": "The local model is not a reliable SQL generator for this question. Only the closed-month total intent has a template. Other questions still fail closed.",
+      "commit": "086126f65e77249f9877c632647c193efe995a9a",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R8",
+      "status": "implemented_pending_ci",
+      "original_defect": "Inbox PR 146 conflicted with master in lib/bi-proxy.ts. Database CodeQL reported unused payload assignments and an unused remember variable.",
+      "reproduction": "git merge-tree showed the conflict. Code scanning comments 371-375 named runner.py and test_acceptance_checkpoint.py.",
+      "implementation": "Inbox merged origin/master and kept actor headers, BI_INTERNAL, and the 180s timeout for manager and transport. Database merged origin/main at 2d4ba5b. The unused payload assignment and remember variable are gone. hashlib is not used to hash the API key.",
+      "regression_tests": "Inbox lib/bi-proxy.test.ts and components/bi-picker.test.tsx, 10 passed. Playwright offline 5 passed. TypeScript check passed.",
+      "evidence": "Conflict markers are gone. Transport remains in the report kind list.",
+      "remaining_limitations": "Exact-HEAD GitHub CI is recorded after the push. The local Next production build needs webpack because the worktree node_modules symlink is outside the Turbopack root.",
+      "commit": "3c501dcdf03fb0a0316873cebd1f932b120e78cc",
+      "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+    }
+  ]
+}

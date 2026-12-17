@@ -1,17 +1,17 @@
 # Final acceptance report
 
-Date: 2026-12-16. This report covers the hardening worktrees, not a production deploy. Nothing in this change set was merged or restarted onto the live listeners.
+Date: 2026-12-17. This report covers the hardening worktrees, not a production deploy. Nothing in this change set was merged or restarted onto the live listeners.
 
 Pull requests, open for review and not merged:
 
 - Database: https://github.com/Trujillofa/depotru_database/pull/157 (`feat/bi-harden-platform`)
 - Inbox: https://github.com/Trujillofa/depotru-inbox/pull/146 (`feat/bi-harden-e2e`)
 
-Review-fix commits: database `a4dec7fe21173ef33205e15133e7d7b6c4764ca0`, inbox `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`. Codex requested changes on database `4136782` and inbox `fcc5bec`.
+Second-review implementation: database `086126f65e77249f9877c632647c193efe995a9a`, then `d6fbdf097009f3181dc4a3fd5ae05556060c1481` and `310d9ab8a01f43b7bd4ad490bcbb8d5722776353`, including the merge of main `2d4ba5bb67d5cf30a354601f298b2d8a76d42609`. Inbox `3c501dcdf03fb0a0316873cebd1f932b120e78cc` includes the merge of master. Codex had requested changes on database `fad49056128722ed14d7b44e54ec1da5a66bf7a3` and inbox `b89f597f57f31d6dd7a8a8db080f67dda0dfa292`. The item-by-item record is `docs/bi/codex-rereview-corrections.json`.
 
 ## Result
 
-The six review blockers are fixed in code and in offline tests. Production `ask_nl` no longer reads the acceptance catalog. Checkpoints resume only compatible successes. Report jobs stay disabled until `BI_JOBS_ENABLED=1`, and ownership is a server-signed actor rather than the shared API key. Acceptance surfaces are named separately. The CI-safe suite is green.
+The second review's R1–R8 items are implemented in the worktrees. Resume follows the newest attempt. Grouped duplicates cannot pass. Each report copy has its own id. The catalog has 132 questions. One primary-down request matched through a read-only template. Report jobs stay disabled until `BI_JOBS_ENABLED=1`. The authenticated desk was not run.
 
 The authenticated Inbox desk was not run. The full 100-question live sample was not run. One single-shot failover request fell through to the local model, and that SQL was rejected before execution.
 
@@ -20,7 +20,7 @@ The authenticated Inbox desk was not run. The full 100-question live sample was 
 | Blocker | Resolution |
 |---|---|
 | P0-01 benchmark contamination | `ask_nl` uses `ai.capability` and the metric dictionary. It does not import `bi_acceptance`. Dictionary comparisons and the internal exclusion probe no longer pass a question. Judgments split supported, unsupported, ambiguous, unavailable, failed, and unexecuted. `live_accuracy` on the offline report is null. |
-| P0-02 checkpoint resume | Receipt identity is surface, question id, dataset fingerprint, code revision, reference version, and reporting cutoff `2026-11-30`. Only a compatible success is skipped. Failures stay. Writes use a temporary file and `os.replace`. A corrupt file is renamed and not trusted. |
+| P0-02 checkpoint resume | History is append-only. Resume follows the newest attempt for the same surface, question, dataset, code revision, reference version, and cutoff. A newer failure is retried. |
 | P0-03 authenticated E2E | `e2e/bi-acceptance-assertions.ts` requires HTTP 200, rejects an error payload, downloads the file when required, and checks period text. An empty invoice is not a success. Missing credentials raise `ACCEPTANCE_INCOMPLETE`. Offline Playwright proves a simulated HTTP 200 error fails those assertions. |
 | P0-04 job ownership | `BI_ACTOR_SECRET` HMAC. Unsigned identity headers are ignored. The API key is not hashed. Status, cancel, result, download, and expiry use the actor. Two users sharing `bikey` cannot read each other's job or file. Background routes return 403 unless `BI_JOBS_ENABLED=1`. |
 | P0-05 surfaces | Adapters are `engine`, `vanna_http`, `bff_http`, and `inbox_http`. `full` prints the surfaces it was asked to exercise. Reference SQL and the failover probe use `execute_readonly_query`. An unconfigured HTTP surface is `unexecuted`. |
@@ -30,18 +30,18 @@ The authenticated Inbox desk was not run. The full 100-question live sample was 
 
 | Check | Result |
 |---|---|
-| `pytest tests/ -m "not requires_db and not requires_api"` | 2077 passed, 4 skipped, 36 deselected, 102.45s |
+| `pytest tests/ -m "not requires_db and not requires_api"` on 2026-12-17 | 2104 passed, 4 skipped, 36 deselected, 98.55s |
 | Failover `tests/ai/test_bi_failover.py` | 15 passed, including the deadline cap |
 | Failover hardening | 9 passed |
 | Jobs and health | 7 passed, including two actors and restart expiry |
 | Acceptance adversarial, checkpoint, offline | 6 + 5 + 3 passed |
 | Answer quality, dictionary, BI routes, invoice grain | 4 + 5 + 31 + 7 passed |
-| `bi_acceptance.cli offline` | ok, 100 questions, 0 errors, `live_accuracy` null |
+| `bi_acceptance.cli offline` | 132 questions, category minimums met, `live_accuracy` null, `business_accuracy` null |
 | mypy on the touched BI modules, `--follow-imports=skip` | no issues in 12 files |
 | flake8 E9, F63, F7, F82, F841 on the touched modules | 0 |
 | Inbox vitest `bi-proxy`, `bi-answer`, `screen-access`, `bff-bi` | 26 passed |
-| Playwright `e2e/bi-acceptance-offline.spec.ts` | 2 passed |
-| Single-shot failover probe, 2026-12-16 | `probe=rejected reason=unsafe_sql sql_executed=false match=false` |
+| Playwright `e2e/bi-acceptance-offline.spec.ts` | 5 passed, including period-only, fake PDF, and text-only failures |
+| Single-shot failover probe, 2026-12-17 | `probe=complete provider=deterministic sql_executed=true match=true primary=unavailable calls=1`. The local model SQL was not used. One read-only template for the November total was. No amounts were printed. |
 | Manager data profile, November 2026, measured 2026-12-15 | `total_ms=79478`, largest phase `fetch_ytd_sql=35998` |
 | `banco_datos.Fecha` | `date` |
 
