@@ -64,8 +64,15 @@ class DocumentExclusionError(ValueError):
 _vanna_lock = threading.Lock()
 _vanna_instance: Any = None
 _vanna_factory: Optional[Callable[[], Any]] = None
-_report_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+_report_cache: Dict[tuple, tuple[float, Dict[str, Any], str]] = {}
 _report_cache_lock = threading.Lock()
+_PRIVATE_PAYLOAD_KEYS = (
+    "artifact_id",
+    "download_url",
+    "path",
+    "token",
+    "storage_dir",
+)
 
 
 def _report_cache_ttl() -> int:
@@ -76,7 +83,13 @@ def _report_cache_ttl() -> int:
         return 0
 
 
-def _report_cache_get(key: tuple) -> Optional[Dict[str, Any]]:
+def clear_report_cache() -> None:
+    """Drop reusable report content. Does not delete artifacts."""
+    with _report_cache_lock:
+        _report_cache.clear()
+
+
+def _report_cache_get(key: tuple) -> Optional[tuple[Dict[str, Any], str]]:
     ttl = _report_cache_ttl()
     if ttl <= 0:
         return None
@@ -85,22 +98,25 @@ def _report_cache_get(key: tuple) -> Optional[Dict[str, Any]]:
         item = _report_cache.get(key)
         if item is None:
             return None
-        stored, payload = item
-        if now - stored > ttl:
+        stored, payload, content_path = item
+        if now - stored > ttl or not Path(content_path).is_file():
             _report_cache.pop(key, None)
             return None
-        hit = dict(payload)
-    hit["cache"] = {"hit": True, "ttl_seconds": ttl}
-    return hit
+        return dict(payload), content_path
 
 
-def _report_cache_put(key: tuple, payload: Dict[str, Any]) -> None:
+def _report_cache_put(key: tuple, payload: Dict[str, Any], content_path: str) -> None:
     if _report_cache_ttl() <= 0:
         return
     if payload.get("status") == "error" or payload.get("type") == "error":
         return
+    safe = {
+        key_name: value
+        for key_name, value in payload.items()
+        if key_name not in _PRIVATE_PAYLOAD_KEYS
+    }
     with _report_cache_lock:
-        _report_cache[key] = (time.monotonic(), dict(payload))
+        _report_cache[key] = (time.monotonic(), safe, content_path)
         if len(_report_cache) > 32:
             oldest = min(_report_cache, key=lambda item: _report_cache[item][0])
             _report_cache.pop(oldest, None)
@@ -148,6 +164,59 @@ def _strip_flask_download(
         out["download_url"] = None
     else:
         out["download_url"] = None
+    return out
+
+
+def _manager_content_payload(result: Dict[str, Any], cache_id: str) -> Dict[str, Any]:
+    """Reusable report fields. Authorization ids are attached per requester."""
+    if result.get("status") != "success":
+        return {
+            "type": "error",
+            "id": cache_id,
+            "error": result.get("message") or "Error generando el informe gerencial.",
+            "ok": False,
+        }
+    from business_analyzer.ai.flask_app import manager_report_status_text
+
+    return {
+        "type": "manager_report",
+        "id": cache_id,
+        "ok": True,
+        "text": result.get("message") or "",
+        "status_text": manager_report_status_text(result),
+        "format": result.get("format"),
+        "year": result.get("year"),
+        "month": result.get("month"),
+        "summary": result.get("summary") or {},
+        "record_count": result.get("record_count", 0),
+        "status": "success",
+    }
+
+
+def _with_fresh_artifact(
+    payload: Dict[str, Any], content_path: str, cache_id: str
+) -> Dict[str, Any]:
+    """Publish a new authorized copy. Never reuse another requester's id."""
+    out = {
+        key: value
+        for key, value in payload.items()
+        if key not in _PRIVATE_PAYLOAD_KEYS and key != "cache"
+    }
+    out["id"] = cache_id
+    source = Path(content_path)
+    if not source.is_file():
+        return out
+    from business_analyzer.ai.bi_artifacts import publish_immutable_report
+
+    published = publish_immutable_report(
+        source,
+        report_type=str(payload.get("type") or "manager_report"),
+        owner=None,
+        request_id=cache_id,
+    )
+    out["artifact_id"] = published["artifact_id"]
+    out["filename"] = published["friendly_name"]
+    out["download_url"] = f"/v1/bi/reports/files/{published['artifact_id']}"
     return out
 
 
@@ -211,8 +280,10 @@ def run_manager_report(
                 from business_analyzer.ai.bi_telemetry import increment
 
                 increment("report_manager_cache_hit")
-                cached["id"] = cache_id
-                return cached
+                base, content_path = cached
+                payload = _with_fresh_artifact(base, content_path, cache_id)
+                payload["cache"] = {"hit": True, "ttl_seconds": _report_cache_ttl()}
+                return payload
 
             result = _Runner()._build_manager_report(
                 int(year),
@@ -227,9 +298,7 @@ def run_manager_report(
                 "message": "Error generando el informe gerencial.",
             }
             cache_key = None
-        payload = _strip_flask_download(
-            manager_report_api_payload(result, cache_id), result
-        )
+        payload = _manager_content_payload(result, cache_id)
         phase = result.get("phase_ms") if isinstance(result, dict) else None
         if isinstance(phase, dict):
             payload["phase_ms"] = phase
@@ -237,8 +306,16 @@ def run_manager_report(
 
             increment("report_manager")
             observe_ms("report_manager_ms", int(phase.get("report_generate") or 0))
-        if cache_key is not None and result.get("status") == "success":
-            _report_cache_put(cache_key, payload)
+        content_path = str(result.get("path") or "") if isinstance(result, dict) else ""
+        if (
+            cache_key is not None
+            and result.get("status") == "success"
+            and content_path
+            and Path(content_path).is_file()
+        ):
+            _report_cache_put(cache_key, payload, content_path)
+        if result.get("status") == "success" and content_path:
+            return _with_fresh_artifact(payload, content_path, cache_id)
         return payload
 
     if question:
@@ -257,9 +334,11 @@ def run_manager_report(
                 "id": cache_id,
                 "error": "La pregunta no corresponde a un informe gerencial.",
             }
-        return _strip_flask_download(
+        payload = _strip_flask_download(
             manager_report_api_payload(result, cache_id), result
         )
+        payload.pop("path", None)
+        return payload
 
     return {
         "type": "error",
@@ -914,7 +993,13 @@ def ask_query_timeout_seconds() -> int:
         value = int(raw)
     except (TypeError, ValueError):
         value = _DEFAULT_ASK_QUERY_TIMEOUT_SEC
-    return max(1, value)
+    value = max(1, value)
+    from business_analyzer.ai.bi_deadline import remaining_seconds
+
+    remaining = remaining_seconds()
+    if remaining is not None and remaining > 0:
+        value = min(value, max(1, int(remaining)))
+    return value
 
 
 def bi_ask_readonly_enforced() -> bool:
@@ -1016,6 +1101,11 @@ def _run_ask_sql(engine: Any, sql: str) -> Any:
     if not is_read_only_sql(sql):
         raise PermissionError("BI ask only allows SELECT/WITH statements.")
 
+    from business_analyzer.ai.bi_deadline import remaining_seconds
+
+    remaining = remaining_seconds()
+    if remaining is not None and remaining <= 0:
+        raise TimeoutError("deadline")
     timeout = ask_query_timeout_seconds()
     db = getattr(engine, "db", None) or getattr(engine, "_db", None)
     if db is None or not hasattr(db, "execute_readonly_query"):
@@ -1154,6 +1244,34 @@ def _deterministic_fallback(
     }
 
 
+def _after_model_failure(
+    question: str,
+    ask_id: str,
+    engine: Any,
+    row_limit: int,
+    failure: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Use a proven template, or a Spanish refusal. Never a guessed total."""
+    fallback = _deterministic_fallback(question, ask_id, engine, row_limit)
+    if fallback is not None:
+        return fallback
+    if failure.get("failure_kind") == "invalid_sql":
+        return failure
+    from business_analyzer.ai.deterministic_sql import clarification
+
+    message = clarification(question)
+    if message:
+        return {
+            "type": "error",
+            "id": ask_id,
+            "error": message,
+            "ok": False,
+            "failure_kind": "ambiguous",
+            "sql": None,
+        }
+    return failure
+
+
 def ask_nl(
     question: str,
     *,
@@ -1223,38 +1341,45 @@ def ask_nl(
         )
 
         kind = classify_exception(exc)
-        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
-        if fallback is not None:
-            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": public_message(kind),
-                "ok": False,
-                "failure_kind": kind,
-            },
+            _after_model_failure(
+                q,
+                ask_id,
+                engine,
+                row_limit,
+                {
+                    "type": "error",
+                    "id": ask_id,
+                    "error": public_message(kind),
+                    "ok": False,
+                    "failure_kind": kind,
+                },
+            ),
         )
 
     if not isinstance(sql, str) or not sql.strip():
-        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
-        if fallback is not None:
-            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": "El motor no devolvió SQL.",
-                "ok": False,
-                "failure_kind": "ai",
-            },
+            _after_model_failure(
+                q,
+                ask_id,
+                engine,
+                row_limit,
+                {
+                    "type": "error",
+                    "id": ask_id,
+                    "error": "El motor no devolvió SQL.",
+                    "ok": False,
+                    "failure_kind": "ai",
+                },
+            ),
         )
 
     looks_like_sql = bool(
         re.search(
-            r"\b(select|with|insert|update|delete|drop|alter|create|truncate|exec|execute)\b",
+            r"\b(select|with|insert|update|delete|drop|alter|create|"
+            r"truncate|exec|execute)\b",
             sql,
             flags=re.IGNORECASE,
         )
@@ -1276,43 +1401,50 @@ def ask_nl(
             },
         )
 
+    # Reject writes before document repair so a destructive statement cannot
+    # be rewritten into a sales total.
+    if not is_read_only_sql(sql):
+        return _finish_ask(
+            q,
+            _after_model_failure(
+                q,
+                ask_id,
+                engine,
+                row_limit,
+                {
+                    "type": "error",
+                    "id": ask_id,
+                    "error": (
+                        "Solo se permiten consultas de lectura (SELECT/WITH). "
+                        "La SQL generada fue rechazada."
+                    ),
+                    "ok": False,
+                    "failure_kind": "invalid_sql",
+                    "sql": None,
+                },
+            ),
+        )
+
     try:
         sql = prepare_ask_sql(sql, engine=engine)
     except DocumentExclusionError as exc:
         logger.warning("bi ask document exclusion rejected: %s", exc)
-        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
-        if fallback is not None:
-            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": str(exc),
-                "ok": False,
-                "failure_kind": "invalid_sql",
-                "sql": sql,
-            },
-        )
-
-    # Mandatory app-level read-only gate (cannot be disabled via env/config).
-    if not is_read_only_sql(sql):
-        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
-        if fallback is not None:
-            return _finish_ask(q, fallback)
-        return _finish_ask(
-            q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": (
-                    "Solo se permiten consultas de lectura (SELECT/WITH). "
-                    "La SQL generada fue rechazada."
-                ),
-                "ok": False,
-                "failure_kind": "invalid_sql",
-                "sql": sql,
-            },
+            _after_model_failure(
+                q,
+                ask_id,
+                engine,
+                row_limit,
+                {
+                    "type": "error",
+                    "id": ask_id,
+                    "error": str(exc),
+                    "ok": False,
+                    "failure_kind": "invalid_sql",
+                    "sql": None,
+                },
+            ),
         )
 
     sql = inject_select_top(sql, row_limit)

@@ -379,8 +379,15 @@ def _remember_files(owner: str | None, result: dict) -> dict:
     if owner and names:
         from business_analyzer.ai.bi_artifacts import assign_owner
 
+        artifact_id = result.get("artifact_id")
+        if isinstance(artifact_id, str) and artifact_id.strip():
+            if not assign_owner(artifact_id, owner):
+                withheld = dict(result)
+                withheld.pop("download_url", None)
+                withheld.pop("artifact_id", None)
+                withheld.pop("filename", None)
+                return withheld
         for name in names:
-            assign_owner(name, owner)
             get_job_runner().store.grant_file(name, owner)
         return result
     result = dict(result)

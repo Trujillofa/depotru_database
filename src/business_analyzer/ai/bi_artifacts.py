@@ -39,6 +39,9 @@ def publish_immutable_report(
     friendly = source.name
     destination = folder / friendly
     shutil.copy2(source, destination)
+    charts = source.parent / "charts"
+    if charts.is_dir():
+        shutil.copytree(charts, folder / "charts")
     stem = source.stem
     for extra in source.parent.glob(f"{stem}*"):
         if not extra.is_file() or extra.resolve() == source.resolve():

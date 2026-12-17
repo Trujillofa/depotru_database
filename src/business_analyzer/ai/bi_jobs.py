@@ -154,10 +154,26 @@ class JobStore:
             )
 
     def complete(self, job_id: str, result: dict[str, Any]) -> None:
+        stored = dict(result)
         with self._lock, self._connect() as conn:
             owner_row = conn.execute(
                 "SELECT owner FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
+            names: list[str] = []
+            if owner_row is not None:
+                owner = str(owner_row["owner"])
+                artifact_id = stored.get("artifact_id")
+                if isinstance(artifact_id, str) and artifact_id:
+                    from business_analyzer.ai.bi_artifacts import assign_owner
+
+                    if not assign_owner(artifact_id, owner):
+                        stored.pop("download_url", None)
+                        stored.pop("artifact_id", None)
+                        stored.pop("filename", None)
+                    else:
+                        names = filenames_in(stored)
+                else:
+                    names = filenames_in(stored)
             conn.execute(
                 """
                 UPDATE jobs
@@ -165,16 +181,10 @@ class JobStore:
                     result_json = ?, error = NULL, updated_at = ?
                 WHERE id = ? AND status != 'cancelled'
                 """,
-                (json.dumps(result, default=str), time.time(), job_id),
+                (json.dumps(stored, default=str), time.time(), job_id),
             )
-            if owner_row is not None:
-                owner = str(owner_row["owner"])
-                _grant_files(conn, owner, filenames_in(result))
-                artifact_id = result.get("artifact_id")
-                if isinstance(artifact_id, str) and artifact_id:
-                    from business_analyzer.ai.bi_artifacts import assign_owner
-
-                    assign_owner(artifact_id, owner)
+            if owner_row is not None and names:
+                _grant_files(conn, str(owner_row["owner"]), names)
 
     def fail(self, job_id: str, message: str) -> None:
         with self._lock, self._connect() as conn:

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, cast
 
 from business_analyzer.ai.bi_api import is_read_only_sql
+from business_analyzer.ai.bi_deadline import overall_deadline, remaining_seconds
 from business_analyzer.bi_acceptance.catalog import questions
 from business_analyzer.bi_acceptance.compare import judge
 from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
@@ -26,6 +28,7 @@ def code_revision() -> str:
     paths = (
         root / "business_analyzer/ai/capability.py",
         root / "business_analyzer/ai/bi_api.py",
+        root / "business_analyzer/ai/deterministic_sql.py",
         root / "business_analyzer/bi_acceptance/compare.py",
         root / "business_analyzer/bi_acceptance/runner.py",
     )
@@ -124,52 +127,72 @@ def run_question(
     started = time.perf_counter()
     comparison = str(item["comparison"])
     judgment: dict[str, Any] = {"passed": False, "difference_class": "failed"}
+    raw_timeout = item.get("timeout_s")
+    if raw_timeout is None:
+        raw_timeout = os.getenv("BI_ACCEPTANCE_QUESTION_TIMEOUT", "60")
+    try:
+        deadline_s = float(raw_timeout)
+    except (TypeError, ValueError):
+        deadline_s = 60.0
     if ask is None:
         judgment = {"passed": False, "difference_class": "not_run"}
     else:
-        try:
-            payload = ask(str(item["question"]))
-        except TimeoutError:
-            judgment = {"passed": False, "difference_class": "timeout"}
-            payload = None
-        except Exception:
-            judgment = {"passed": False, "difference_class": "failed"}
-            payload = None
-        else:
-            kind = payload.get("failure_kind") if isinstance(payload, dict) else None
-            if kind == "unexecuted":
-                judgment = {"passed": False, "difference_class": "not_run"}
-                payload = None
-            elif kind == "timeout":
+        with overall_deadline(deadline_s):
+            try:
+                payload = ask(str(item["question"]))
+            except TimeoutError:
                 judgment = {"passed": False, "difference_class": "timeout"}
                 payload = None
-            elif kind == "auth":
-                judgment = {"passed": False, "difference_class": "auth"}
+            except Exception:
+                judgment = {"passed": False, "difference_class": "failed"}
                 payload = None
-            rows = None
-            if payload is not None and item.get("execute_reference"):
-                if query is None or not is_read_only_sql(
-                    str(item.get("reference_sql"))
-                ):
+            else:
+                kind = (
+                    payload.get("failure_kind") if isinstance(payload, dict) else None
+                )
+                if kind == "unexecuted":
                     judgment = {"passed": False, "difference_class": "not_run"}
                     payload = None
-                else:
-                    try:
-                        rows = query(str(item["reference_sql"]))
-                    except Exception:
-                        judgment = {
-                            "passed": False,
-                            "difference_class": "reference_failure",
-                        }
+                elif kind == "timeout":
+                    judgment = {"passed": False, "difference_class": "timeout"}
+                    payload = None
+                elif kind == "auth":
+                    judgment = {"passed": False, "difference_class": "auth"}
+                    payload = None
+                left = remaining_seconds()
+                if payload is not None and left is not None and left <= 0:
+                    judgment = {"passed": False, "difference_class": "timeout"}
+                    payload = None
+                rows = None
+                if payload is not None and item.get("execute_reference"):
+                    if query is None or not is_read_only_sql(
+                        str(item.get("reference_sql"))
+                    ):
+                        judgment = {"passed": False, "difference_class": "not_run"}
                         payload = None
-            if payload is not None:
-                judgment = judge(
-                    comparison,
-                    rows,
-                    payload,
-                    expect_failure=item.get("expect_failure"),
-                    expected_phrases=item.get("expected_phrases"),
-                )
+                    else:
+                        try:
+                            rows = query(str(item["reference_sql"]))
+                        except TimeoutError:
+                            judgment = {
+                                "passed": False,
+                                "difference_class": "timeout",
+                            }
+                            payload = None
+                        except Exception:
+                            judgment = {
+                                "passed": False,
+                                "difference_class": "reference_failure",
+                            }
+                            payload = None
+                if payload is not None:
+                    judgment = judge(
+                        comparison,
+                        rows,
+                        payload,
+                        expect_failure=item.get("expect_failure"),
+                        expected_phrases=item.get("expected_phrases"),
+                    )
     elapsed = int((time.perf_counter() - started) * 1000)
     result = {
         "id": item["id"],

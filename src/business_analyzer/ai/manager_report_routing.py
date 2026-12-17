@@ -9,7 +9,9 @@ from __future__ import annotations
 import logging
 import re
 import time
+import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from business_analyzer.core.config import Config
@@ -173,8 +175,7 @@ class ManagerReportMixin:
             lines.extend(
                 [
                     "",
-                    f"✓ Informe {fmt.upper()} guardado en:",
-                    f"  {output_path}",
+                    f"✓ Informe {fmt.upper()} listo: {Path(output_path).name}",
                 ]
             )
         lines.append("")
@@ -234,7 +235,6 @@ class ManagerReportMixin:
     ) -> Dict[str, Any]:
         from business_analyzer.analysis.manager_report import ManagerSalesReport
         from business_analyzer.analysis.manager_report.helpers import (
-            branch_slug,
             report_output_basename,
         )
         from business_analyzer.core.database import ConnectionType
@@ -281,19 +281,17 @@ class ManagerReportMixin:
         render_started = time.perf_counter()
         if fmt in ("html", "pdf"):
             output_dir = Config.ensure_output_dir()
-            slug = branch_slug(branch_document_code)
-            chart_subdir = (
-                f"{slug}_{year}_{month:02d}" if slug else f"{year}_{month:02d}"
-            )
-            chart_dir = output_dir / "charts" / chart_subdir
-            chart_dir.mkdir(parents=True, exist_ok=True)
+            work = output_dir / "bi_work" / uuid.uuid4().hex
+            work.mkdir(parents=True, exist_ok=False)
+            chart_dir = work / "charts"
+            chart_dir.mkdir(parents=True, exist_ok=False)
             chart_paths = ReportChartGenerator(
                 data, output_dir=str(chart_dir)
             ).generate_all()
             filename = report_output_basename(
                 year, month, fmt, branch_document_code=branch_document_code
             )
-            target = output_dir / filename
+            target = work / filename
             if fmt == "html":
                 output_path = HTMLReportGenerator(data, chart_paths, ai_data).generate(
                     str(target)
@@ -306,7 +304,9 @@ class ManagerReportMixin:
             import json
 
             output_dir = Config.ensure_output_dir()
-            target = output_dir / report_output_basename(
+            work = output_dir / "bi_work" / uuid.uuid4().hex
+            work.mkdir(parents=True, exist_ok=False)
+            target = work / report_output_basename(
                 year, month, "json", branch_document_code=branch_document_code
             )
             payload = {"report": data, "ai_insights": ai_data}

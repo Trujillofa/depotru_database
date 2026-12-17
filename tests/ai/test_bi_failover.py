@@ -126,6 +126,7 @@ def test_manager_respects_report_provider_defaults(monkeypatch, provider):
         return {"status": "error", "message": "fixture"}
 
     monkeypatch.setattr(ManagerReportMixin, "_build_manager_report", build)
+    bi_api.clear_report_cache()
     bi_api.run_manager_report(year=2025, month=11, provider=provider)
     assert seen == [provider]
 

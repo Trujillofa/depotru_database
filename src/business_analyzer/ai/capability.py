@@ -113,6 +113,8 @@ def _unknown_branch(text: str) -> bool:
         return False
     if "rotacion" in text or "rotación" in text:
         return False
+    if re.search(r"\bbodega\s+[a-z0-9]{2,8}\b", text):
+        return False
     return not any(token in text for token in _KNOWN_BRANCH)
 
 

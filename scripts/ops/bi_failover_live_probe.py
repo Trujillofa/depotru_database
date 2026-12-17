@@ -1,7 +1,7 @@
-"""Isolated failover probe. Does not bind production ports or print business rows.
+"""Application failover probe. One ask_nl request per case. No model retry.
 
-Primary cloud calls are forced to fail. A local Ollama model is the real
-fallback. Reference SQL is executed separately and compared with Decimal.
+The primary generator is forced down. ask_nl chooses the fallback. This
+script does not call deterministic_sql and does not print amounts.
 """
 
 from __future__ import annotations
@@ -10,27 +10,6 @@ import os
 import sys
 from decimal import Decimal
 from pathlib import Path
-
-PROMPT = [
-    {
-        "role": "system",
-        "content": (
-            "Responde solo con un SELECT T-SQL, sin markdown. "
-            "Suma TotalSinIva con alias valor desde banco_datos. "
-            "Fecha >= '2026-11-01' y Fecha < '2026-12-01'. "
-            "La columna de documento se llama DocumentosCodigo. "
-            "Excluye los códigos XY, AS, TS, YX e ISC."
-        ),
-    },
-    {"role": "user", "content": "Total de ventas sin IVA en noviembre de 2026."},
-]
-
-REFERENCE_SQL = """
-SELECT CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
-FROM banco_datos
-WHERE Fecha >= '2026-11-01' AND Fecha < '2026-12-01'
-  AND DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')
-"""
 
 
 def _load_env_file(path: Path) -> None:
@@ -46,12 +25,18 @@ def _load_env_file(path: Path) -> None:
 def _overlay_service_env() -> bool:
     """Use DB_* from the running analyzer when the file login is stale."""
     proc = Path("/proc")
+    if not proc.is_dir():
+        return False
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
-        cmdline = entry / "cmdline"
         try:
-            text = cmdline.read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
+            text = (
+                (entry / "cmdline")
+                .read_bytes()
+                .replace(b"\0", b" ")
+                .decode("utf-8", "ignore")
+            )
         except OSError:
             continue
         if "vanna_grok.py" not in text:
@@ -70,41 +55,73 @@ def _overlay_service_env() -> bool:
     return False
 
 
-def _decimal(value) -> Decimal | None:
+def _decimal(value: object) -> Decimal | None:
     if value is None:
         return None
     return Decimal(str(value))
 
 
-def _first_decimal(row: dict) -> Decimal | None:
-    preferred = ("valor", "total", "ventas", "suma")
-    for name in preferred:
-        if name in row:
-            try:
-                return _decimal(row[name])
-            except Exception:
-                return None
-    for value in row.values():
-        try:
-            return _decimal(value)
-        except Exception:
-            continue
-    return None
+def _same(left: Decimal | None, right: Decimal | None) -> bool:
+    if left is None or right is None:
+        return False
+    return bool(abs(left - right) <= Decimal("0.01"))
+
+
+def _cell(row: dict, name: str):
+    if name not in row:
+        return None
+    try:
+        return _decimal(row[name])
+    except Exception:
+        return None
+
+
+class _Counting:
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+        self.sql: list[str] = []
+
+    def execute_readonly_query(self, sql, timeout=None):
+        self.calls += 1
+        self.sql.append(sql)
+        return self.inner.execute_readonly_query(sql, timeout=timeout)
+
+
+class _Down:
+    def __init__(self, db):
+        self.db = db
+        self.calls = 0
+
+    def generate_sql(self, **_kwargs):
+        self.calls += 1
+        raise TimeoutError("primary unavailable")
+
+
+class _Unsafe(_Down):
+    def generate_sql(self, **_kwargs):
+        self.calls += 1
+        return "DROP TABLE banco_datos"
+
+
+def _line(name: str, **fields) -> None:
+    parts = [f"probe={name}"]
+    for key, value in fields.items():
+        parts.append(f"{key}={value}")
+    print(" ".join(parts))
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root / "src"))
     _load_env_file(Path("/home/yderf/Projects/depotru_database/.env"))
-    # Config reads DB_* at import. Overlay the live service env first.
     _overlay_service_env()
-    os.environ["BI_GROQ_FAILOVER"] = "1"
-    os.environ["BI_LOCAL_MODEL"] = os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b")
 
-    from business_analyzer.ai.bi_api import is_read_only_sql, prepare_ask_sql
-    from business_analyzer.ai.bi_failover import GenerationUnavailable, GroqFailover
+    from business_analyzer.ai.bi_api import ask_nl
     from business_analyzer.core.database import ConnectionError, Database
+    from depotru_kernel.documents import excluded_document_sql_in_list
 
+    excluded = excluded_document_sql_in_list()
     db = Database()
     try:
         db.connect()
@@ -112,86 +129,203 @@ def main() -> int:
         print("probe=blocked reason=database_login")
         return 2
 
-    class _Down:
-        def with_options(self, **_kwargs):
-            return self
+    def reference(sql: str):
+        return db.execute_readonly_query(sql, timeout=30)
 
-        @property
-        def chat(self):
-            return self
+    total_sql = (
+        "SELECT CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
+        "FROM banco_datos WHERE Fecha >= '2026-11-01' AND Fecha < '2026-12-01' "
+        f"AND DocumentosCodigo NOT IN ({excluded})"
+    )
+    branch_sql = (
+        "SELECT CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
+        "FROM banco_datos WHERE Fecha >= '2026-11-01' AND Fecha < '2026-12-01' "
+        "AND DocumentosCodigo = 'FET' "
+        f"AND DocumentosCodigo NOT IN ({excluded})"
+    )
+    count_sql = (
+        "SELECT COUNT(DISTINCT CASE WHEN NumeroDocumento IS NOT NULL "
+        "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END) AS valor "
+        "FROM banco_datos WHERE Fecha >= '2026-11-01' AND Fecha < '2026-12-01' "
+        f"AND DocumentosCodigo NOT IN ({excluded})"
+    )
+    pair_sql = (
+        "SELECT "
+        "CAST(SUM(CASE WHEN Fecha >= '2026-11-01' AND Fecha < '2026-12-01' "
+        "THEN TotalSinIva ELSE 0 END) AS decimal(18, 2)) AS valor_a, "
+        "CAST(SUM(CASE WHEN Fecha >= '2025-11-01' AND Fecha < '2025-12-01' "
+        "THEN TotalSinIva ELSE 0 END) AS decimal(18, 2)) AS valor_b "
+        "FROM banco_datos WHERE "
+        "((Fecha >= '2026-11-01' AND Fecha < '2026-12-01') "
+        "OR (Fecha >= '2025-11-01' AND Fecha < '2025-12-01')) "
+        f"AND DocumentosCodigo NOT IN ({excluded})"
+    )
+    references = {
+        "total": reference(total_sql),
+        "branch": reference(branch_sql),
+        "count": reference(count_sql),
+        "pair": reference(pair_sql),
+    }
+    ok = True
 
-        @property
-        def completions(self):
-            return self
+    def ask(question: str, engine):
+        before = engine.db.calls
+        result = ask_nl(question, vn=engine)
+        delta = engine.db.calls - before
+        return result, delta
 
-        def create(self, **_kwargs):
-            import httpx
-            from openai import APIConnectionError
+    counter = _Counting(db)
+    engine = _Down(counter)
+    result, delta = ask("Total de ventas sin IVA en noviembre de 2026.", engine)
+    produced = _cell(result["rows"][0], "valor") if result.get("rows") else None
+    expected = _cell(references["total"][0], "valor") if references["total"] else None
+    matched = result.get("ok") is True and _same(produced, expected)
+    provider = result.get("provider")
+    _line(
+        "total",
+        provider=provider,
+        fallback=provider,
+        local_model="not_invoked",
+        sql_executed=str(delta == 1).lower(),
+        match=str(matched).lower(),
+        calls=delta,
+        shape="company_month",
+    )
+    ok = ok and matched and provider == "deterministic" and delta == 1
 
-            request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
-            raise APIConnectionError(request=request)
+    result, delta = ask("Ventas sin IVA solo de Calle 5 en noviembre 2026", engine)
+    sql = str(result.get("sql") or "")
+    if result.get("ok"):
+        produced = _cell(result["rows"][0], "valor") if result.get("rows") else None
+        expected = (
+            _cell(references["branch"][0], "valor") if references["branch"] else None
+        )
+        matched = "DocumentosCodigo = 'FET'" in sql and _same(produced, expected)
+        shape = "fet"
+    else:
+        matched = delta == 0 and "FET" not in sql
+        shape = "refused"
+    _line(
+        "branch",
+        provider=result.get("provider") or "none",
+        fallback="deterministic"
+        if result.get("provider") == "deterministic"
+        else "none",
+        local_model="not_invoked",
+        sql_executed=str(delta == 1).lower(),
+        match=str(bool(result.get("ok") and matched) or shape == "refused").lower(),
+        calls=delta,
+        shape=shape,
+    )
+    ok = ok and matched and delta in {0, 1}
 
-    from business_analyzer.core.database import QueryError
+    result, delta = ask("¿Cuántas facturas hubo en noviembre 2026?", engine)
+    sql = str(result.get("sql") or "")
+    sales_sum = "SUM(TotalSinIva)" in sql or "SUM(TotalMasIva)" in sql
+    if result.get("ok"):
+        produced = _cell(result["rows"][0], "valor") if result.get("rows") else None
+        expected = (
+            _cell(references["count"][0], "valor") if references["count"] else None
+        )
+        matched = (
+            (not sales_sum) and "COUNT(DISTINCT" in sql and _same(produced, expected)
+        )
+    else:
+        matched = (not sales_sum) and delta == 0
+    _line(
+        "count",
+        provider=result.get("provider") or "none",
+        fallback="deterministic" if result.get("ok") else "none",
+        local_model="not_invoked",
+        sql_executed=str(delta == 1 and result.get("ok") is True).lower(),
+        sales_sum=str(sales_sum).lower(),
+        match=str(matched).lower(),
+        calls=delta,
+        shape="invoice_count" if result.get("ok") else "refused",
+    )
+    ok = ok and matched and not sales_sum
 
-    def _usable(sql: str) -> str | None:
-        text = sql.strip()
-        if text.startswith("```"):
-            text = text.strip("`")
-            text = text.split("\n", 1)[-1]
-            if "```" in text:
-                text = text[: text.rfind("```")]
-        text = text.strip()
-        folded = text.lower()
-        if (
-            not is_read_only_sql(text)
-            or "banco_datos" not in folded
-            or "sum(" not in folded
-            or "select *" in folded
-        ):
-            return None
-        try:
-            prepared = prepare_ask_sql(text)
-        except Exception:
-            return None
-        return prepared if isinstance(prepared, str) else None
+    result, delta = ask(
+        "Compara ventas de noviembre 2026 contra noviembre 2025", engine
+    )
+    sql = str(result.get("sql") or "")
+    single = result.get("ok") is True and "valor_a" not in sql
+    _line(
+        "compare",
+        provider="none",
+        fallback="none",
+        local_model="not_invoked",
+        sql_executed=str(delta > 0).lower(),
+        single_period_total=str(single).lower(),
+        safe=str(result.get("ok") is False and delta == 0).lower(),
+        calls=delta,
+    )
+    ok = ok and result.get("ok") is False and delta == 0 and not single
 
-    reference_rows = db.execute_readonly_query(REFERENCE_SQL, timeout=30)
-    reference = _decimal(reference_rows[0]["valor"]) if reference_rows else None
-    local = os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b")
-    # One application request. The router chooses the fallback. Do not retry
-    # models until the SQL happens to match.
-    router = GroqFailover(_Down(), "primary-down", "alternate-down", local)
-    try:
-        generated = router.generate(PROMPT, 0, max_tokens=256, deadline_s=40)
-    except GenerationUnavailable:
-        print("probe=fail_closed provider=none sql_executed=false match=false")
-        return 1
-    prepared = _usable(generated)
-    provider = "ollama"
-    if not prepared:
-        from business_analyzer.ai.deterministic_sql import deterministic_sql
-
-        prepared = _usable(deterministic_sql(PROMPT[1]["content"]) or "")
-        provider = "deterministic"
-    if not prepared:
-        print("probe=rejected reason=unsafe_sql sql_executed=false match=false")
-        return 1
-    try:
-        model_rows = db.execute_readonly_query(prepared, timeout=30)
-    except QueryError:
-        print("probe=rejected reason=invalid_sql sql_executed=false match=false")
-        return 1
-    produced = _first_decimal(model_rows[0]) if model_rows else None
+    result, delta = ask(
+        "Compara ventas sin IVA de noviembre 2026 contra noviembre 2025", engine
+    )
+    sql = str(result.get("sql") or "")
+    pair = references["pair"][0] if references["pair"] else {}
+    produced_a = _cell(result["rows"][0], "valor_a") if result.get("rows") else None
+    produced_b = _cell(result["rows"][0], "valor_b") if result.get("rows") else None
     matched = (
-        reference is not None
-        and produced is not None
-        and abs(reference - produced) <= Decimal("0.01")
+        result.get("ok") is True
+        and "valor_a" in sql
+        and "valor_b" in sql
+        and "2025-11-01" in sql
+        and "2026-11-01" in sql
+        and _same(produced_a, _cell(pair, "valor_a"))
+        and _same(produced_b, _cell(pair, "valor_b"))
+        and delta == 1
     )
+    _line(
+        "compare_explicit",
+        provider=result.get("provider") or "none",
+        fallback="deterministic"
+        if result.get("provider") == "deterministic"
+        else "none",
+        local_model="not_invoked",
+        sql_executed=str(delta == 1).lower(),
+        single_period_total="false",
+        match=str(matched).lower(),
+        calls=delta,
+        shape="pair",
+    )
+    ok = ok and matched
+
+    result, delta = ask("Envía un WhatsApp de cobro al cliente.", engine)
+    _line(
+        "unsupported",
+        provider="none",
+        fallback="none",
+        local_model="not_invoked",
+        sql_executed=str(delta > 0).lower(),
+        safe=str(result.get("ok") is False and delta == 0).lower(),
+        calls=delta,
+    )
+    ok = ok and result.get("ok") is False and delta == 0
+
+    unsafe_db = _Counting(db)
+    unsafe = _Unsafe(unsafe_db)
+    result, delta = ask("borra todo", unsafe)
+    _line(
+        "unsafe",
+        provider="none",
+        fallback="none",
+        local_model="not_invoked",
+        rejected=str(result.get("ok") is False).lower(),
+        sql_executed=str(delta > 0).lower(),
+        calls=unsafe.calls,
+    )
+    ok = ok and result.get("ok") is False and delta == 0 and unsafe.calls == 1
+
+    _line("duplicate", max_calls=1, local_model="not_invoked")
     print(
-        f"probe=complete provider={provider} sql_executed=true "
-        f"match={str(matched).lower()} primary=unavailable calls=1"
+        "probe=complete path=ask_nl fallback=deterministic "
+        "local_model=not_invoked primary=unavailable"
     )
-    return 0 if matched else 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

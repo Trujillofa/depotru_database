@@ -2,43 +2,91 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any, Callable
+
+from business_analyzer.ai.bi_deadline import remaining_seconds
 
 SURFACES = ("engine", "vanna_http", "bff_http", "inbox_http")
 AskFn = Callable[[str], dict[str, Any]]
+_MAX_ORPHANS = 2
+_SLOTS = threading.BoundedSemaphore(4)
+_orphan_lock = threading.Lock()
+_orphans = 0
 
 
 def unexecuted(reason: str) -> dict[str, Any]:
     return {"ok": False, "failure_kind": "unexecuted", "error": reason}
 
 
+def _timeout() -> dict[str, Any]:
+    return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
+
+
+def _budget(timeout_s: float) -> float:
+    remaining = remaining_seconds()
+    if remaining is None:
+        return float(timeout_s)
+    return float(min(float(timeout_s), max(0.0, float(remaining))))
+
+
 def _limit(fn: Callable[[], dict[str, Any]], timeout_s: float) -> dict[str, Any]:
-    """Return when the deadline expires. Do not wait for the worker to finish."""
+    """Return at the deadline and keep timed-out workers inside a fixed cap."""
+    global _orphans
+    timeout_s = _budget(timeout_s)
     if timeout_s <= 0:
-        return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bi-accept")
-    future = pool.submit(fn)
-    try:
-        return future.result(timeout=timeout_s)
-    except FuturesTimeout:
-        future.cancel()
-        return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
-    except Exception:
-        return {
-            "ok": False,
-            "failure_kind": "ai",
-            "error": "No se pudo consultar la superficie.",
-        }
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        return _timeout()
+    with _orphan_lock:
+        if _orphans >= _MAX_ORPHANS:
+            return _timeout()
+    if not _SLOTS.acquire(timeout=timeout_s):
+        return _timeout()
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            done.set()
+
+    context = contextvars.copy_context()
+    worker = threading.Thread(
+        target=lambda: context.run(run), name="bi-accept", daemon=True
+    )
+    started = time.monotonic()
+    worker.start()
+    if done.wait(max(0.0, timeout_s - (time.monotonic() - started))):
+        _SLOTS.release()
+        if "error" in box:
+            return {
+                "ok": False,
+                "failure_kind": "ai",
+                "error": "No se pudo consultar la superficie.",
+            }
+        value = box.get("value")
+        return value if isinstance(value, dict) else unexecuted("malformed_surface")
+    with _orphan_lock:
+        _orphans += 1
+
+    def reap() -> None:
+        global _orphans
+        worker.join()
+        with _orphan_lock:
+            _orphans = max(0, _orphans - 1)
+        _SLOTS.release()
+
+    threading.Thread(target=reap, name="bi-accept-reap", daemon=True).start()
+    return _timeout()
 
 
 def _json_request(
@@ -125,12 +173,16 @@ def bff_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
     key = os.getenv("BI_BENCH_API_KEY", "")
     if not base or not key:
         return unexecuted("bff_http_not_configured")
+    deadline = time.monotonic() + _budget(timeout_s)
 
     def _call() -> dict[str, Any]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return _timeout()
         payload = _json_request(
             f"{base}/v1/bi/ask",
             method="POST",
-            timeout_s=timeout_s,
+            timeout_s=left,
             headers={
                 "Content-Type": "application/json",
                 "X-API-Key": key,
@@ -149,12 +201,16 @@ def inbox_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
     cookie = os.getenv("BI_BENCH_INBOX_COOKIE", "")
     if not base or not cookie:
         return unexecuted("inbox_http_not_configured")
+    deadline = time.monotonic() + _budget(timeout_s)
 
     def _call() -> dict[str, Any]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return _timeout()
         payload = _json_request(
             f"{base}/api/bi/ask",
             method="POST",
-            timeout_s=timeout_s,
+            timeout_s=left,
             headers={"Content-Type": "application/json", "Cookie": cookie},
             body={"question": question},
         )
@@ -179,6 +235,11 @@ def ask_for(surface: str) -> AskFn:
 def readonly_query(sql: str, *, timeout_s: int = 30) -> list[dict[str, Any]]:
     from business_analyzer.core.db_factory import get_database
 
+    remaining = remaining_seconds()
+    if remaining is not None and remaining <= 0:
+        raise TimeoutError("deadline")
+    if remaining is not None:
+        timeout_s = max(1, min(int(timeout_s), int(remaining) or 1))
     db = get_database()
     rows = db.execute_readonly_query(sql, timeout=timeout_s)
     return [dict(row) for row in rows]
