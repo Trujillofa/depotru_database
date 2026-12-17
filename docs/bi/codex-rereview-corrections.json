@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-17",
-  "verdict_addressed": "CHANGES REQUESTED on database c1f18ed557984ae49e824eef93a99b53a75968ef and inbox 3c501dcdf03fb0a0316873cebd1f932b120e78cc. R9-R14 implementation is 73439e302c2f095b5ba2e93139530104c71639ef and 83db686ad3e1feedb7639a2d9fa2716a178dd3cf.",
+  "verdict_addressed": "CHANGES REQUESTED on database 595f3bbbbf573eccf66af54701261c4ad88313be and inbox 83db686ad3e1feedb7639a2d9fa2716a178dd3cf. R15-R17 implementation is 0a4f9446d6c5fb0ad09439c0dc1e49ba1d6e3f4f. R18 implementation is 6755c4779eb252f5294cf3e05380242002352e6f.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -162,7 +162,7 @@
     },
     {
       "id": "R14",
-      "status": "implemented_pending_ci",
+      "status": "implemented",
       "original_defect": "The reviewed HEADs needed a fresh CI-safe run, conflict check, and CodeQL evidence after R9-R13.",
       "reproduction": "Codex reviewed database c1f18ed and inbox 3c501dc.",
       "implementation": "CodeQL workflow_dispatch was added so the new database HEAD can be analyzed. Transporte tests stayed in the suite. Docs record the new implementation commits.",
@@ -171,6 +171,54 @@
       "remaining_limitations": "Database pull_request events have not been enqueueing, so CI and CodeQL are dispatched on the branch. Pre-existing main alerts, including the transport-report string findings and v1.py alert 348, were not rewritten. Paid live acceptance was not run.",
       "commit": "73439e302c2f095b5ba2e93139530104c71639ef",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R15",
+      "status": "implemented",
+      "original_defect": "A filtered comparison applied the branch predicate to only the second period because the date OR was not parenthesized.",
+      "reproduction": "Compara ventas sin IVA de Calle 5 en noviembre 2026 contra noviembre 2025. Synthetic fixture: FET and FED in both months. The unparenthesized predicate mixed the branches in the first period.",
+      "implementation": "The date OR is one parenthesized predicate. Branch, brand, supplier, product, warehouse, and canonical exclusions are ANDed after that group, so they apply to every period.",
+      "regression_tests": "tests/ai/test_filtered_comparison_r15.py executes the raw template and the prepared ask_nl SQL on an in-memory fixture.",
+      "evidence": "The unparenthesized fixture mixed both branches into the first period. Raw SQL, prepared SQL, and ask_nl each returned the Calle 5 amount for both periods. Combined filters, other years, other months, and reversed periods matched the same fixture.",
+      "remaining_limitations": "The fixture is in-memory SQLite, not the production MSSQL server. Live listeners were not restarted.",
+      "commit": "0a4f9446d6c5fb0ad09439c0dc1e49ba1d6e3f4f",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R16",
+      "status": "implemented",
+      "original_defect": "Fallback SQL treated sin Calle 5 as a positive branch filter, treated sin devoluciones as a returns total, answered por factura with a company total, and accepted a future month.",
+      "reproduction": "Provider timeout through ask_nl for those four questions.",
+      "implementation": "sin IVA is separated from other negations. A known negative branch or brand becomes an exclusion. sin devoluciones keeps only non-negative quantities. Grouping with por, unknown sin, open months, and future months refuse before SQL. Closed months use America/Bogota.",
+      "regression_tests": "tests/ai/test_fallback_semantics_r16.py through ask_nl with a simulated primary failure.",
+      "evidence": "sin Calle 5, sin Sika Center, sin almacen principal, sin devoluciones, and sin marca SIKA matched the synthetic fixture. The unsupported list executed no SQL. November 2026 still answers after that month is closed.",
+      "remaining_limitations": "excepto and excluyendo stay refusals. A month that is not yet closed in America/Bogota is refused.",
+      "commit": "0a4f9446d6c5fb0ad09439c0dc1e49ba1d6e3f4f",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R17",
+      "status": "implemented",
+      "original_defect": "A 50 ms deadline still passed after a 200 ms reference query, and four simultaneous timeouts left four workers.",
+      "reproduction": "run_question with timeout_s 0.05 and a reference that sleeps 0.2. Four threads entering _limit together.",
+      "implementation": "The reference call is bounded by the shared deadline and a late result cannot pass. The leftover reservation is taken under the lock before the worker starts. Semaphore waiting uses the same deadline.",
+      "regression_tests": "tests/bi/test_deadline_r17.py and tests/bi/test_deadline_r11.py.",
+      "evidence": "The 50 ms case returned timeout in 50 ms and stayed failed after the late query finished. Four simultaneous timeouts left 2 workers, the documented cap. A later call succeeded after those workers finished.",
+      "remaining_limitations": "Python threads cannot be cancelled. A timed-out query ends when its own call returns. The cap stops new leftover work.",
+      "commit": "0a4f9446d6c5fb0ad09439c0dc1e49ba1d6e3f4f",
+      "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
+    },
+    {
+      "id": "R18",
+      "status": "implemented",
+      "original_defect": "The metric name and the number were checked separately, so another column could supply the expected number. Vanna returns df as a JSON string.",
+      "reproduction": "rows [{TotalSinIva: 99, otro: 42}] with expected metric TotalSinIva and expected value 42 passed. df \"[{\\\"valor\\\":42}]\" was not treated as rows.",
+      "implementation": "The expected metric resolves to its column or a documented alias. Only that column is compared. Null, empty strings, extra scalar rows, malformed JSON, and ambiguous aliases fail. Colombian currency is parsed explicitly.",
+      "regression_tests": "e2e/bi-acceptance-offline.spec.ts, 19 passed, including the original 9.",
+      "evidence": "The wrong metric with the expected number failed. The correct metric with the wrong number failed. The JSON-encoded dataframe passed. Null did not equal zero. Extra rows failed. $1.234,50 compared as 1234.50.",
+      "remaining_limitations": "Authenticated Playwright was not run. The live Vanna check still needs a plain-decimal reference supplied out of band.",
+      "commit": "6755c4779eb252f5294cf3e05380242002352e6f",
+      "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
     }
   ]
 }
