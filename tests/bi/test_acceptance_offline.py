@@ -12,8 +12,10 @@ def test_offline_catalog_is_complete():
     assert report["errors"] == []
     assert report["ok"] is True
     assert report["questions"] >= 100
-    assert report["distribution"] == DISTRIBUTION
-    assert sum(DISTRIBUTION.values()) == 100
+    for name, minimum in DISTRIBUTION.items():
+        assert report["distribution"][name] >= minimum
+    assert report["live_accuracy"] is None
+    assert report["business_accuracy"] is None
 
 
 def test_decimal_comparison_does_not_pass_a_mismatch():

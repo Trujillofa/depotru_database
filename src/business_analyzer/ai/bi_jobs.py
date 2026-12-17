@@ -168,7 +168,13 @@ class JobStore:
                 (json.dumps(result, default=str), time.time(), job_id),
             )
             if owner_row is not None:
-                _grant_files(conn, str(owner_row["owner"]), filenames_in(result))
+                owner = str(owner_row["owner"])
+                _grant_files(conn, owner, filenames_in(result))
+                artifact_id = result.get("artifact_id")
+                if isinstance(artifact_id, str) and artifact_id:
+                    from business_analyzer.ai.bi_artifacts import assign_owner
+
+                    assign_owner(artifact_id, owner)
 
     def fail(self, job_id: str, message: str) -> None:
         with self._lock, self._connect() as conn:
@@ -208,7 +214,11 @@ class JobStore:
                 (time.time(), cutoff),
             )
             conn.execute("DELETE FROM file_grants WHERE expires_at < ?", (time.time(),))
-            return cur.rowcount
+            removed = cur.rowcount
+        from business_analyzer.ai.bi_artifacts import cleanup_expired
+
+        cleanup_expired()
+        return removed
 
     def grant_file(self, filename: str, owner: str) -> None:
         ttl = float(os.getenv("BI_JOB_TTL_SECONDS", "3600"))
@@ -229,6 +239,9 @@ class JobStore:
 
 
 def filenames_in(result: dict[str, Any]) -> list[str]:
+    artifact_id = result.get("artifact_id")
+    if isinstance(artifact_id, str) and artifact_id.strip():
+        return [artifact_id.strip()]
     names: list[str] = []
     filename = result.get("filename")
     if isinstance(filename, str) and filename.strip():

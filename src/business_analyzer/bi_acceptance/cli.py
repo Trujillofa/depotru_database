@@ -114,6 +114,12 @@ def _public_summary(summary: dict) -> dict:
             "failed",
             "unexecuted",
             "accuracy_denominator",
+            "correct_supported",
+            "incorrect_supported",
+            "correct_refusals",
+            "supported_numerical_accuracy",
+            "capability_coverage",
+            "business_accuracy",
         )
         if key in summary
     }
@@ -125,6 +131,9 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
         return 2
     if args.limit:
         items = items[: args.limit]
+    if not items:
+        print("no questions selected", file=sys.stderr)
+        return 2
     from business_analyzer.bi_acceptance.checkpoint import Checkpoint
     from business_analyzer.bi_acceptance.surfaces import SURFACES, ask_for
 
@@ -136,17 +145,24 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
             _CACHE / f"{surface}-checkpoint.json", _context(surface)
         )
         pending = checkpoint.pending(items) if resume else list(items)
+        reused = checkpoint.reused_results(items) if resume else []
         ask = ask_for(surface)
 
         def _remember(result: dict, checkpoint: Checkpoint = checkpoint) -> None:
             checkpoint.record(result)
 
-        summary = _acceptance().run_set(
+        fresh = _acceptance().run_set(
             pending,
             query=_query,
             ask=ask,
             surface=surface,
             on_result=_remember,
+        )
+        summary = _acceptance().combine_results(
+            items,
+            fresh.get("results") or [],
+            reused,
+            surface=surface,
         )
         artifact = _CACHE / f"{surface}-latest.json"
         artifact.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +171,7 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
         os.replace(temporary, artifact)
         public = _public_summary(summary)
         public["executed_now"] = len(pending)
-        public["reused_success"] = len(items) - len(pending)
+        public["reused_success"] = len(reused)
         summaries.append(public)
     print(
         json.dumps(
@@ -167,9 +183,14 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
             indent=2,
         )
     )
+    if not summaries or any(item.get("total", 0) == 0 for item in summaries):
+        return 1
     return (
         0
-        if all(item["failed"] == 0 and item["unexecuted"] == 0 for item in summaries)
+        if all(
+            item["failed"] == 0 and item["unexecuted"] == 0 and item["total"] > 0
+            for item in summaries
+        )
         else 1
     )
 

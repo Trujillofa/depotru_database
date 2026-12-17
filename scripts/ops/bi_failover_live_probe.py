@@ -167,6 +167,12 @@ def main() -> int:
         print("probe=fail_closed provider=none sql_executed=false match=false")
         return 1
     prepared = _usable(generated)
+    provider = "ollama"
+    if not prepared:
+        from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+        prepared = _usable(deterministic_sql(PROMPT[1]["content"]) or "")
+        provider = "deterministic"
     if not prepared:
         print("probe=rejected reason=unsafe_sql sql_executed=false match=false")
         return 1
@@ -182,7 +188,7 @@ def main() -> int:
         and abs(reference - produced) <= Decimal("0.01")
     )
     print(
-        "probe=complete provider=ollama sql_executed=true "
+        f"probe=complete provider={provider} sql_executed=true "
         f"match={str(matched).lower()} primary=unavailable calls=1"
     )
     return 0 if matched else 1

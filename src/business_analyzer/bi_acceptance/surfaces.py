@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,18 +21,24 @@ def unexecuted(reason: str) -> dict[str, Any]:
 
 
 def _limit(fn: Callable[[], dict[str, Any]], timeout_s: float) -> dict[str, Any]:
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn)
-        try:
-            return future.result(timeout=timeout_s)
-        except FuturesTimeout:
-            return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
-        except Exception:
-            return {
-                "ok": False,
-                "failure_kind": "ai",
-                "error": "No se pudo consultar la superficie.",
-            }
+    """Return when the deadline expires. Do not wait for the worker to finish."""
+    if timeout_s <= 0:
+        return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bi-accept")
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=timeout_s)
+    except FuturesTimeout:
+        future.cancel()
+        return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
+    except Exception:
+        return {
+            "ok": False,
+            "failure_kind": "ai",
+            "error": "No se pudo consultar la superficie.",
+        }
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _json_request(
@@ -71,13 +78,19 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
     base = os.getenv("BI_BENCH_VANNA_URL", "").rstrip("/")
     if not base:
         return unexecuted("vanna_http_not_configured")
+    deadline = time.monotonic() + timeout_s
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
 
     def _call() -> dict[str, Any]:
+        if _remaining() <= 0:
+            return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
         query = urllib.parse.urlencode({"question": question})
         generated = _json_request(
             f"{base}/api/v0/generate_sql?{query}",
             method="GET",
-            timeout_s=timeout_s,
+            timeout_s=_remaining(),
         )
         if generated.get("failure_kind"):
             return generated
@@ -87,10 +100,12 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         cache_id = generated.get("id")
         if not isinstance(sql, str) or not cache_id:
             return {"ok": False, "failure_kind": "ai"}
+        if _remaining() <= 0:
+            return {"ok": False, "failure_kind": "timeout", "error": "Tiempo agotado."}
         executed = _json_request(
             f"{base}/api/v0/run_sql?id={urllib.parse.quote(str(cache_id))}",
             method="GET",
-            timeout_s=timeout_s,
+            timeout_s=_remaining(),
         )
         if executed.get("type") == "sql_error":
             return {"ok": False, "failure_kind": "invalid_sql", "sql": sql}

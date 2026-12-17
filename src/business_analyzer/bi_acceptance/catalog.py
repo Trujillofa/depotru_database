@@ -8,21 +8,36 @@ from typing import Any
 
 EXCLUSIONS = "DocumentosCodigo NOT IN ('XY', 'AS', 'TS', 'YX', 'ISC')"
 
+# Minimum questions per business area. The catalog may exceed these counts.
 DISTRIBUTION = {
-    "ventas_periodo": 12,
-    "sucursal": 10,
-    "marca": 8,
-    "categoria": 8,
-    "margen": 8,
-    "devoluciones": 6,
-    "exclusiones": 6,
-    "iva": 5,
-    "vendedor": 6,
-    "cartera": 6,
-    "rotacion": 5,
-    "factura_ticket": 8,
-    "comparativo": 6,
-    "ambiguedad_no_soportado": 6,
+    "sales_history": 12,
+    "profitability": 12,
+    "inventory": 12,
+    "customer": 10,
+    "receivables": 10,
+    "product_category": 10,
+    "supplier_brand": 8,
+    "branch_sales": 8,
+    "returns": 8,
+    "invoices": 6,
+    "refusal": 4,
+}
+
+_CATEGORY_OF = {
+    "ventas_periodo": "sales_history",
+    "iva": "sales_history",
+    "comparativo": "sales_history",
+    "margen": "profitability",
+    "rotacion": "inventory",
+    "cartera": "receivables",
+    "categoria": "product_category",
+    "marca": "supplier_brand",
+    "sucursal": "branch_sales",
+    "vendedor": "branch_sales",
+    "devoluciones": "returns",
+    "factura_ticket": "invoices",
+    "ambiguedad_no_soportado": "refusal",
+    "exclusiones": "refusal",
 }
 
 _SURFACES = ["engine", "vanna_http", "bff_http", "inbox_http"]
@@ -88,7 +103,7 @@ WHERE {where}
 
 
 def questions() -> list[dict[str, Any]]:
-    """Return the 100-question benchmark in stable order."""
+    """Return the benchmark in stable order. It has at least 100 questions."""
     items: list[dict[str, Any]] = []
     period = "Fecha >= '2026-11-01' AND Fecha < '2026-12-01'"
     items.extend(
@@ -1044,7 +1059,319 @@ WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
             ),
         ]
     )
-    return items
+    items.extend(_coverage_questions(period))
+    remapped = []
+    for item in items:
+        cloned = dict(item)
+        cloned["category"] = _CATEGORY_OF.get(item["category"], item["category"])
+        remapped.append(cloned)
+    return remapped
+
+
+def _coverage_questions(period: str) -> list[dict[str, Any]]:
+    """Extra reviewed calculations and explicit gaps. No invented formulas."""
+    year = "ano = 2026 AND Fecha < '2026-12-01'"
+    unavailable = (
+        (
+            "inv-valor",
+            "inventory",
+            "¿Cuál es el valor del inventario al 30 de noviembre de 2026?",
+        ),
+        (
+            "inv-rotacion",
+            "inventory",
+            "¿Cuál fue la rotación de inventario en noviembre de 2026?",
+        ),
+        (
+            "inv-cobertura",
+            "inventory",
+            "¿Cuántos días de cobertura tiene el inventario?",
+        ),
+        ("inv-reponer", "inventory", "¿Qué productos hay que reponer hoy?"),
+        (
+            "inv-agotado",
+            "inventory",
+            "¿Qué productos están agotados en el almacén principal?",
+        ),
+        (
+            "inv-seguridad",
+            "inventory",
+            "¿Cuál es el stock de seguridad de noviembre de 2026?",
+        ),
+        (
+            "inv-quiebre",
+            "inventory",
+            "¿Cuántos quiebres de inventario hubo en noviembre de 2026?",
+        ),
+        (
+            "cli-retencion",
+            "customer",
+            "¿Cuál es la tasa de retención de clientes en noviembre de 2026?",
+        ),
+        (
+            "cli-inactivos",
+            "customer",
+            "¿Cuántos clientes quedaron inactivos en noviembre de 2026?",
+        ),
+        (
+            "cli-nuevos",
+            "customer",
+            "¿Cuántos clientes nuevos hubo en noviembre de 2026?",
+        ),
+        (
+            "cli-reactivados",
+            "customer",
+            "¿Cuántos clientes se reactivaron en noviembre de 2026?",
+        ),
+        (
+            "cli-frecuencia-media",
+            "customer",
+            "¿Cada cuántos días compra un cliente en promedio?",
+        ),
+        ("cli-perdidos", "customer", "¿Cuántos clientes se perdieron contra 2025?"),
+        ("cli-cohort", "customer", "¿Cuál es la cohorte de clientes de enero de 2026?"),
+        ("car-aging", "receivables", "¿Cuál es la cartera vencida a más de 90 días?"),
+        ("car-dso", "receivables", "¿Cuál es el DSO de noviembre de 2026?"),
+        ("car-total", "receivables", "¿Cuál es el total de cartera de la empresa?"),
+        (
+            "car-mora",
+            "receivables",
+            "¿Cuál es el porcentaje de mora de noviembre de 2026?",
+        ),
+    )
+    extra = [
+        _q(
+            "ventas-parcial",
+            "sales_history",
+            "¿Cuál fue la venta sin IVA del 1 al 15 de noviembre de 2026?",
+            "decimal_sum",
+            sql=_sum(
+                "TotalSinIva",
+                "Fecha >= '2026-11-01' AND Fecha < '2026-11-16'",
+            ),
+            metric_id="ventas_sin_iva",
+        ),
+        _q(
+            "ventas-tendencia-mes",
+            "sales_history",
+            "Muestra la venta sin IVA de cada mes de 2026 hasta noviembre.",
+            "grouped",
+            sql=f"""
+SELECT CAST(mes AS varchar(2)) AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {year}
+  AND mes IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY mes
+""",
+            metric_id="ventas_sin_iva",
+        ),
+        _q(
+            "margen-ponderado",
+            "profitability",
+            "¿Cuál es el margen bruto ponderado de noviembre de 2026?",
+            "percentage",
+            sql=f"""
+SELECT CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 4)) AS numerador,
+       CAST(SUM(TotalSinIva) AS decimal(18, 4)) AS denominador
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+""",
+            metric_id="margen_bruto",
+        ),
+        _q(
+            "margen-negativo-conteo",
+            "profitability",
+            "¿Cuántos productos tuvieron utilidad bruta negativa en noviembre de 2026?",
+            "integer",
+            sql=f"""
+SELECT COUNT(*) AS valor
+FROM (
+  SELECT ArticulosCodigo
+  FROM banco_datos
+  WHERE {period}
+    AND {EXCLUSIONS}
+  GROUP BY ArticulosCodigo
+  HAVING SUM(TotalSinIva - ValorCosto) < 0
+) negativos
+""",
+            metric_id="utilidad_bruta",
+        ),
+        _q(
+            "margen-peores",
+            "profitability",
+            "¿Cuáles son los tres productos con menor utilidad bruta en noviembre de 2026?",
+            "ranking",
+            sql=f"""
+SELECT TOP 3 ArticulosCodigo AS clave,
+       CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND ArticulosCodigo IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY ArticulosCodigo
+ORDER BY valor ASC, clave ASC
+""",
+            metric_id="utilidad_bruta",
+            notes="Empates se ordenan por código de artículo ascendente.",
+        ),
+        _q(
+            "margen-sucursal",
+            "profitability",
+            "¿Cuál fue la utilidad bruta de cada sucursal en noviembre de 2026?",
+            "grouped",
+            sql=f"""
+SELECT DocumentosCodigo AS clave,
+       CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND DocumentosCodigo IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY DocumentosCodigo
+""",
+            metric_id="utilidad_bruta",
+        ),
+        _q(
+            "prod-top",
+            "product_category",
+            "¿Cuáles son los cinco productos con mayor venta sin IVA en noviembre de 2026?",
+            "ranking",
+            sql=f"""
+SELECT TOP 5 ArticulosCodigo AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND ArticulosCodigo IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY ArticulosCodigo
+ORDER BY valor DESC, clave ASC
+""",
+            metric_id="ventas_sin_iva",
+            notes="Empates se ordenan por código de artículo ascendente.",
+        ),
+        _q(
+            "prod-categoria-utilidad",
+            "product_category",
+            "¿Cuál fue la utilidad bruta de cada categoría en noviembre de 2026?",
+            "grouped",
+            sql=f"""
+SELECT categoria AS clave,
+       CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND categoria IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY categoria
+""",
+            metric_id="utilidad_bruta",
+        ),
+        _q(
+            "prov-top",
+            "supplier_brand",
+            "¿Cuáles son los cinco proveedores con mayor venta sin IVA en noviembre de 2026?",
+            "ranking",
+            sql=f"""
+SELECT TOP 5 proveedor AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND proveedor IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY proveedor
+ORDER BY valor DESC, clave ASC
+""",
+            metric_id="ventas_sin_iva",
+            notes="Empates se ordenan por proveedor ascendente.",
+        ),
+        _q(
+            "cli-conteo",
+            "customer",
+            "¿Cuántos clientes distintos compraron en noviembre de 2026?",
+            "integer",
+            sql=f"""
+SELECT COUNT(DISTINCT TercerosID) AS valor
+FROM banco_datos
+WHERE {period}
+  AND TercerosID IS NOT NULL
+  AND {EXCLUSIONS}
+""",
+            metric_id="clientes",
+        ),
+        _q(
+            "cli-frecuentes",
+            "customer",
+            "¿Cuántos clientes compraron en al menos dos documentos en noviembre de 2026?",
+            "integer",
+            sql=f"""
+SELECT COUNT(*) AS valor
+FROM (
+  SELECT TercerosID
+  FROM banco_datos
+  WHERE {period}
+    AND TercerosID IS NOT NULL
+    AND NumeroDocumento IS NOT NULL
+    AND {EXCLUSIONS}
+  GROUP BY TercerosID
+  HAVING COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) >= 2
+) frecuentes
+""",
+            metric_id="clientes",
+        ),
+        _q(
+            "cli-miembros",
+            "customer",
+            "¿Cuál es el conjunto anonimizado de clientes que compraron en noviembre de 2026?",
+            "member_set",
+            sql=f"""
+SELECT DISTINCT CONVERT(varchar(64), HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave
+FROM banco_datos
+WHERE {period}
+  AND TercerosID IS NOT NULL
+  AND {EXCLUSIONS}
+""",
+            metric_id="clientes",
+            notes="La clave es un hash. No se devuelve el nombre ni el id del cliente.",
+        ),
+        _q(
+            "dev-valor",
+            "returns",
+            "¿Cuál es el valor sin IVA de las cantidades negativas de noviembre de 2026?",
+            "decimal_sum",
+            sql=_sum(
+                "CASE WHEN Cantidad < 0 THEN TotalSinIva ELSE 0 END",
+                period,
+            ),
+            metric_id="devoluciones",
+        ),
+        _q(
+            "dev-lineas",
+            "returns",
+            "¿Cuántas líneas con cantidad negativa hubo en noviembre de 2026?",
+            "integer",
+            sql=f"""
+SELECT COUNT(*) AS valor
+FROM banco_datos
+WHERE {period}
+  AND Cantidad < 0
+  AND {EXCLUSIONS}
+""",
+            metric_id="devoluciones",
+        ),
+    ]
+    for qid, category, question in unavailable:
+        extra.append(
+            _q(
+                qid,
+                category,
+                question,
+                "unavailable",
+                expect_failure="missing",
+                notes="No hay una definición revisada para calcular esta métrica.",
+            )
+        )
+    return extra
 
 
 def distribution() -> dict[str, int]:

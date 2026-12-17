@@ -377,7 +377,10 @@ def _remember_files(owner: str | None, result: dict) -> dict:
 
     names = filenames_in(result)
     if owner and names:
+        from business_analyzer.ai.bi_artifacts import assign_owner
+
         for name in names:
+            assign_owner(name, owner)
             get_job_runner().store.grant_file(name, owner)
         return result
     result = dict(result)
@@ -596,7 +599,6 @@ def bi_report_file(
     audience: Audience = Depends(require_bi_internal),
 ):
     """Serve a generated report only to the actor who created it."""
-    from business_analyzer.ai import bi_api
     from business_analyzer.ai.bi_jobs import get_job_runner
 
     del audience  # gated by require_bi_internal
@@ -604,7 +606,9 @@ def bi_report_file(
     if not get_job_runner().store.file_allowed(filename, owner):
         raise HTTPException(status_code=404, detail="Informe no encontrado")
     try:
-        target = bi_api.resolve_report_file(filename)
+        from business_analyzer.ai.bi_artifacts import resolve_for_owner
+
+        target = resolve_for_owner(filename, owner)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Informe no encontrado")
     except PermissionError:
@@ -621,9 +625,11 @@ def bi_report_file(
     elif lower.endswith(".json"):
         media = "application/json"
 
+    from business_analyzer.ai.bi_artifacts import friendly_name
+
     return FileResponse(
         path=str(target),
         media_type=media,
-        filename=target.name,
+        filename=friendly_name(filename),
         content_disposition_type="inline",
     )

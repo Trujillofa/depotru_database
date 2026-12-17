@@ -64,8 +64,11 @@ def offline_report() -> dict[str, Any]:
     if len(texts) != len(set(texts)):
         errors.append("duplicate questions")
     counts = distribution()
-    if counts != DISTRIBUTION:
-        errors.append("category distribution mismatch")
+    for name, minimum in DISTRIBUTION.items():
+        if counts.get(name, 0) < minimum:
+            errors.append(f"category {name} below minimum")
+    if set(counts) - set(DISTRIBUTION):
+        errors.append("unknown category")
     for item in items:
         sql = item.get("reference_sql")
         if item.get("execute_reference"):
@@ -91,6 +94,7 @@ def offline_report() -> dict[str, Any]:
         "errors": errors[:20],
         "error_count": len(errors),
         "live_accuracy": None,
+        "business_accuracy": None,
     }
 
 
@@ -126,22 +130,38 @@ def run_question(
         try:
             payload = ask(str(item["question"]))
         except TimeoutError:
-            payload = {"ok": False, "failure_kind": "timeout"}
             judgment = {"passed": False, "difference_class": "timeout"}
             payload = None
         except Exception:
             judgment = {"passed": False, "difference_class": "failed"}
             payload = None
         else:
+            kind = payload.get("failure_kind") if isinstance(payload, dict) else None
+            if kind == "unexecuted":
+                judgment = {"passed": False, "difference_class": "not_run"}
+                payload = None
+            elif kind == "timeout":
+                judgment = {"passed": False, "difference_class": "timeout"}
+                payload = None
+            elif kind == "auth":
+                judgment = {"passed": False, "difference_class": "auth"}
+                payload = None
             rows = None
-            if item.get("execute_reference"):
+            if payload is not None and item.get("execute_reference"):
                 if query is None or not is_read_only_sql(
                     str(item.get("reference_sql"))
                 ):
                     judgment = {"passed": False, "difference_class": "not_run"}
                     payload = None
                 else:
-                    rows = query(str(item["reference_sql"]))
+                    try:
+                        rows = query(str(item["reference_sql"]))
+                    except Exception:
+                        judgment = {
+                            "passed": False,
+                            "difference_class": "reference_failure",
+                        }
+                        payload = None
             if payload is not None:
                 judgment = judge(
                     comparison,
@@ -179,18 +199,65 @@ def summarize(results: list[dict[str, Any]], *, surface: str) -> dict[str, Any]:
             outcome = "failed"
         counts[outcome] += 1
     answered = counts["supported"] + counts["failed"]
+    correct_refusals = (
+        counts["unsupported"] + counts["ambiguous"] + counts["unavailable"]
+    )
+    numerical = counts["supported"] + counts["failed"]
+    accuracy = None
+    if numerical:
+        accuracy = counts["supported"] / numerical
+    coverage = None
+    if results:
+        coverage = (len(results) - counts["unexecuted"]) / len(results)
     return {
         "surface": surface,
         "total": len(results),
         "supported": counts["supported"],
+        "correct_supported": counts["supported"],
+        "incorrect_supported": counts["failed"],
         "unsupported": counts["unsupported"],
         "ambiguous": counts["ambiguous"],
         "unavailable": counts["unavailable"],
+        "correct_refusals": correct_refusals,
         "failed": counts["failed"],
         "unexecuted": counts["unexecuted"],
         "accuracy_denominator": answered,
+        "supported_numerical_accuracy": accuracy,
+        "capability_coverage": coverage,
+        "business_accuracy": accuracy,
         "results": results,
     }
+
+
+def combine_results(
+    items: list[dict[str, Any]],
+    fresh: list[dict[str, Any]],
+    reused: list[dict[str, Any]],
+    *,
+    surface: str,
+) -> dict[str, Any]:
+    """Build the full summary from new attempts and reused successes."""
+    by_id = {str(item["id"]): item for item in fresh}
+    for item in reused:
+        by_id.setdefault(str(item["id"]), item)
+    ordered: list[dict[str, Any]] = []
+    for item in items:
+        found = by_id.get(str(item["id"]))
+        if found is None:
+            ordered.append(
+                {
+                    "id": item["id"],
+                    "category": item.get("category"),
+                    "surface": surface,
+                    "passed": False,
+                    "comparison": item.get("comparison"),
+                    "difference_class": "not_run",
+                    "outcome": "unexecuted",
+                }
+            )
+        else:
+            ordered.append(found)
+    return summarize(ordered, surface=surface)
 
 
 def run_set(

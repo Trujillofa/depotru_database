@@ -70,10 +70,24 @@ def _replace_route_view(flask_app, path: str, methods: list[str], view_func) -> 
 
 
 def manager_report_download_path(file_path: Optional[str]) -> Optional[str]:
-    """Map an absolute report path to the Flask download URL."""
+    """Map a finished report to an unguessable artifact URL.
+
+    A path that does not exist yet keeps the friendly name so callers can
+    render a label. A file on disk is copied before the URL is returned.
+    """
     if not file_path:
         return None
-    return f"/reports/{Path(file_path).name}"
+    source = Path(file_path)
+    if not source.is_file():
+        return f"/reports/{source.name}"
+    from business_analyzer.ai.bi_artifacts import publish_immutable_report
+
+    published = publish_immutable_report(
+        source, report_type="report", owner=None, request_id=None
+    )
+    artifact_id = published["artifact_id"]
+    token = published["token"]
+    return f"/reports/{artifact_id}?t={token}"
 
 
 def manager_report_status_text(result: Dict[str, Any]) -> str:
@@ -822,14 +836,23 @@ class SmartVannaFlaskApp(VannaFlaskApp):
 
         @self.flask_app.route("/reports/<path:filename>")
         def serve_manager_report(filename: str):
-            output_dir = Config.ensure_output_dir().resolve()
-            safe_name = Path(filename).name
-            target = (output_dir / safe_name).resolve()
-            if not str(target).startswith(str(output_dir)):
-                return "Forbidden", 403
-            if not target.is_file():
+            from flask import request
+
+            from business_analyzer.ai.bi_artifacts import (
+                friendly_name,
+                resolve_for_token,
+            )
+
+            token = request.args.get("t") or ""
+            try:
+                target = resolve_for_token(Path(filename).name, token)
+            except FileNotFoundError:
                 return "Not found", 404
-            return send_from_directory(output_dir, safe_name)
+            return send_from_directory(
+                target.parent,
+                target.name,
+                download_name=friendly_name(Path(filename).name),
+            )
 
         _replace_route_view(
             self.flask_app, "/api/v0/generate_sql", ["GET"], generate_sql

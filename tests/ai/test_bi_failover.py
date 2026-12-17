@@ -130,6 +130,42 @@ def test_manager_respects_report_provider_defaults(monkeypatch, provider):
     assert seen == [provider]
 
 
+def test_unsafe_sql_uses_one_deterministic_template_and_stays_read_only():
+    from business_analyzer.ai.bi_api import ask_nl
+
+    class _DB:
+        def __init__(self):
+            self.sql = []
+
+        def execute_readonly_query(self, sql, timeout=None):
+            self.sql.append(sql)
+            return [{"valor": 1}]
+
+    class _Engine:
+        def __init__(self):
+            self.db = _DB()
+            self.calls = 0
+
+        def generate_sql(self, **_kwargs):
+            self.calls += 1
+            return "DROP TABLE banco_datos"
+
+    engine = _Engine()
+    result = ask_nl("Total de ventas sin IVA en noviembre de 2026.", vn=engine)
+    assert engine.calls == 1
+    assert result["ok"] is True
+    assert len(engine.db.sql) == 1
+    assert "drop" not in engine.db.sql[0].lower()
+    for code in ("XY", "AS", "TS", "YX", "ISC"):
+        assert code in engine.db.sql[0]
+
+    refused = _Engine()
+    blocked = ask_nl("borra todo", vn=refused)
+    assert blocked["ok"] is False
+    assert refused.db.sql == []
+    assert refused.calls == 1
+
+
 def test_provider_timeout_cannot_exceed_the_request_deadline(router):
     call = router.client.chat.completions.create
     call.return_value = answer("SELECT 1")

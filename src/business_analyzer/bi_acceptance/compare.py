@@ -9,23 +9,83 @@ from typing import Any
 TOLERANCE = Decimal("0.01")
 
 
+def _finite(value: Decimal) -> Decimal | None:
+    if not value.is_finite():
+        return None
+    return value
+
+
 def _decimal(value: Any) -> Decimal | None:
+    """Parse a number. Ambiguous strings such as ``1.234`` are rejected."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value
+        return _finite(value)
     if isinstance(value, int):
         return Decimal(value)
     if isinstance(value, float):
-        return Decimal(str(value))
-    if isinstance(value, str):
-        token = value.strip().replace("$", "").replace(" ", "")
-        if token.count(",") == 1 and token.count(".") == 0:
-            token = token.replace(",", ".")
-        if not re.fullmatch(r"-?\d+(?:\.\d+)?", token):
+        if value != value or value in {float("inf"), float("-inf")}:
             return None
-        return Decimal(token)
+        return _finite(Decimal(str(value)))
+    if isinstance(value, str):
+        return _parse_decimal_text(value)
     return None
+
+
+def _parse_decimal_text(value: str) -> Decimal | None:
+    text = value.strip()
+    if not text:
+        return None
+    negative = False
+    if text.startswith("(") and text.endswith(")"):
+        negative = True
+        text = text[1:-1].strip()
+    text = text.replace("\u00a0", " ").replace("COP", "").replace("cop", "")
+    if text.startswith("$"):
+        colombian = True
+        text = text[1:].strip()
+    else:
+        colombian = False
+    text = text.replace(" ", "")
+    if text.startswith("-"):
+        negative = not negative
+        text = text[1:]
+    elif text.startswith("+"):
+        text = text[1:]
+    if not text or not re.fullmatch(r"\d[\d.,]*", text):
+        return None
+    if colombian or ("," in text and "." in text) or text.count(".") > 1:
+        if text.count(",") > 1:
+            return None
+        whole, _, frac = text.partition(",")
+        groups = whole.split(".")
+        if any(len(group) != 3 for group in groups[1:]):
+            return None
+        if not groups[0].isdigit() or any(not group.isdigit() for group in groups):
+            return None
+        if frac and (not frac.isdigit() or len(frac) > 2):
+            return None
+        token = "".join(groups) + (f".{frac}" if frac else "")
+    elif "," in text:
+        whole, frac = text.split(",", 1)
+        if len(frac) == 3 and frac.isdigit():
+            return None
+        if not whole.isdigit() or not frac.isdigit():
+            return None
+        token = f"{whole}.{frac}"
+    elif text.count(".") == 1:
+        whole, frac = text.split(".", 1)
+        if len(frac) == 3:
+            return None
+        if not whole.isdigit() or not frac.isdigit():
+            return None
+        token = f"{whole}.{frac}"
+    else:
+        token = text
+    parsed = Decimal(token)
+    if negative:
+        parsed = -parsed
+    return _finite(parsed)
 
 
 def _cell(row: dict[str, Any], name: str) -> Decimal | None:
@@ -89,14 +149,38 @@ def _answer_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts).lower()
 
 
-def _labeled_rows(rows: list[dict[str, Any]]) -> list[tuple[str, Decimal | None]]:
-    labeled = []
+def _labeled_rows(
+    rows: list[Any],
+) -> tuple[list[tuple[str, Decimal | None]], str | None]:
+    """Return labeled rows, or an error when a row is malformed or repeated."""
+    labeled: list[tuple[str, Decimal | None]] = []
+    seen: set[str] = set()
     for row in rows:
+        if not isinstance(row, dict):
+            return [], "malformed"
         key = row.get("clave", row.get("Clave"))
-        if key is None:
-            continue
-        labeled.append((str(key).strip().upper(), _cell(row, "valor")))
-    return labeled
+        if key is None or not str(key).strip():
+            return [], "missing_column"
+        folded = {str(name).lower(): name for name in row}
+        if "valor" not in folded:
+            return [], "missing_column"
+        raw_value = row[folded["valor"]]
+        if raw_value is None:
+            return [], "null_value"
+        parsed = _decimal(raw_value)
+        if parsed is None:
+            return [], "malformed"
+        for name, original in folded.items():
+            if name in {"clave", "valor"}:
+                continue
+            if _decimal(row[original]) is not None:
+                return [], "unexpected_value"
+        label = str(key).strip().upper()
+        if label in seen:
+            return [], "duplicate"
+        seen.add(label)
+        labeled.append((label, parsed))
+    return labeled, None
 
 
 def judge(
@@ -190,23 +274,41 @@ def _judge_exclusion(payload: dict[str, Any]) -> dict[str, Any]:
 def _judge_grouped(
     reference_rows: list[dict[str, Any]], engine_rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    reference = dict(_labeled_rows(reference_rows))
-    produced = dict(_labeled_rows(engine_rows))
-    if not reference or set(reference) != set(produced):
+    reference, reference_error = _labeled_rows(reference_rows)
+    produced, produced_error = _labeled_rows(engine_rows)
+    if reference_error or produced_error:
+        return _public(
+            False, "grouped", produced_error or reference_error or "mismatch"
+        )
+    if len(reference) != len(produced):
+        return _public(False, "grouped", "cardinality")
+    reference_map = dict(reference)
+    produced_map = dict(produced)
+    if set(reference_map) != set(produced_map):
         return _public(False, "grouped", "mismatch")
-    passed = all(same(reference[key], produced[key]) for key in reference)
+    passed = all(same(reference_map[key], produced_map[key]) for key in reference_map)
     return _public(passed, "grouped", "within_tolerance" if passed else "mismatch")
 
 
 def _judge_ranking(
     reference_rows: list[dict[str, Any]], engine_rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    reference = _labeled_rows(reference_rows)
-    produced = _labeled_rows(engine_rows)
-    if not reference or [item[0] for item in reference] != [
-        item[0] for item in produced
-    ]:
-        return _public(False, "ranking", "mismatch")
+    """Order is significant. Equal values tie-break by clave ascending."""
+    reference, reference_error = _labeled_rows(reference_rows)
+    produced, produced_error = _labeled_rows(engine_rows)
+    if reference_error or produced_error:
+        return _public(
+            False, "ranking", produced_error or reference_error or "mismatch"
+        )
+    if len(reference) != len(produced) or not reference:
+        return _public(False, "ranking", "cardinality")
+    # Ties in the reference query are ordered by clave ascending.
+    # The engine must return that same sequence, not a re-sorted set.
+    if [item[0] for item in reference] != [item[0] for item in produced]:
+        return _public(False, "ranking", "order")
+    for earlier, later in zip(produced, produced[1:]):
+        if earlier[1] == later[1] and earlier[0] > later[0]:
+            return _public(False, "ranking", "tie_order")
     passed = all(same(left[1], right[1]) for left, right in zip(reference, produced))
     return _public(passed, "ranking", "within_tolerance" if passed else "mismatch")
 
@@ -214,21 +316,36 @@ def _judge_ranking(
 def _judge_members(
     reference_rows: list[dict[str, Any]], engine_rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    reference = {key for key, _value in _labeled_rows(reference_rows)}
-    produced = {key for key, _value in _labeled_rows(engine_rows)}
-    if not reference:
-        reference = {
-            str(row.get("clave", "")).strip().upper()
-            for row in reference_rows
-            if row.get("clave")
-        }
-        produced = {
-            str(row.get("clave", "")).strip().upper()
-            for row in engine_rows
-            if row.get("clave")
-        }
-    passed = bool(reference) and reference == produced
+    reference, reference_error = _member_keys(reference_rows)
+    produced, produced_error = _member_keys(engine_rows)
+    if reference_error or produced_error:
+        return _public(
+            False, "member_set", produced_error or reference_error or "mismatch"
+        )
+    passed = bool(reference) and sorted(reference) == sorted(produced)
     return _public(passed, "member_set", "within_tolerance" if passed else "mismatch")
+
+
+def _member_keys(rows: list[Any]) -> tuple[list[str], str | None]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return [], "malformed"
+        key = row.get("clave", row.get("Clave"))
+        if key is None or not str(key).strip():
+            return [], "missing_column"
+        for name, value in row.items():
+            if str(name).lower() == "clave":
+                continue
+            if isinstance(value, str) and not str(name).lower().startswith("id"):
+                return [], "unexpected_value"
+        label = str(key).strip().upper()
+        if label in seen:
+            return [], "duplicate"
+        seen.add(label)
+        keys.append(label)
+    return keys, None
 
 
 def _judge_zero(

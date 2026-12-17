@@ -125,11 +125,24 @@ def _strip_flask_download(
     """Map Flask ``/reports/...`` URLs to the BFF file route for inbox clients."""
     out = dict(payload)
     path = result.get("path")
-    if path:
+    if path and Path(str(path)).is_file():
+        from business_analyzer.ai.bi_artifacts import publish_immutable_report
+
+        published = publish_immutable_report(
+            Path(str(path)),
+            report_type=str(payload.get("type") or "report"),
+            owner=None,
+            request_id=str(payload.get("id") or ""),
+        )
+        out["artifact_id"] = published["artifact_id"]
+        out["filename"] = published["friendly_name"]
+        out["download_url"] = f"/v1/bi/reports/files/{published['artifact_id']}"
+        out["path"] = str(Path(published["storage_dir"]) / published["friendly_name"])
+    elif path:
         name = Path(str(path)).name
         out["path"] = str(path)
         out["filename"] = name
-        out["download_url"] = f"/v1/bi/reports/files/{name}"
+        out["download_url"] = None
     else:
         out["download_url"] = None
     return out
@@ -941,6 +954,41 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
+def _deterministic_fallback(
+    question: str, ask_id: str, engine: Any, row_limit: int
+) -> Dict[str, Any] | None:
+    """One safe template after a model failure. Never a second model call."""
+    from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+    candidate = deterministic_sql(question)
+    if not candidate or not is_read_only_sql(candidate):
+        return None
+    try:
+        prepared = prepare_ask_sql(candidate, engine=engine)
+    except Exception:  # noqa: BLE001
+        return None
+    if not is_read_only_sql(prepared):
+        return None
+    prepared = inject_select_top(prepared, row_limit)
+    try:
+        frame = _run_ask_sql(engine, prepared)
+    except Exception:  # noqa: BLE001
+        return None
+    columns, rows = _dataframe_to_rows(frame, limit=row_limit)
+    return {
+        "type": "df",
+        "id": ask_id,
+        "ok": True,
+        "sql": prepared,
+        "columns": columns,
+        "rows": rows,
+        "row_count": len(rows),
+        "total_row_count": len(rows),
+        "truncated": False,
+        "provider": "deterministic",
+    }
+
+
 def ask_nl(
     question: str,
     *,
@@ -1010,6 +1058,9 @@ def ask_nl(
         )
 
         kind = classify_exception(exc)
+        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
+        if fallback is not None:
+            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
             {
@@ -1022,6 +1073,9 @@ def ask_nl(
         )
 
     if not isinstance(sql, str) or not sql.strip():
+        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
+        if fallback is not None:
+            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
             {
@@ -1061,6 +1115,9 @@ def ask_nl(
         sql = prepare_ask_sql(sql, engine=engine)
     except DocumentExclusionError as exc:
         logger.warning("bi ask document exclusion rejected: %s", exc)
+        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
+        if fallback is not None:
+            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
             {
@@ -1075,6 +1132,9 @@ def ask_nl(
 
     # Mandatory app-level read-only gate (cannot be disabled via env/config).
     if not is_read_only_sql(sql):
+        fallback = _deterministic_fallback(q, ask_id, engine, row_limit)
+        if fallback is not None:
+            return _finish_ask(q, fallback)
         return _finish_ask(
             q,
             {

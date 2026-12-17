@@ -207,10 +207,18 @@ class TestManagerReportFlaskRoutes:
         client, app, tmp_path, success = report_client
         report_file = tmp_path / "report_2024_05.html"
         report_file.write_text("<html>ok</html>", encoding="utf-8")
+        from business_analyzer.ai.bi_artifacts import publish_immutable_report
 
-        response = client.get("/reports/report_2024_05.html")
+        published = publish_immutable_report(
+            report_file, report_type="manager", owner=None, request_id="test"
+        )
+        response = client.get(
+            f"/reports/{published['artifact_id']}?t={published['token']}"
+        )
         assert response.status_code == 200
         assert b"ok" in response.data
+        predictable = client.get("/reports/report_2024_05.html")
+        assert predictable.status_code == 404
 
     def test_serve_manager_report_rejects_path_traversal(self, report_client):
         client, app, tmp_path, success = report_client

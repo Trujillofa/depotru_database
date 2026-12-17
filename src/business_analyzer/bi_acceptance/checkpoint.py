@@ -1,7 +1,12 @@
-"""Atomic acceptance receipts. Successful evidence is not overwritten."""
+"""Atomic acceptance receipts.
+
+Historical attempts are append-only. Resume follows the latest attempt for
+the same evaluation context, so a newer failure is not hidden by an older pass.
+"""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from dataclasses import dataclass
@@ -19,16 +24,25 @@ class RunContext:
 
 
 def _empty() -> dict[str, Any]:
-    return {"schema": 2, "receipts": {}}
+    return {"schema": 3, "receipts": {}}
 
 
 class Checkpoint:
     def __init__(self, path: Path, context: RunContext) -> None:
         self.path = path
         self.context = context
-        self.document = self._load()
+        self.document = self._load_file()
 
-    def _load(self) -> dict[str, Any]:
+    def _lock_path(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".lock")
+
+    def _exclusive(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self._lock_path().open("a", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return handle
+
+    def _load_file(self) -> dict[str, Any]:
         if not self.path.exists():
             return _empty()
         try:
@@ -39,7 +53,10 @@ class Checkpoint:
             return _empty()
         if not isinstance(data, dict) or not isinstance(data.get("receipts"), dict):
             return _empty()
-        return data
+        receipts: dict[str, Any] = {}
+        for key, slot in data["receipts"].items():
+            receipts[str(key)] = _normalize_slot(slot)
+        return {"schema": 3, "receipts": receipts}
 
     def _key(self, question_id: str) -> str:
         return f"{self.context.surface}|{question_id}"
@@ -54,40 +71,46 @@ class Checkpoint:
         )
 
     def successful(self, question_id: str) -> dict[str, Any] | None:
-        receipt = self.document["receipts"].get(self._key(question_id))
-        if not isinstance(receipt, dict):
+        """Reuse only when the newest attempt for this context succeeded."""
+        for attempt in reversed(self.history(question_id)):
+            if not self._compatible(attempt):
+                continue
+            if attempt.get("status") == "success":
+                return attempt
             return None
-        if receipt.get("status") == "success" and self._compatible(receipt):
-            return receipt
         return None
 
-    def record(self, result: dict[str, Any]) -> None:
-        question_id = str(result["id"])
-        key = self._key(question_id)
-        existing = self.document["receipts"].get(key)
-        if (
-            isinstance(existing, dict)
-            and existing.get("status") == "success"
-            and self._compatible(existing)
-        ):
-            return
-        status = "success" if result.get("passed") is True else "failed"
-        if result.get("difference_class") == "not_run":
-            status = "unexecuted"
-        self.document["receipts"][key] = {
-            "surface": self.context.surface,
-            "question_id": question_id,
-            "status": status,
-            "passed": bool(result.get("passed")),
-            "difference_class": result.get("difference_class"),
-            "dataset_fingerprint": self.context.dataset_fingerprint,
-            "code_revision": self.context.code_revision,
-            "reference_version": self.context.reference_version,
-            "reporting_cutoff": self.context.reporting_cutoff,
-        }
-        self._write()
+    def history(self, question_id: str) -> list[dict[str, Any]]:
+        slot = self.document["receipts"].get(self._key(question_id))
+        if not isinstance(slot, dict):
+            return []
+        history = slot.get("history")
+        if not isinstance(history, list):
+            return []
+        return [dict(item) for item in history if isinstance(item, dict)]
 
-    def _write(self) -> None:
+    def record(self, result: dict[str, Any]) -> None:
+        """Append one attempt. A later failure becomes the latest attempt."""
+        attempt = _attempt(result, self.context)
+        with self._exclusive() as handle:
+            try:
+                self.document = self._load_file()
+                key = self._key(str(result["id"]))
+                slot = self.document["receipts"].get(key)
+                if not isinstance(slot, dict):
+                    slot = {"history": [], "latest": None}
+                history = slot.get("history")
+                if not isinstance(history, list):
+                    history = []
+                history.append(attempt)
+                slot["history"] = history
+                slot["latest"] = dict(attempt)
+                self.document["receipts"][key] = slot
+                self._write_atomic()
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _write_atomic(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         temporary.write_text(
@@ -97,10 +120,72 @@ class Checkpoint:
         os.replace(temporary, self.path)
 
     def pending(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Resume failed and unexecuted questions. Keep successful receipts."""
+        """Retry failed and unexecuted questions. Reuse only the latest success."""
         chosen = []
         for item in items:
             if self.successful(str(item["id"])):
                 continue
             chosen.append(item)
         return chosen
+
+    def reused_results(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        reused = []
+        for item in items:
+            receipt = self.successful(str(item["id"]))
+            if receipt is None:
+                continue
+            reused.append(_result_from_receipt(receipt, item))
+        return reused
+
+
+def _status_of(result: dict[str, Any]) -> str:
+    if result.get("difference_class") == "not_run":
+        return "unexecuted"
+    if result.get("passed") is True:
+        return "success"
+    return "failed"
+
+
+def _attempt(result: dict[str, Any], context: RunContext) -> dict[str, Any]:
+    """Sanitized diagnostics. Raw rows and amounts are not stored."""
+    failure = result.get("failure_kind")
+    return {
+        "surface": context.surface,
+        "question_id": str(result["id"]),
+        "status": _status_of(result),
+        "passed": bool(result.get("passed")),
+        "difference_class": result.get("difference_class"),
+        "outcome": result.get("outcome"),
+        "comparison": result.get("comparison"),
+        "category": result.get("category"),
+        "failure_kind": failure if isinstance(failure, str) else None,
+        "dataset_fingerprint": context.dataset_fingerprint,
+        "code_revision": context.code_revision,
+        "reference_version": context.reference_version,
+        "reporting_cutoff": context.reporting_cutoff,
+    }
+
+
+def _result_from_receipt(
+    receipt: dict[str, Any], item: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "id": item["id"],
+        "category": item.get("category") or receipt.get("category"),
+        "surface": receipt.get("surface"),
+        "passed": bool(receipt.get("passed")),
+        "comparison": item.get("comparison") or receipt.get("comparison"),
+        "difference_class": receipt.get("difference_class"),
+        "outcome": receipt.get("outcome")
+        or ("supported" if receipt.get("passed") else "failed"),
+        "reused": True,
+    }
+
+
+def _normalize_slot(slot: Any) -> dict[str, Any]:
+    if isinstance(slot, dict) and isinstance(slot.get("history"), list):
+        return slot
+    if isinstance(slot, dict) and "status" in slot:
+        attempt = dict(slot)
+        return {"history": [attempt], "latest": attempt}
+    return {"history": [], "latest": None}

@@ -187,13 +187,19 @@ def test_two_users_share_a_service_key_without_sharing_jobs(monkeypatch, tmp_pat
     from business_analyzer.ai import bi_api
 
     report = tmp_path / "informe.html"
-    report.write_text("<html>ok</html>", encoding="utf-8")
+    report.write_text("<html>primero</html>", encoding="utf-8")
 
     def _report(**_kwargs):
+        from business_analyzer.ai.bi_artifacts import publish_immutable_report
+
+        published = publish_immutable_report(
+            report, report_type="manager", owner=None, request_id="job"
+        )
         return {
             "status": "success",
-            "filename": report.name,
-            "download_url": f"/v1/bi/reports/files/{report.name}",
+            "artifact_id": published["artifact_id"],
+            "filename": published["friendly_name"],
+            "download_url": f"/v1/bi/reports/files/{published['artifact_id']}",
         }
 
     monkeypatch.setattr(bi_api, "run_manager_report", _report)
@@ -212,13 +218,21 @@ def test_two_users_share_a_service_key_without_sharing_jobs(monkeypatch, tmp_pat
     assert polled.status_code == 200
     other = client.get(f"/v1/bi/jobs/{job_id}", headers=_actor("user-b"))
     assert other.status_code == 404
+    artifact_id = polled.json()["job"]["result"]["artifact_id"]
     download = client.get(
-        f"/v1/bi/reports/files/{report.name}", headers=_actor("user-a")
+        f"/v1/bi/reports/files/{artifact_id}", headers=_actor("user-a")
     )
     assert download.status_code == 200
-    assert download.content
-    stolen = client.get(f"/v1/bi/reports/files/{report.name}", headers=_actor("user-b"))
+    assert download.content == b"<html>primero</html>"
+    report.write_text("<html>despues</html>", encoding="utf-8")
+    again = client.get(f"/v1/bi/reports/files/{artifact_id}", headers=_actor("user-a"))
+    assert again.content == b"<html>primero</html>"
+    stolen = client.get(f"/v1/bi/reports/files/{artifact_id}", headers=_actor("user-b"))
     assert stolen.status_code == 404
+    predictable = client.get(
+        f"/v1/bi/reports/files/{report.name}", headers=_actor("user-a")
+    )
+    assert predictable.status_code == 404
     cancelled = client.delete(f"/v1/bi/jobs/{job_id}", headers=_actor("user-b"))
     assert cancelled.status_code == 404
 

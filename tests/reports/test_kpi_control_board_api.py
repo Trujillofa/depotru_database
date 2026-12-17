@@ -112,7 +112,11 @@ class TestKpiBoardFlaskRoute:
         payload = response.get_json()
         assert payload["type"] == "kpi_board"
         assert payload["iso_week"] == 27
-        assert payload["download_url"] == "/reports/KPI_CONTROL_BOARD_2026_W27.md"
+        url = payload["download_url"]
+        assert url.startswith("/reports/") and "?t=" in url
+        assert "KPI_CONTROL_BOARD" not in url.split("?", 1)[0]
+        assert client.get(url).status_code == 200
+        assert client.get("/reports/KPI_CONTROL_BOARD_2026_W27.md").status_code == 404
 
     def test_generate_kpi_board_requires_period(self, kpi_client):
         client, _ = kpi_client

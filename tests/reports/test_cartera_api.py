@@ -277,7 +277,11 @@ class TestCarteraFlaskRoute:
         payload = response.get_json()
         assert payload["type"] == "cartera"
         assert payload["as_of_date"] == "2026-07-28"
-        assert payload["download_url"] == "/reports/CARTERA_AGING_2026-07-28.html"
+        url = payload["download_url"]
+        assert url.startswith("/reports/") and "?t=" in url
+        assert "CARTERA_AGING" not in url.split("?", 1)[0]
+        assert client.get(url).status_code == 200
+        assert client.get("/reports/CARTERA_AGING_2026-07-28.html").status_code == 404
 
     def test_generate_cartera_requires_date(self, cartera_client):
         client, _ = cartera_client
