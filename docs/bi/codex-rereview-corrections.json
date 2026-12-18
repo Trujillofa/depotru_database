@@ -1,6 +1,6 @@
 {
-  "updated": "2026-12-17",
-  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R20 implementation is aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0. R21 implementation is 7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d.",
+  "updated": "2026-12-18",
+  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R20 implementation is aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0. R20 sales-with-returns follow-up is e473fe7e45e373e8086fb43ee393883354f703bc. R21 implementation is 7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -235,13 +235,14 @@
     {
       "id": "R20",
       "status": "implemented",
-      "original_defect": "Allowlisted words such as cada and negativas were ignored, so cada factura and ventas negativas returned a company-wide total.",
-      "reproduction": "Ventas sin IVA de cada factura en noviembre 2026 and Ventas sin IVA negativas en noviembre 2026.",
-      "implementation": "Grouping with cada or individuales, sign qualifiers, leftover OR, repeated filter keywords, and sales questions that mention invoices without an invoice metric refuse before SQL. Supported totals and combined AND filters still answer.",
-      "regression_tests": "tests/ai/test_qualifier_refusal_r20.py.",
-      "evidence": "cada factura, cada producto, cada cliente, cada vendedor, negativas, positivas, facturas individuales, invoice-qualified sales, OR filters, and conflicting brand filters executed no SQL. The company total and the Calle 5 plus marca SIKA question still answered.",
-      "remaining_limitations": "Unsupported grouping is refused rather than expanded into invoice-level rows.",
+      "original_defect": "Allowlisted words such as cada and negativas were ignored, so cada factura and ventas negativas returned a company-wide total. A later review found that ventas sin IVA con devoluciones returned the returns total.",
+      "reproduction": "Ventas sin IVA de cada factura en noviembre 2026 and Ventas sin IVA negativas en noviembre 2026. Later: Ventas sin IVA de noviembre 2026 con devoluciones on FET 10, FED 90, and DVE -5 returned -5.",
+      "implementation": "Grouping with cada or individuales, sign qualifiers, leftover OR, repeated filter keywords, and sales questions that mention invoices without an invoice metric refuse before SQL. Supported totals and combined AND filters still answer. A later follow-up keeps signed sales when the question includes returns with con or incluyendo. Returns stay a returns total. Competing sales-and-returns pairs refuse before SQL.",
+      "regression_tests": "tests/ai/test_qualifier_refusal_r20.py and tests/ai/test_returns_intent_r20.py through ask_nl with a simulated primary failure.",
+      "evidence": "cada factura, cada producto, cada cliente, cada vendedor, negativas, positivas, facturas individuales, invoice-qualified sales, OR filters, and conflicting brand filters executed no SQL. The company total and the Calle 5 plus marca SIKA question still answered. On the mixed fixture, ventas sin IVA, ventas sin IVA con devoluciones, and ventas netas sin IVA returned 95. ventas sin IVA sin devoluciones returned 100. devoluciones sin IVA returned -5. ventas y devoluciones, ventas solo devoluciones, and a bare total con devoluciones executed no SQL.",
+      "remaining_limitations": "Unsupported grouping is refused rather than expanded into invoice-level rows. A sales question that names returns without con, incluyendo, or de las devoluciones is refused rather than guessed. The yes/no question of whether sales include returns stays definitional.",
       "commit": "aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0",
+      "follow_up_commit": "e473fe7e45e373e8086fb43ee393883354f703bc",
       "pull_request": "https://github.com/Trujillofa/depotru_database/pull/157"
     },
     {
