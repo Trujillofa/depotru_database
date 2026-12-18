@@ -97,6 +97,7 @@ _ALLOWED = {
     "hubo",
     "importe",
     "iva",
+    "incluyendo",
     "la",
     "las",
     "los",
@@ -478,6 +479,10 @@ def _metric(text: str, *, has_sin: bool, has_con: bool) -> str | None:
         kinds.append("sales")
     if len(set(kinds)) > 1 and re.search(r"\by\b", text):
         return None
+    resolved = _resolve_sales_and_returns(text, kinds)
+    if resolved is None:
+        return None
+    kinds = resolved
     if "ranking" in kinds:
         kinds = [kind for kind in kinds if kind != "sales"]
     if "avg" in kinds or "margin" in kinds or "profit" in kinds or "returns" in kinds:
@@ -509,6 +514,58 @@ def _metric(text: str, *, has_sin: bool, has_con: bool) -> str | None:
         return "sales_sin"
     if has_con:
         return "sales_con"
+    return None
+
+
+def _include_returns(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:con|incluyendo)(?:\s+(?:las|los))?\s+devoluciones?\b",
+            text,
+        )
+    )
+
+
+def _returns_object(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:de|del)(?:\s+(?:las|los))?\s+devoluciones?\b",
+            text,
+        )
+        or re.search(
+            r"\bdevoluciones?\s+de(?:\s+(?:las|los))?\s+ventas?\b",
+            text,
+        )
+    )
+
+
+def _only_returns(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:solo|solamente)(?:\s+de)?(?:\s+(?:las|los))?\s+" r"devoluciones?\b",
+            text,
+        )
+    )
+
+
+def _resolve_sales_and_returns(text: str, kinds: list[str]) -> list[str] | None:
+    """Keep sales when returns are included. Refuse a competing pair."""
+    if "returns" not in kinds or "sales" not in kinds:
+        return kinds
+    include = _include_returns(text)
+    only = _only_returns(text)
+    object_returns = _returns_object(text)
+    has_sales_noun = "venta" in text
+    if include and (only or object_returns):
+        return None
+    if include:
+        if not has_sales_noun:
+            return None
+        return [kind for kind in kinds if kind != "returns"]
+    if only and has_sales_noun:
+        return None
+    if object_returns or only:
+        return [kind for kind in kinds if kind != "sales"]
     return None
 
 

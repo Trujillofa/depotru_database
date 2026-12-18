@@ -44,7 +44,7 @@ def _norm(question: str) -> str:
 def definitional_answer(question: str) -> str | None:
     """Answer a definition from the metric dictionary. Never invents a total."""
     text = _norm(question)
-    if "devoluc" in text and "inclu" in text:
+    if "devoluc" in text and re.search(r"\bincluye[n]?\b", text):
         spec = metric_by_id("ventas_sin_iva")
         return f"Sí. {spec.notes}"
     if ("codigo" in text or "código" in text) and "exclu" in text:
