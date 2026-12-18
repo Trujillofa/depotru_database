@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-18",
-  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R20 implementation is aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0. R20 sales-with-returns follow-up is e473fe7e45e373e8086fb43ee393883354f703bc. R21 implementation is 7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d.",
+  "verdict_addressed": "THREE REMAINING CORRECTNESS BLOCKERS on database 35e2aaf411bd0982f92b2308b36feea46c1ac1bb and inbox 6755c4779eb252f5294cf3e05380242002352e6f. R19 implementation is 74180637d0b7e5da7568ba7987c2b04de44eaaae. R20 implementation is aaaa4ba0d8181b7351ad260bf160f1d790ce3ea0. R20 sales-with-returns follow-up is e473fe7e45e373e8086fb43ee393883354f703bc. R21 implementation is 7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d. R21 exact-aggregate follow-up is 5492cc72504b874dee0fba0ed1f159b3f2ff15f5.",
   "merged": false,
   "deployed": false,
   "items": [
@@ -248,13 +248,14 @@
     {
       "id": "R21",
       "status": "implemented",
-      "original_defect": "The generic alias valor was accepted for TotalSinIva even when the SQL summed TotalMasIva.",
-      "reproduction": "sql SELECT SUM(TotalMasIva) AS valor with rows [{valor: 42}] and expected metric TotalSinIva.",
-      "implementation": "Exact columns still win. valor is accepted only when the projected SUM is the expected source column. Trusted metric metadata can name the metric only when SQL is absent. A present SQL projection cannot be overridden by metadata. Comments, predicates, wrong aggregates, missing evidence, conflicting aliases, and ambiguous 1.234 fail. JSON dataframes and Colombian currency still parse.",
+      "original_defect": "The generic alias valor was accepted for TotalSinIva even when the SQL summed TotalMasIva. A later review found that profit, division, and DISTINCT projections of TotalSinIva still passed.",
+      "reproduction": "sql SELECT SUM(TotalMasIva) AS valor with rows [{valor: 42}] and expected metric TotalSinIva. Later: SUM(TotalSinIva - ValorCosto) AS valor, SUM(TotalSinIva)/COUNT(*) AS valor, and SUM(DISTINCT TotalSinIva) AS valor.",
+      "implementation": "Exact columns still win. valor is accepted only when the complete projected calculation is SUM of the expected source column, with optional table qualifier, approved numeric CAST or CONVERT, outer parentheses, and a leading SELECT TOP row cap. Profit, arithmetic, division, DISTINCT aggregates, other aggregate functions, mixed measures, unverified expressions, and ambiguous aliases fail. Trusted metric metadata can name the metric only when SQL is absent. A present SQL projection cannot be overridden by metadata.",
       "regression_tests": "e2e/bi-acceptance-offline.spec.ts.",
-      "evidence": "TotalMasIva AS valor failed. TotalSinIva AS valor passed. AVG, missing evidence, comment-only metric names, contradictory metadata, an incorrect metric with value 42, and 1.234 failed. $1.234,50 still compared as 1234.50.",
+      "evidence": "TotalMasIva AS valor failed. TotalSinIva AS valor passed. The three later false positives failed. Production SELECT TOP 100 CAST(SUM(TotalSinIva) AS NUMERIC(18, 2)) AS valor passed. AVG, missing evidence, comment-only metric names, contradictory metadata, an incorrect metric with value 42, and 1.234 failed. $1.234,50 still compared as 1234.50.",
       "remaining_limitations": "Authenticated Playwright was not run.",
       "commit": "7faf3b50d9111b7c2761b7f4a3ffd59146d7b93d",
+      "follow_up_commit": "5492cc72504b874dee0fba0ed1f159b3f2ff15f5",
       "pull_request": "https://github.com/Trujillofa/depotru-inbox/pull/146"
     }
   ]
