@@ -108,6 +108,27 @@ def test_reference_sql_failure_does_not_stop_the_next_question():
     assert summary["results"][1]["difference_class"] != "reference_failure"
 
 
+def test_vanna_http_prefers_raw_dataframe_rows(monkeypatch):
+    from business_analyzer.bi_acceptance import surfaces
+
+    monkeypatch.setenv("BI_BENCH_VANNA_URL", "http://vanna")
+    responses = [
+        {"type": "sql", "id": "q1", "text": "SELECT 1 AS valor"},
+        {
+            "type": "df",
+            "id": "q1",
+            "df": '[{"valor":"$1"}]',
+            "df_raw": '[{"valor":1.5}]',
+        },
+    ]
+    monkeypatch.setattr(
+        surfaces, "_json_request", lambda *_args, **_kwargs: responses.pop(0)
+    )
+    result = surfaces.vanna_http_ask("total")
+    assert result["ok"] is True
+    assert result["rows"] == [{"valor": 1.5}]
+
+
 def test_unconfigured_surface_does_not_run_reference_sql():
     def query(_sql):
         raise AssertionError("reference sql ran")

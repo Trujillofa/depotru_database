@@ -938,6 +938,13 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                         "df": df_display.head(Config.MAX_DISPLAY_ROWS).to_json(
                             orient="records", date_format="iso"
                         ),
+                        "df_raw": (
+                            df_raw.head(Config.MAX_DISPLAY_ROWS).to_json(
+                                orient="records", date_format="iso"
+                            )
+                            if df_raw is not None and not df_raw.empty
+                            else None
+                        ),
                         "should_generate_chart": should_chart,
                     }
                 )

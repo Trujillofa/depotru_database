@@ -89,6 +89,12 @@ class SqlRuntimeMixin:
                     if template:
                         self._query_cache.set(question, template)
                         return template
+                from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+                deterministic = deterministic_sql(question)
+                if deterministic:
+                    self._query_cache.set(question, deterministic)
+                    return deterministic
 
             # Always regenerate this deterministic aggregate. Previously cached
             # versions counted items and cannot be reused for invoice metrics.

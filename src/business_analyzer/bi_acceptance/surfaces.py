@@ -180,7 +180,7 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         if executed.get("type") == "sql_error":
             return {"ok": False, "failure_kind": "invalid_sql", "sql": sql}
-        frame = executed.get("df")
+        frame = executed.get("df_raw") or executed.get("df")
         rows: list[Any] = []
         if isinstance(frame, str):
             parsed = json.loads(frame)

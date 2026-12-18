@@ -96,6 +96,8 @@ class TestSmartVannaFlaskApp:
         assert response.status_code == 200
         payload = response.get_json()
         assert payload["should_generate_chart"] is True
+        raw_rows = json.loads(payload["df_raw"])
+        assert raw_rows[0]["Ventas_Totales"] == 3_182_633.0
 
         df_raw = app.cache.get(id=cache_id, field="df_raw")
         assert df_raw is not None
