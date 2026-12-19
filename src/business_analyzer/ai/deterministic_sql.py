@@ -212,9 +212,22 @@ def _core_deterministic_sql(question: str) -> str | None:
     metric = _metric(text, has_sin=has_sin, has_con=has_con)
     if metric is None or (exclude_returns and metric == "returns"):
         return None
-    if "factur" in text and metric not in {"count_docs", "avg_sin", "avg_con"}:
+    count_sales_metric = metric is not None and metric.startswith("count_sales")
+    if (
+        "factur" in text
+        and metric not in {"count_docs", "avg_sin", "avg_con"}
+        and not count_sales_metric
+    ):
         return None
-    if comparison and metric not in {"sales_sin", "sales_con", "profit", "returns"}:
+    if comparison and metric not in {
+        "sales_sin",
+        "sales_con",
+        "profit",
+        "returns",
+        "count_sales",
+        "count_sales_sin",
+        "count_sales_con",
+    }:
         return None
     rank_n = None
     ascending = bool(re.search(r"\b(menor|peores)\b", text))
@@ -229,7 +242,9 @@ def _core_deterministic_sql(question: str) -> str | None:
         extra.add(str(rank_n))
     if not _leftover_ok(text, extra):
         return None
-    invoice_only = metric in {"count_docs", "avg_sin", "avg_con"}
+    invoice_only = metric in {"count_docs", "avg_sin", "avg_con"} or (
+        metric is not None and metric.startswith("count_sales")
+    )
     sql = _render(
         metric,
         periods,
@@ -458,6 +473,24 @@ def _comparison(text: str) -> bool:
 
 
 def _metric(text: str, *, has_sin: bool, has_con: bool) -> str | None:
+    count_entity = _count_entity(text)
+    if count_entity is not None:
+        if re.search(
+            r"\b(?:costo|costos|margen|utilidad|ganancia|iva|devoluc|ticket|"
+            r"promedio|media|diari[oa]s?|minim[oa]s?|maxim[oa]s?|mediana|"
+            r"percentil\w*)\b",
+            text,
+        ):
+            return None
+        if count_entity == "documents":
+            if has_sin or has_con:
+                return None
+            return "count_documents"
+        if has_con:
+            return "count_sales_con"
+        if has_sin:
+            return "count_sales_sin"
+        return "count_sales"
     kinds: list[str] = []
     if re.search(r"\b(cuantas|cuantos|numero|cantidad)\b", text) and "factur" in text:
         kinds.append("count_docs")
@@ -623,6 +656,30 @@ def _equivalent(
         return False
     if metric == "count_docs" and "sum(totalsiniva)" in folded:
         return False
+    if metric in {"count_sales", "count_sales_sin", "count_sales_con"}:
+        if (
+            "count(distinct" not in folded
+            or "concat(documentoscodigo, ':', numerodocumento)" not in folded
+            or "numerodocumento is not null" not in folded
+            or "sum(totalsiniva)" in folded
+            or "sum(totalmasiva)" in folded
+        ):
+            return False
+        if "documentoscodigo in ('fed', 'fef', 'fet')" not in folded:
+            return False
+        if metric == "count_sales_sin" and "totalsiniva is not null" not in folded:
+            return False
+        if metric == "count_sales_con" and "totalmasiva is not null" not in folded:
+            return False
+    if metric == "count_documents":
+        if (
+            "count(distinct" not in folded
+            or "concat(documentoscodigo, ':', numerodocumento)" not in folded
+            or "numerodocumento is not null" not in folded
+            or "sum(totalsiniva)" in folded
+            or "sum(totalmasiva)" in folded
+        ):
+            return False
     if (
         metric in {"profit", "margin", "returns", "sales_sin"}
         and "totalmasiva" in folded
@@ -655,9 +712,23 @@ def _render(
     invoice_only: bool,
 ) -> str | None:
     ranges = [_window(year, month) for year, month in periods]
+    effective_filters = list(filters)
+    if metric in {"count_sales", "count_sales_sin", "count_sales_con"}:
+        effective_filters.append("NumeroDocumento IS NOT NULL")
+        tax_filter = _tax_presence_filter(
+            "sin_iva"
+            if metric == "count_sales_sin"
+            else "con_iva"
+            if metric == "count_sales_con"
+            else "none"
+        )
+        if tax_filter:
+            effective_filters.append(tax_filter)
+    elif metric == "count_documents":
+        effective_filters.append("NumeroDocumento IS NOT NULL")
     where = _where(
         ranges,
-        filters,
+        effective_filters,
         branch,
         branch_negative=branch_negative,
         exclude_returns=exclude_returns,
@@ -703,6 +774,10 @@ def _column(metric: str) -> str | None:
 
 def _value(metric: str) -> str | None:
     if metric == "count_docs":
+        return _DOCS
+    if metric in {"count_sales", "count_sales_sin", "count_sales_con"}:
+        return _DOCS
+    if metric == "count_documents":
         return _DOCS
     if metric == "customers":
         return "COUNT(DISTINCT TercerosID)"
@@ -993,6 +1068,189 @@ _EXT_AGG_COLUMNS = {
     "tax": "(TotalMasIva - TotalSinIva)",
 }
 _EXT_SALES_RE = re.compile(r"\bventas?\b|\bvend(?:i|io|ida|ido|idas|idos|imos|ieron)\b")
+_COUNT_SALES_RE = re.compile(
+    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?ventas?\b"
+)
+_COUNT_DOCS_RE = re.compile(
+    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?"
+    r"documentos?(?:\s+de\s+ventas?)?\b"
+)
+_COUNT_INVOICES_RE = re.compile(
+    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?"
+    r"facturas?(?:\s+de\s+ventas?)?\b"
+)
+_QUANTITY_PHRASE_RE = re.compile(
+    r"\bcantidad(?:es)?\s+(?:neta\s+|netas\s+)?vendid[ao]s?\b"
+)
+
+
+@dataclass(frozen=True)
+class AggregateSemantics:
+    """Independent annotation of aggregation, metric, and tax qualifiers."""
+
+    aggregation: str
+    metrics: tuple[str, ...]
+    tax: str
+    conflict: bool
+
+
+def _count_entity(text: str) -> str | None:
+    if _COUNT_INVOICES_RE.search(text):
+        return "invoices"
+    if _COUNT_DOCS_RE.search(text):
+        return "invoices" if "factur" in text else "documents"
+    if _COUNT_SALES_RE.search(text):
+        return "sales"
+    return None
+
+
+def _semantic_tax(text: str) -> tuple[str, bool]:
+    explicit_sin = "sin iva" in text
+    explicit_con = "con iva" in text
+    residual = re.sub(r"\b(?:sin|con)\s+iva\b", " ", text)
+    bare_iva = bool(re.search(r"\biva\b", residual))
+    if explicit_sin and explicit_con:
+        return "conflict", bare_iva
+    if explicit_sin:
+        return "sin_iva", bare_iva
+    if explicit_con:
+        return "con_iva", bare_iva
+    return "none", bare_iva
+
+
+def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
+    """Parse aggregation, metric, and tax independently before SQL generation."""
+    if not text:
+        return None
+    count_entity = _count_entity(text)
+    tax, bare_iva = _semantic_tax(text)
+
+    sales_text = re.sub(r"\bcostos?\s+de\s+ventas?\b", " ", text)
+    quantity = False
+    if count_entity is None:
+        if _QUANTITY_PHRASE_RE.search(text) or re.search(
+            r"\bcantidad(?:es)?\s+netas?\b", text
+        ):
+            quantity = True
+        else:
+            qclean = re.sub(
+                r"\bcantidad(?:es)?\s+(?:negativ|positiv)[oa]s?\b", " ", text
+            )
+            if re.search(r"\bcantidad\b", qclean) and not re.search(
+                r"\b(?:lineas?|productos?)\b", qclean
+            ):
+                quantity = True
+    if quantity:
+        sales_text = _QUANTITY_PHRASE_RE.sub(" ", sales_text)
+        sales_text = re.sub(r"\bcantidad(?:es)?\s+netas?\b", " ", sales_text)
+    if count_entity == "documents":
+        sales_text = re.sub(
+            r"\b(?:documentos?|facturas?)\s+(?:de\s+)?ventas?\b", " ", sales_text
+        )
+
+    has_sales = bool(_EXT_SALES_RE.search(sales_text))
+    has_cost = bool(re.search(r"\bcostos?\b", text))
+    has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", text))
+    has_margin = bool(re.search(r"\bmargen(?:es)?\b", text))
+
+    metrics: list[str] = []
+    if bare_iva:
+        metrics.append("tax")
+        if has_cost:
+            metrics.append("cost")
+        if has_profit:
+            metrics.append("profit")
+        if has_margin:
+            metrics.append("margin")
+        if quantity:
+            metrics.append("quantity")
+        if count_entity is not None:
+            metrics.append("sales" if count_entity != "documents" else "documents")
+    else:
+        if has_sales or count_entity in {"sales", "invoices"}:
+            metrics.append("sales")
+        if has_cost:
+            metrics.append("cost")
+        if has_profit:
+            metrics.append("profit")
+        if has_margin:
+            metrics.append("margin")
+        if quantity:
+            metrics.append("quantity")
+        if count_entity == "documents":
+            metrics.append("documents")
+
+    if not metrics and "ticket" in text:
+        metrics.append("sales")
+    if not metrics:
+        return None
+
+    has_avg = bool(re.search(r"\b(?:promedio|media)\b", text))
+    daily_avg = has_avg and bool(re.search(r"\bdiari[oa]s?\b", text))
+    ticket = "ticket" in text and bool(re.search(r"\b(?:promedio|medio)\b", text))
+    minmax = bool(
+        re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", text)
+    )
+    if count_entity is not None:
+        aggregation = "count"
+    elif minmax:
+        aggregation = "minmax"
+    elif daily_avg:
+        aggregation = "daily_average"
+    elif ticket:
+        aggregation = "ticket"
+    elif has_avg:
+        aggregation = "average"
+    elif metrics == ["margin"]:
+        aggregation = "margin_ratio"
+    else:
+        aggregation = "sum"
+
+    conflict = tax == "conflict" or len(metrics) != 1
+    if len(metrics) == 1:
+        metric = metrics[0]
+        if bare_iva and tax in {"sin_iva", "con_iva"}:
+            conflict = True
+        if metric in {"cost", "quantity", "tax"} and tax in {"sin_iva", "con_iva"}:
+            conflict = True
+        if metric in {"profit", "margin"} and tax == "con_iva":
+            conflict = True
+        if metric == "documents" and tax in {"sin_iva", "con_iva"}:
+            conflict = True
+        if aggregation == "ticket" and metric != "sales":
+            conflict = True
+        if aggregation == "daily_average" and metric in {"margin"}:
+            conflict = True
+        if aggregation == "count" and metric not in {"sales", "documents"}:
+            conflict = True
+    return AggregateSemantics(
+        aggregation=aggregation,
+        metrics=tuple(metrics),
+        tax=tax,
+        conflict=conflict,
+    )
+
+
+def _semantic_column(metric: str, tax: str) -> str | None:
+    if metric == "sales":
+        return "TotalMasIva" if tax == "con_iva" else "TotalSinIva"
+    if metric == "cost":
+        return "ValorCosto"
+    if metric == "profit":
+        return "(TotalSinIva - ValorCosto)"
+    if metric == "tax":
+        return "(TotalMasIva - TotalSinIva)"
+    if metric == "quantity":
+        return "Cantidad"
+    return None
+
+
+def _tax_presence_filter(tax: str) -> str | None:
+    if tax == "sin_iva":
+        return "TotalSinIva IS NOT NULL"
+    if tax == "con_iva":
+        return "TotalMasIva IS NOT NULL"
+    return None
 
 
 def _ext_financial_kind(text: str) -> str | None:
@@ -1014,11 +1272,11 @@ def _ext_financial_kind(text: str) -> str | None:
             return None
         return "tax"
     if has_margin:
-        if has_profit or has_cost or has_sales or explicit_sin or explicit_con:
+        if has_profit or has_cost or has_sales or explicit_con:
             return None
         return "margin"
     if has_profit:
-        if has_cost or has_sales or explicit_sin or explicit_con:
+        if has_cost or has_sales or explicit_con:
             return None
         return "profit"
     if has_cost:
@@ -1037,6 +1295,28 @@ def _ext_scalar_metric(text: str) -> tuple[str, list[str]] | None:
     explicit_con = "con iva" in text
     if explicit_sin and explicit_con:
         return None
+    semantics = _parse_aggregate_semantics(text)
+    if semantics is not None and semantics.conflict:
+        return None
+    count_entity = _count_entity(text)
+    if count_entity is not None:
+        if (
+            semantics is None
+            or semantics.aggregation != "count"
+            or semantics.metrics not in {("sales",), ("documents",)}
+            or semantics.conflict
+        ):
+            return None
+        filters = ["NumeroDocumento IS NOT NULL"]
+        if count_entity != "documents":
+            filters.append(f"DocumentosCodigo IN ({commercial_invoice_sql_in_list()})")
+        tax_filter = _tax_presence_filter(semantics.tax)
+        if tax_filter:
+            filters.append(tax_filter)
+        return (
+            "COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento))",
+            filters,
+        )
     kind = _ext_financial_kind(text)
     distinct = (
         (
@@ -1382,12 +1662,12 @@ def _ext_monthly_sql(raw: str) -> str | None:
     work, start, end = period
     if _ext_parse_periods(work) is not None:
         return None
-    if re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", raw):
-        return None
-    has_avg = bool(re.search(r"\b(?:promedio|media)\b", raw))
-    avg_daily = _ext_has_daily_average(raw)
-    ticket = "ticket" in raw and bool(re.search(r"\b(?:promedio|medio)\b", raw))
-    if has_avg and not avg_daily and not ticket:
+    semantics = _parse_aggregate_semantics(raw)
+    if (
+        semantics is None
+        or semantics.conflict
+        or semantics.aggregation in {"average", "minmax"}
+    ):
         return None
     branch, branch_list, work = _ext_branch(work)
     if (
@@ -1400,54 +1680,63 @@ def _ext_monthly_sql(raw: str) -> str | None:
     if not _ext_leftover_ok(work, set()):
         return None
 
-    explicit_sin = "sin iva" in raw
-    explicit_con = "con iva" in raw
-    kind = _ext_financial_kind(raw)
-    mode = "sum"
-    column: str | None = None
-    if ticket:
-        if kind not in {None, "sales_sin", "sales_con"}:
-            return None
-        if explicit_sin and explicit_con:
-            return None
-        column = "TotalMasIva" if explicit_con or kind == "sales_con" else "TotalSinIva"
-        mode = "ticket"
-    elif avg_daily:
-        if kind == "margin":
-            return None
-        if kind is None:
-            if explicit_sin or explicit_con or not _EXT_SALES_RE.search(raw):
-                return None
-            column = "TotalSinIva"
-        elif kind in {"sales_sin", "sales_con"}:
-            column = "TotalMasIva" if kind == "sales_con" else "TotalSinIva"
-        elif kind in _EXT_AGG_COLUMNS:
-            column = _EXT_AGG_COLUMNS[kind]
-        else:
-            return None
-        mode = "daily_avg"
-    elif kind == "margin":
-        mode = "margin"
-    elif kind in _EXT_AGG_COLUMNS:
-        column = _EXT_AGG_COLUMNS[kind]
-    elif (
-        kind is None
-        and not explicit_sin
-        and not explicit_con
-        and _EXT_SALES_RE.search(raw)
-        and not any(
-            word in raw
-            for word in ("costo", "costos", "margen", "utilidad", "ganancia", "iva")
-        )
-    ):
-        # Canonical sales basis when a monthly question does not name an IVA side.
-        column = "TotalSinIva"
-    else:
-        return None
-
+    metric = semantics.metrics[0]
     filters = ([category_filter] if category_filter else []) + _ext_qty_filters(raw)
     if branch_list:
         filters.append(_ext_in_clause(branch_list))
+    mode = semantics.aggregation
+    column: str | None = None
+    if mode == "count":
+        if metric not in {"sales", "documents"}:
+            return None
+        count_filters = list(filters) + [
+            "MONTH(Fecha) IS NOT NULL",
+            "NumeroDocumento IS NOT NULL",
+        ]
+        if metric == "sales":
+            count_filters.append(
+                f"DocumentosCodigo IN ({commercial_invoice_sql_in_list()})"
+            )
+        tax_filter = _tax_presence_filter(semantics.tax)
+        if tax_filter:
+            count_filters.append(tax_filter)
+        where = _where(
+            [(start, end)],
+            count_filters,
+            branch,
+            branch_negative=False,
+            exclude_returns=False,
+            invoice_only=False,
+        )
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            "COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
+            "ORDER BY MONTH(Fecha)"
+        )
+    if metric == "margin":
+        if mode not in {"margin_ratio", "sum"}:
+            return None
+        where = _where(
+            [(start, end)],
+            filters + ["MONTH(Fecha) IS NOT NULL"],
+            branch,
+            branch_negative=False,
+            exclude_returns=False,
+            invoice_only=False,
+        )
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            "CAST(SUM(TotalSinIva - ValorCosto) / NULLIF(SUM(TotalSinIva), 0) "
+            "AS decimal(18, 6)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
+            "ORDER BY MONTH(Fecha)"
+        )
+    column = _semantic_column(metric, semantics.tax)
+    if column is None or mode not in {"sum", "ticket", "daily_average"}:
+        return None
+    if mode == "ticket" and metric != "sales":
+        return None
     where = _where(
         [(start, end)],
         filters + ["MONTH(Fecha) IS NOT NULL"],
@@ -1457,31 +1746,20 @@ def _ext_monthly_sql(raw: str) -> str | None:
         invoice_only=(mode == "ticket"),
     )
     if mode == "sum":
-        assert column is not None
         return (
             "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
             f"CAST(COALESCE(SUM({column}), 0) AS decimal(18, 2)) AS valor "
             f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
             "ORDER BY MONTH(Fecha)"
         )
-    if mode == "margin":
-        return (
-            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
-            "CAST(SUM(TotalSinIva - ValorCosto) / NULLIF(SUM(TotalSinIva), 0) "
-            "AS decimal(18, 6)) AS valor "
-            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
-            "ORDER BY MONTH(Fecha)"
-        )
     if mode == "ticket":
-        assert column is not None
         return (
             "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
             f"CAST(SUM({column}) / NULLIF({_DOCS}, 0) AS decimal(18, 2)) AS valor "
             f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
             "ORDER BY MONTH(Fecha)"
         )
-    if mode == "daily_avg":
-        assert column is not None
+    if mode == "daily_average":
         return (
             "SELECT CAST(dias.mes AS varchar(2)) AS clave, "
             "CAST(AVG(dias.total_dia) AS decimal(18, 2)) AS valor FROM ("
@@ -1499,6 +1777,10 @@ def _ext_branch_comparison_sql(raw: str) -> str | None:
         raw,
     ):
         return None
+    semantics = _parse_aggregate_semantics(raw)
+    if semantics is not None and semantics.conflict:
+        return None
+    count_entity = _count_entity(raw)
     parsed = _ext_parse_periods(raw)
     if not parsed or len(parsed[1]) != 1 or not _ext_ranges_closed(parsed[1]):
         return None
@@ -1522,10 +1804,23 @@ def _ext_branch_comparison_sql(raw: str) -> str | None:
     filters = ([category_filter] if category_filter else []) + qty_filters
     filters.append(_ext_in_clause(ordered))
     kind = _ext_financial_kind(raw)
-    if "documentos" in raw:
-        if kind is not None:
+    if "documentos" in raw or count_entity is not None:
+        if count_entity is not None:
+            if (
+                semantics is None
+                or semantics.aggregation != "count"
+                or semantics.metrics not in {("sales",), ("documents",)}
+                or semantics.conflict
+            ):
+                return None
+            tax_filter = _tax_presence_filter(semantics.tax)
+            if tax_filter:
+                filters.append(tax_filter)
+        elif kind is not None:
             return None
         filters.append("NumeroDocumento IS NOT NULL")
+        if count_entity is not None and count_entity != "documents":
+            filters.append(f"DocumentosCodigo IN ({commercial_invoice_sql_in_list()})")
         where = _where(
             ranges, filters, None, branch_negative=False, exclude_returns=False
         )
@@ -1573,7 +1868,7 @@ def _extended_deterministic_sql(question: str) -> str | None:
         or "cada mes" in raw
     ):
         return None
-    if re.search(r"\bfacturas?\b", raw):
+    if re.search(r"\bfacturas?\b", raw) and _count_entity(raw) is None:
         return None
     if "devoluc" in raw:
         return None
@@ -1680,11 +1975,23 @@ def _extended_deterministic_sql(question: str) -> str | None:
         )
 
     if len(ranges) == 2:
+        semantics = _parse_aggregate_semantics(raw)
+        if semantics is not None and semantics.conflict:
+            return None
+        count_entity = _count_entity(raw)
         kind = _ext_financial_kind(raw)
-        metric = "docs" if "documentos" in raw else None
+        metric = "docs" if ("documentos" in raw or count_entity is not None) else None
         column: str | None = None
         if metric == "docs":
-            if kind is not None:
+            if count_entity is not None:
+                if (
+                    semantics is None
+                    or semantics.aggregation != "count"
+                    or semantics.metrics not in {("sales",), ("documents",)}
+                    or semantics.conflict
+                ):
+                    return None
+            elif kind is not None:
                 return None
         else:
             column = _EXT_AGG_COLUMNS.get(kind) if kind else None
@@ -1697,6 +2004,14 @@ def _extended_deterministic_sql(question: str) -> str | None:
             extra.append(_ext_in_clause(branch_list))
         if metric == "docs":
             extra.append("NumeroDocumento IS NOT NULL")
+            if count_entity is not None and count_entity != "documents":
+                extra.append(
+                    f"DocumentosCodigo IN ({commercial_invoice_sql_in_list()})"
+                )
+            if count_entity is not None and semantics is not None:
+                tax_filter = _tax_presence_filter(semantics.tax)
+                if tax_filter:
+                    extra.append(tax_filter)
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1782,6 +2097,9 @@ def _ext_has_unqualified_average(raw: str) -> bool:
 
 
 def _ext_conflicting_financial(raw: str) -> bool:
+    semantics = _parse_aggregate_semantics(raw)
+    if semantics is not None:
+        return semantics.conflict
     if "sin iva" in raw and "con iva" in raw:
         return True
     has_cost = bool(re.search(r"\bcostos?\b", raw))
@@ -1790,7 +2108,7 @@ def _ext_conflicting_financial(raw: str) -> bool:
     has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", raw))
     if has_cost and has_sales:
         return True
-    if (has_margin or has_profit) and (has_cost or has_sales or "iva" in raw):
+    if (has_margin or has_profit) and (has_cost or has_sales):
         return True
     if (
         has_sales
@@ -1839,6 +2157,12 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
                 "La combinación de métricas o tratamiento de IVA no está "
                 "soportada para la consulta mensual.",
             )
+        if _count_entity(raw) is not None:
+            return (
+                "unsupported",
+                "El conteo solicitado no está soportado con esa agrupación o "
+                "combinación de filtros.",
+            )
         if has_financial or "ticket" in raw:
             return (
                 "ambiguous",
@@ -1862,12 +2186,30 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
             "unsupported",
             "Solo se puede comparar dos sucursales a la vez.",
         )
+    if has_financial and _ext_conflicting_financial(raw):
+        return (
+            "unsupported",
+            "La combinación de métricas o tratamiento de IVA no está soportada.",
+        )
+    if _count_entity(raw) is not None:
+        return (
+            "unsupported",
+            "El conteo solicitado no está soportado con esa agrupación o "
+            "combinación de filtros.",
+        )
+    semantics = _parse_aggregate_semantics(raw)
+    if (
+        has_financial
+        and semantics is not None
+        and semantics.aggregation in {"daily_average", "ticket"}
+        and not re.search(r"\bpor\b", raw)
+    ):
+        return (
+            "ambiguous",
+            "El promedio diario o ticket solicitado requiere un periodo mensual "
+            "cerrado y una única métrica soportada.",
+        )
     if has_financial and explicit_period:
-        if _ext_conflicting_financial(raw):
-            return (
-                "unsupported",
-                "La combinación de métricas o tratamiento de IVA no está soportada.",
-            )
         if re.search(
             r"\bsin\s+(?:la\s+|el\s+)?(?:sucursal|sede|marca|proveedor|"
             r"articulo|producto|bodega|almacen|calle|sika|fed|fef|fet)\b",
