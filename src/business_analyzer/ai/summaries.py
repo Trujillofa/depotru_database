@@ -174,13 +174,7 @@ class SummaryMixin:
         if hasattr(df, "empty") and df.empty:
             return "ℹ️ La consulta no devolvió registros para resumir."
 
-        raw_df = getattr(self, "_last_result_df", None)
-        summary_source = (
-            raw_df
-            if raw_df is not None and hasattr(raw_df, "empty") and not raw_df.empty
-            else df
-        )
-        deterministic = self._deterministic_summary(question, summary_source)
+        deterministic = self._deterministic_summary(question, df)
         if deterministic:
             return deterministic
 

@@ -6,6 +6,7 @@ Builds the monthly gerencial report when the question asks for it.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 import time
@@ -181,11 +182,26 @@ class ManagerReportMixin:
         lines.append("")
         return "\n".join(lines)
 
+    def _manager_report_context(self) -> contextvars.ContextVar:
+        var = self.__dict__.get("_manager_report_ctx_var")
+        if var is None:
+            var = contextvars.ContextVar(
+                f"manager_report_result_{id(self)}", default=None
+            )
+            self.__dict__["_manager_report_ctx_var"] = var
+        return var
+
+    def _clear_manager_report_result(self) -> None:
+        self._manager_report_context().set(None)
+
+    def _set_manager_report_result(self, result: Optional[Dict[str, Any]]) -> None:
+        self._manager_report_context().set(result)
+
     def route_manager_report_question(self, question: str) -> Optional[Dict[str, Any]]:
         """
         Build the monthly manager report when the question requests it.
 
-        Returns a result dict (also stored on ``_manager_report_result``) or None
+        Returns a result dict and stores it in request-local state, or None
         when the question is not a manager-report request.
         """
         if not self._is_manager_report_question(question):
@@ -208,7 +224,7 @@ class ManagerReportMixin:
             result = self._build_manager_report(
                 year, month, fmt, branch_document_code=branch
             )
-            self._manager_report_result = result
+            self._set_manager_report_result(result)
             return result
         except Exception:
             logging.getLogger(__name__).exception("manager report routing failed")
@@ -216,13 +232,14 @@ class ManagerReportMixin:
                 "status": "error",
                 "message": "Error generando el informe gerencial.",
             }
-            self._manager_report_result = result
+            self._set_manager_report_result(result)
             return result
 
     def pop_manager_report_result(self) -> Optional[Dict[str, Any]]:
-        """Return and clear the last manager-report routing result."""
-        result = self._manager_report_result
-        self._manager_report_result = None
+        """Return and clear the current request's manager-report result."""
+        var = self._manager_report_context()
+        result = var.get()
+        var.set(None)
         return result
 
     def _build_manager_report(

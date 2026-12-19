@@ -571,6 +571,10 @@ class TestBranchLeastSoldProducts:
         assert "top 100" in resolved.lower()
 
     def test_top_n_followup_uses_prior_branch_template(self):
+        from business_analyzer.ai.charts import (
+            clear_chart_query_context,
+            set_chart_query_context,
+        )
         from vanna_grok import EnhancedAIVanna
 
         cache = MagicMock()
@@ -578,9 +582,12 @@ class TestBranchLeastSoldProducts:
 
         vn = object.__new__(EnhancedAIVanna)
         vn._query_cache = cache
-        vn._last_question = self.QUESTION
-
-        result = EnhancedAIVanna.generate_sql(vn, "top 100")
+        clear_chart_query_context()
+        set_chart_query_context(question=self.QUESTION)
+        try:
+            result = EnhancedAIVanna.generate_sql(vn, "top 100")
+        finally:
+            clear_chart_query_context()
 
         lower = result.lower()
         assert "top 100" in lower

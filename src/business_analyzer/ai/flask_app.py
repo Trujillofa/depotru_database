@@ -25,7 +25,6 @@ from business_analyzer.ai.charts import (
     build_smart_figure,
     clear_chart_query_context,
     fig_to_browser_json,
-    set_chart_query_context,
 )
 from business_analyzer.ai.formatting import coerce_chart_dataframe
 from business_analyzer.ai.recommended_reports import (
@@ -47,14 +46,6 @@ _MANAGER_REPORT_JS_SNIPPET_E = (
     'E.download_url&&window.open(E.download_url,"_blank");return;}'
     'if(Se(E),E.type!=="sql")return;'
 )
-
-
-def _chart_dataframe(vn, df_display: pd.DataFrame) -> pd.DataFrame:
-    """Resolve numeric chart data from the Vanna instance or formatted display."""
-    raw = getattr(vn, "_last_result_df", None)
-    if raw is not None and not raw.empty:
-        return raw
-    return coerce_chart_dataframe(df_display)
 
 
 def _replace_route_view(flask_app, path: str, methods: list[str], view_func) -> None:
@@ -380,6 +371,7 @@ class SmartVannaFlaskApp(VannaFlaskApp):
 
         @requires_auth
         def generate_sql(user):
+            clear_chart_query_context()
             question = flask.request.args.get("question")
             if question is None:
                 return jsonify({"type": "error", "error": "No question provided"})
@@ -920,8 +912,19 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                         }
                     )
 
-                df_display = vn.run_sql(sql=sql)
-                df_raw = _chart_dataframe(vn, df_display)
+                query_result = (
+                    vn.run_sql_result(sql=sql)
+                    if hasattr(vn, "run_sql_result")
+                    else None
+                )
+                if query_result is not None:
+                    df_raw = query_result.raw
+                    df_display = query_result.display
+                else:
+                    df_display = vn.run_sql(sql=sql)
+                    df_raw = None
+                if (df_raw is None or df_raw.empty) and df_display is not None:
+                    df_raw = coerce_chart_dataframe(df_display)
 
                 cache.set(id=id, field="df", value=df_display)
                 cache.set(id=id, field="df_raw", value=df_raw)
@@ -970,13 +973,10 @@ class SmartVannaFlaskApp(VannaFlaskApp):
             df_raw: Optional[pd.DataFrame] = None,
         ):
             chart_instructions = flask.request.args.get("chart_instructions")
-            clear_chart_query_context()
 
             chart_df = df_raw
             if chart_df is None or chart_df.empty:
-                chart_df = _chart_dataframe(vn, df)
-
-            set_chart_query_context(raw_df=chart_df, question=question)
+                chart_df = coerce_chart_dataframe(df)
 
             try:
                 chart_question = question

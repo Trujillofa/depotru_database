@@ -272,7 +272,6 @@ def run_manager_report(
                     self.provider = (
                         provider  # ReportAIInsights resolves configured defaults.
                     )
-                    self._manager_report_result = None
 
             cache_key = (int(year), int(month), fmt, branch_code, provider)
             cached = _report_cache_get(cache_key)
@@ -1330,6 +1329,9 @@ def ask_nl(
 
     engine = vn if vn is not None else _get_vanna()
     try:
+        from business_analyzer.ai.charts import clear_chart_query_context
+
+        clear_chart_query_context()
         sql = engine.generate_sql(
             question=q, allow_llm_to_see_data=bool(allow_llm_to_see_data)
         )

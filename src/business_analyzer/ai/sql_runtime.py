@@ -63,11 +63,11 @@ class SqlRuntimeMixin:
         Generate SQL with circuit breaker and retry logic.
         """
         try:
-            self._manager_report_result = None
+            self._clear_manager_report_result()
             if question:
                 routed = self.route_manager_report_question(question)
                 if routed is not None:
-                    self._manager_report_result = routed
+                    self._set_manager_report_result(routed)
                     return None
                 if self._is_brand_by_warehouse_question(question):
                     template = self._brand_sales_by_warehouse_sql_template(question)

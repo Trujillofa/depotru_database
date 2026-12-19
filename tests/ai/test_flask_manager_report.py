@@ -24,25 +24,23 @@ class _ReportStubVanna:
 
     def __init__(self, report_result=None):
         self._report_result = report_result
-        self._last_result_df = None
+        self._pending_report_result = None
         self.last_build = None
 
     def generate_sql(self, question, allow_llm_to_see_data=True, **kwargs):
-        self._manager_report_result = self._report_result
+        self._pending_report_result = self._report_result
         return None
 
     def pop_manager_report_result(self):
-        result = getattr(self, "_manager_report_result", None)
-        self._manager_report_result = None
+        result = self._pending_report_result
+        self._pending_report_result = None
         return result
 
     def is_sql_valid(self, sql):
         return bool(sql)
 
     def run_sql(self, sql: str):
-        raw = pd.DataFrame({"value": [1]})
-        self._last_result_df = raw
-        return format_dataframe(raw)
+        return format_dataframe(pd.DataFrame({"value": [1]}))
 
     def should_generate_chart(self, df: pd.DataFrame) -> bool:
         return False

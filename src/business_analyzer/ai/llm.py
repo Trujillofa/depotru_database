@@ -215,7 +215,6 @@ class LLMMixin:
         self._query_cache = create_query_cache(
             int(os.getenv("CACHE_TTL_SECONDS", "300"))
         )
-        self._manager_report_result: Optional[Dict[str, Any]] = None
         self.ai_client, ai_config, provider_type = _resolve_create_ai_client()(
             self.provider
         )
