@@ -377,7 +377,36 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                 return jsonify({"type": "error", "error": "No question provided"})
 
             cache_id = cache.generate_id(question=question)
-            sql = vn.generate_sql(question=question, allow_llm_to_see_data=allow_llm)
+            from business_analyzer.ai.capability import preflight_question
+
+            preflight = preflight_question(question)
+            if preflight is not None:
+                cache.set(id=cache_id, field="question", value=question)
+                return jsonify({**preflight, "id": cache_id})
+
+            try:
+                sql = vn.generate_sql(
+                    question=question, allow_llm_to_see_data=allow_llm
+                )
+            except Exception as exc:  # noqa: BLE001
+                from business_analyzer.ai.answer_quality import (
+                    classify_exception,
+                    public_message,
+                )
+
+                kind = classify_exception(exc)
+                payload = {
+                    "type": "error",
+                    "id": cache_id,
+                    "ok": False,
+                    "failure_kind": kind,
+                    "error": public_message(kind),
+                }
+                provider_failure = getattr(exc, "code", None)
+                if isinstance(provider_failure, str):
+                    payload["provider_failure"] = provider_failure
+                cache.set(id=cache_id, field="question", value=question)
+                return jsonify(payload)
             report_result = (
                 vn.pop_manager_report_result()
                 if hasattr(vn, "pop_manager_report_result")

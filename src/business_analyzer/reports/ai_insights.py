@@ -759,7 +759,6 @@ no inventes hallazgos, problemas de calidad ni cifras que no aparezcan arriba.
             client,
             model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
             os.getenv("BI_GROQ_ALTERNATE", "openai/gpt-oss-120b"),
-            os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b"),
         )
         messages = [
             {

@@ -230,7 +230,6 @@ class LLMMixin:
                 self.ai_client,
                 ai_config["model"],
                 os.getenv("BI_GROQ_ALTERNATE", "openai/gpt-oss-120b"),
-                os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b"),
             )
 
         # 1. ChromaDB for RAG (local, private, fast)

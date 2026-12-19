@@ -165,6 +165,15 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         if generated.get("failure_kind"):
             return generated
+        if generated.get("type") == "error" or generated.get("ok") is False:
+            refused = {
+                "ok": False,
+                "failure_kind": generated.get("failure_kind") or "ai",
+            }
+            provider_failure = generated.get("provider_failure")
+            if isinstance(provider_failure, str):
+                refused["provider_failure"] = provider_failure
+            return refused
         if generated.get("type") == "text":
             return {"ok": True, "type": "text", "text": generated.get("text")}
         sql = generated.get("text")

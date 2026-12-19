@@ -1,7 +1,7 @@
 """Extra failover cases: timeouts, malformed replies, SQL is never executed."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -31,7 +31,7 @@ def answer(content="SELECT 1", reason="stop"):
 def router():
     reset()
     client = Mock()
-    route = fo.GroqFailover(client, "first", "second", "local")
+    route = fo.GroqFailover(client, "first", "second")
     return route
 
 
@@ -39,11 +39,12 @@ def router():
     "error",
     [TimeoutError("timed out"), status(401), status(500), status(408)],
 )
-def test_timeout_auth_and_server_errors_use_local(router, error):
+def test_timeout_auth_and_server_errors_fail_safely(router, error):
     router.client.chat.completions.create.side_effect = error
-    with patch.object(router, "_local_reply", return_value="SELECT 9") as local:
-        assert router.generate(PROMPT, 0) == "SELECT 9"
-    local.assert_called_once()
+    with pytest.raises(fo.GenerationUnavailable) as exc:
+        router.generate(PROMPT, 0)
+    assert exc.value.code in {"timeout", "auth", "unavailable"}
+    assert router.snapshot()["local_fallback_enabled"] is False
     assert "private-test-question" not in snapshot().__repr__()
 
 
@@ -57,9 +58,10 @@ def test_malformed_completion_tries_next_model(router):
 def test_dns_failure_does_not_retry_storm(router):
     call = router.client.chat.completions.create
     call.side_effect = fo.APIConnectionError(request=REQ)
-    with patch.object(router, "_local_reply", return_value="SELECT 5"):
-        assert router.generate(PROMPT, 0) == "SELECT 5"
-        assert router.generate(PROMPT, 0) == "SELECT 5"
+    with pytest.raises(fo.GenerationUnavailable):
+        router.generate(PROMPT, 0)
+    with pytest.raises(fo.GenerationUnavailable):
+        router.generate(PROMPT, 0)
     assert call.call_count == 1
     assert router.snapshot()["state"] == "open"
 
@@ -73,10 +75,8 @@ def test_deadline_skips_local_when_clock_is_exhausted(router, monkeypatch):
         raise TimeoutError("slow")
 
     router.client.chat.completions.create.side_effect = expire
-    with patch.object(router, "_local_reply") as local:
-        with pytest.raises(fo.GenerationUnavailable):
-            router.generate(PROMPT, 0, deadline_s=46)
-        local.assert_not_called()
+    with pytest.raises(fo.GenerationUnavailable):
+        router.generate(PROMPT, 0, deadline_s=46)
 
 
 def test_failover_has_no_sql_execution_method(router):

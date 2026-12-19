@@ -1,7 +1,7 @@
 """Provider failures are handled before BI SQL validation and execution."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -30,7 +30,7 @@ def answer(content="SELECT 1", reason="stop"):
 @pytest.fixture
 def router():
     client = Mock()
-    route = fo.GroqFailover(client, "first", "second", "local")
+    route = fo.GroqFailover(client, "first", "second")
     client.with_options.assert_called_once_with(max_retries=0)
     return route
 
@@ -72,26 +72,15 @@ def test_model_specific_failure(router, error):
         status(402),
     ],
 )
-def test_outage_uses_local_without_cloud_credentials(router, error, caplog):
+def test_outage_fails_safely_without_local_model(router, error, caplog):
     call = router.client.chat.completions.create
     call.side_effect = error
-    with patch.object(fo.httpx, "Client") as factory:
-        session = factory.return_value.__enter__.return_value
-        session.post.return_value.json.return_value = {
-            "done": True,
-            "done_reason": "stop",
-            "message": {"content": "SELECT 2"},
-        }
-        assert router.generate(PROMPT, 0) == "SELECT 2"
-        assert router.generate(PROMPT, 0) == "SELECT 2"
-        assert call.call_count == 1
-        assert factory.call_count == 2
-        assert all(
-            c.kwargs == {"trust_env": False, "follow_redirects": False}
-            for c in factory.call_args_list
-        )
-        assert session.post.call_args.args == ("http://127.0.0.1:11434/api/chat",)
-        assert "headers" not in session.post.call_args.kwargs
+    with pytest.raises(fo.GenerationUnavailable):
+        router.generate(PROMPT, 0)
+    with pytest.raises(fo.GenerationUnavailable):
+        router.generate(PROMPT, 0)
+    assert call.call_count == 1
+    assert router.snapshot()["local_fallback_enabled"] is False
     assert "private-test-question" not in caplog.text
 
 
@@ -101,19 +90,27 @@ def test_outage_uses_local_without_cloud_credentials(router, error, caplog):
 def test_no_fallback_on_policy_or_request_rejection(router, error):
     call = router.client.chat.completions.create
     call.side_effect = [error]
-    with patch.object(router, "_local_reply") as local:
-        with pytest.raises(fo.GenerationUnavailable):
-            router.generate(PROMPT, 0)
-        local.assert_not_called()
-        assert call.call_count == 1
+    with pytest.raises(fo.GenerationUnavailable) as exc:
+        router.generate(PROMPT, 0)
+    assert exc.value.code == "policy"
+    assert call.call_count == 1
 
 
 def test_all_unavailable_sanitized(router):
     router.client.chat.completions.create.side_effect = status(503)
-    with patch.object(router, "_local_reply", side_effect=httpx.ReadTimeout("secret")):
-        with pytest.raises(fo.GenerationUnavailable) as exc:
-            router.generate(PROMPT, 0)
-        assert "secret" not in str(exc.value)
+    with pytest.raises(fo.GenerationUnavailable) as exc:
+        router.generate(PROMPT, 0)
+    assert "secret" not in str(exc.value)
+    assert exc.value.code == "unavailable"
+
+
+def test_quota_exhaustion_is_reported_without_local_fallback(router):
+    call = router.client.chat.completions.create
+    call.side_effect = [status(429), status(429)]
+    with pytest.raises(fo.GenerationUnavailable) as exc:
+        router.generate(PROMPT, 0)
+    assert exc.value.code == "quota"
+    assert call.call_count == 2
 
 
 @pytest.mark.parametrize("provider", [None, "groq"])

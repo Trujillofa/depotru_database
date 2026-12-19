@@ -18,6 +18,8 @@ from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
 
 QueryFn = Callable[[str], list[dict[str, Any]]]
 AskFn = Callable[[str], dict[str, Any]]
+_REFUSAL_COMPARISONS = {"unsupported", "ambiguous", "unavailable"}
+_QUOTA_CODES = {"quota", "billing"}
 
 
 def normalize_question(text: str) -> str:
@@ -162,6 +164,8 @@ def run_question(
     started = time.perf_counter()
     comparison = str(item["comparison"])
     judgment: dict[str, Any] = {"passed": False, "difference_class": "failed"}
+    answer_failure_kind: str | None = None
+    provider_failure: str | None = None
     raw_timeout = item.get("timeout_s")
     if raw_timeout is None:
         raw_timeout = os.getenv("BI_ACCEPTANCE_QUESTION_TIMEOUT", "60")
@@ -182,6 +186,13 @@ def run_question(
             else:
                 answer: dict[str, Any] | None = payload
                 kind = answer.get("failure_kind") if isinstance(answer, dict) else None
+                if isinstance(kind, str):
+                    answer_failure_kind = kind
+                raw_provider_failure = (
+                    answer.get("provider_failure") if isinstance(answer, dict) else None
+                )
+                if isinstance(raw_provider_failure, str):
+                    provider_failure = raw_provider_failure
                 if kind == "unexecuted":
                     judgment = {"passed": False, "difference_class": "not_run"}
                     answer = None
@@ -239,6 +250,8 @@ def run_question(
         "comparison": comparison,
         "difference_class": judgment["difference_class"],
         "duration_ms": elapsed,
+        "failure_kind": answer_failure_kind,
+        "provider_failure": provider_failure,
     }
     result["outcome"] = _outcome(item, result)
     return result
@@ -253,19 +266,42 @@ def summarize(results: list[dict[str, Any]], *, surface: str) -> dict[str, Any]:
         "failed": 0,
         "unexecuted": 0,
     }
+    expected_answers = 0
+    expected_refusals = 0
+    failed_answers = 0
+    failed_refusals = 0
+    unexecuted_answers = 0
+    unexecuted_refusals = 0
     for result in results:
         outcome = str(result.get("outcome") or "failed")
         if outcome not in counts:
             outcome = "failed"
         counts[outcome] += 1
-    answered = counts["supported"] + counts["failed"]
+        is_refusal = result.get("comparison") in _REFUSAL_COMPARISONS
+        if is_refusal:
+            expected_refusals += 1
+            if outcome == "failed":
+                failed_refusals += 1
+            elif outcome == "unexecuted":
+                unexecuted_refusals += 1
+        else:
+            expected_answers += 1
+            if outcome == "failed":
+                failed_answers += 1
+            elif outcome == "unexecuted":
+                unexecuted_answers += 1
     correct_refusals = (
         counts["unsupported"] + counts["ambiguous"] + counts["unavailable"]
     )
-    numerical = counts["supported"] + counts["failed"]
-    accuracy = None
-    if numerical:
-        accuracy = counts["supported"] / numerical
+    answer_accuracy = None
+    if expected_answers:
+        answer_accuracy = counts["supported"] / expected_answers
+    refusal_accuracy = None
+    if expected_refusals:
+        refusal_accuracy = correct_refusals / expected_refusals
+    overall_accuracy = None
+    if results:
+        overall_accuracy = (counts["supported"] + correct_refusals) / len(results)
     coverage = None
     if results:
         coverage = (len(results) - counts["unexecuted"]) / len(results)
@@ -274,17 +310,26 @@ def summarize(results: list[dict[str, Any]], *, surface: str) -> dict[str, Any]:
         "total": len(results),
         "supported": counts["supported"],
         "correct_supported": counts["supported"],
-        "incorrect_supported": counts["failed"],
+        "incorrect_supported": failed_answers,
         "unsupported": counts["unsupported"],
         "ambiguous": counts["ambiguous"],
         "unavailable": counts["unavailable"],
         "correct_refusals": correct_refusals,
         "failed": counts["failed"],
+        "failed_answers": failed_answers,
+        "failed_refusals": failed_refusals,
         "unexecuted": counts["unexecuted"],
-        "accuracy_denominator": answered,
-        "supported_numerical_accuracy": accuracy,
+        "unexecuted_answers": unexecuted_answers,
+        "unexecuted_refusals": unexecuted_refusals,
+        "expected_answers": expected_answers,
+        "expected_refusals": expected_refusals,
+        "accuracy_denominator": expected_answers,
+        "answer_accuracy": answer_accuracy,
+        "refusal_accuracy": refusal_accuracy,
+        "overall_accuracy": overall_accuracy,
+        "supported_numerical_accuracy": answer_accuracy,
         "capability_coverage": coverage,
-        "business_accuracy": accuracy,
+        "business_accuracy": overall_accuracy,
         "results": results,
     }
 
@@ -320,6 +365,13 @@ def combine_results(
     return summarize(ordered, surface=surface)
 
 
+def _is_quota_failure(result: dict[str, Any]) -> bool:
+    return (
+        result.get("failure_kind") == "ai"
+        and result.get("provider_failure") in _QUOTA_CODES
+    )
+
+
 def run_set(
     items: list[dict[str, Any]],
     *,
@@ -327,11 +379,27 @@ def run_set(
     ask: AskFn | None = None,
     surface: str = "engine",
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    min_interval_s: float = 0.0,
+    stop_on_quota: bool = True,
 ) -> dict[str, Any]:
     results = []
+    last_started: float | None = None
     for item in items:
+        if min_interval_s > 0 and last_started is not None:
+            wait = last_started + float(min_interval_s) - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        last_started = time.monotonic()
         result = run_question(item, query=query, ask=ask, surface=surface)
         results.append(result)
         if on_result:
             on_result(result)
-    return summarize(results, surface=surface)
+        if stop_on_quota and _is_quota_failure(result):
+            summary = summarize(results, surface=surface)
+            summary["paused"] = True
+            summary["pause_reason"] = "provider_quota"
+            return summary
+    summary = summarize(results, surface=surface)
+    summary["paused"] = False
+    summary["pause_reason"] = None
+    return summary

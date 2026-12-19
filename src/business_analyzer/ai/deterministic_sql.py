@@ -183,7 +183,7 @@ def clarification(question: str) -> str | None:
     return None
 
 
-def deterministic_sql(question: str) -> str | None:
+def _core_deterministic_sql(question: str) -> str | None:
     """Return SQL only when every part of the question is recognized."""
     text = _fold(question)
     if not text or _blocked(text) or re.search(r"\bpor\b", text):
@@ -767,3 +767,636 @@ def _where(
     parts.extend(filters)
     parts.append(f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})")
     return " AND ".join(parts)
+
+
+def deterministic_sql(question: str) -> str | None:
+    """Return proven SQL for core or extended deterministic intents."""
+    sql = _core_deterministic_sql(question)
+    if sql is not None:
+        return sql
+    return _extended_deterministic_sql(question)
+
+
+_EXT_NUMBERS = {
+    "uno": 1,
+    "dos": 2,
+    "tres": 3,
+    "cuatro": 4,
+    "cinco": 5,
+    "seis": 6,
+    "siete": 7,
+    "ocho": 8,
+    "nueve": 9,
+    "diez": 10,
+    "veinte": 20,
+}
+_EXT_ALLOWED = (
+    _ALLOWED
+    | set(_EXT_NUMBERS)
+    | {
+        "alguna",
+        "ambos",
+        "anonimizado",
+        "bruto",
+        "cada",
+        "categoria",
+        "costo",
+        "categorias",
+        "cliente",
+        "clientes",
+        "codigo",
+        "compra",
+        "compraron",
+        "conjunto",
+        "cuanto",
+        "cuanta",
+        "cuantas",
+        "devuelto",
+        "distintas",
+        "distintos",
+        "documento",
+        "documentos",
+        "facturaron",
+        "fue",
+        "hubo",
+        "informada",
+        "linea",
+        "lineas",
+        "marca",
+        "marcas",
+        "menos",
+        "muestra",
+        "negra",
+        "negativa",
+        "negativas",
+        "negativo",
+        "negativos",
+        "neta",
+        "ponderado",
+        "positiva",
+        "positivas",
+        "positivo",
+        "producto",
+        "productos",
+        "proveedor",
+        "proveedores",
+        "quedaron",
+        "subcategoria",
+        "subcategorias",
+        "sucursal",
+        "sucursales",
+        "tuvo",
+        "tuvieron",
+        "vendio",
+        "vendida",
+        "vendido",
+        "vendedor",
+        "vendedores",
+    }
+)
+_EXT_MONTH_RE = "|".join(_MONTHS)
+
+
+def _remove_span(text: str, start: int, end: int) -> str:
+    return " ".join((text[:start] + " " + text[end:]).split())
+
+
+def _ext_parse_periods(text: str) -> tuple[str, list[tuple[str, str]]] | None:
+    match = re.search(
+        rf"\b(?:entre\s+el|del)\s+(\d{{1,2}})\s+(?:y|al)\s+(?:el\s+)?"
+        rf"(\d{{1,2}})\s+de\s+({_EXT_MONTH_RE})\s+de\s+(20\d{{2}})\b",
+        text,
+    )
+    if match:
+        first, last, month_name, year_text = match.groups()
+        year, month = int(year_text), _MONTHS[month_name]
+        first_day, last_day = int(first), int(last)
+        if not (1 <= first_day <= last_day <= 31):
+            return None
+        try:
+            start = date(year, month, first_day).isoformat()
+            if last_day == 31 and month != 12:
+                end_date = date(year, month + 1, 1)
+            else:
+                end_date = date(year, month, last_day) + date.resolution
+            end = end_date.isoformat()
+        except ValueError:
+            return None
+        return _remove_span(text, match.start(), match.end()), [(start, end)]
+    matches = list(re.finditer(rf"\b({_EXT_MONTH_RE})\s+(?:de\s+)?(20\d{{2}})\b", text))
+    if matches:
+        windows: list[tuple[str, str]] = []
+        work = text
+        for found in reversed(matches):
+            month = _MONTHS[found.group(1)]
+            year = int(found.group(2))
+            windows.append(_window(year, month))
+            work = _remove_span(work, found.start(), found.end())
+        windows.reverse()
+        return work, windows
+    years = list(
+        re.finditer(
+            r"\b(?:en\s+)?(?:el\s+)?(?:del\s+)?ano\s+(?:de\s+)?(20\d{2})\b",
+            text,
+        )
+    )
+    if len(years) == 1:
+        year = int(years[0].group(1))
+        work = _remove_span(text, years[0].start(), years[0].end())
+        return work, [(f"{year:04d}-01-01", f"{year + 1:04d}-01-01")]
+    return None
+
+
+def _ext_ranges_closed(ranges: list[tuple[str, str]]) -> bool:
+    today = _business_today()
+    cutoff = f"{today.year:04d}-{today.month:02d}-01"
+    return all(end <= cutoff for _start, end in ranges)
+
+
+def _ext_find_branches(text: str) -> list[tuple[int, str, str]]:
+    found: list[tuple[int, str, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for phrase, code in sorted(_BRANCHES, key=lambda pair: -len(pair[0])):
+        for match in re.finditer(rf"\b{re.escape(phrase)}\b", text):
+            if any(
+                not (match.end() <= left or match.start() >= right)
+                for left, right in occupied
+            ):
+                continue
+            occupied.append((match.start(), match.end()))
+            found.append((match.start(), phrase, code))
+    found.sort()
+    return found
+
+
+def _ext_branch(
+    text: str,
+) -> tuple[str | None, list[str] | None, str]:
+    codes_found = re.findall(r"\b(fed|fef|fet)\b", text)
+    if len(set(codes_found)) >= 2:
+        codes = sorted({code.upper() for code in codes_found})
+        cleaned = re.sub(r"\b(fed|fef|fet|sucursal(?:es)?)\b", " ", text)
+        return None, codes, " ".join(cleaned.split())
+    matches = _ext_find_branches(text)
+    if not matches:
+        return None, None, text
+    start, phrase, code = matches[0]
+    cleaned = _remove_span(text, start, start + len(phrase))
+    return code, None, cleaned
+
+
+def _ext_category_filter(text: str) -> tuple[str | None, str]:
+    if "sin categoria informada" in text:
+        return (
+            "NULLIF(LTRIM(RTRIM(categoria)), '') IS NULL",
+            text.replace("sin categoria informada", " "),
+        )
+    if "con categoria informada" in text:
+        return (
+            "NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL",
+            text.replace("con categoria informada", " "),
+        )
+    return None, text
+
+
+def _ext_qty_filters(text: str) -> list[str]:
+    filters: list[str] = []
+    if re.search(r"cantidad(?:es)?\s+negativ[oa]s?", text) or "devuelto" in text:
+        filters.append("Cantidad < 0")
+    if re.search(r"cantidad(?:es)?\s+positiv[oa]s?", text):
+        filters.append("Cantidad > 0")
+    return filters
+
+
+def _ext_leftover_ok(text: str, extra: set[str] | None = None) -> bool:
+    allowed = _EXT_ALLOWED | (extra or set())
+    return all(token in allowed for token in text.split())
+
+
+def _ext_scalar_metric(text: str) -> tuple[str, list[str]] | None:
+    explicit_sin = "sin iva" in text
+    explicit_con = "con iva" in text
+    if "marcas distintas" in text:
+        return (
+            "COUNT(DISTINCT UPPER(LTRIM(RTRIM(marca))))",
+            ["NULLIF(LTRIM(RTRIM(marca)), '') IS NOT NULL"],
+        )
+    if "subcategorias distintas" in text:
+        return (
+            "COUNT(DISTINCT UPPER(LTRIM(RTRIM(subcategoria))))",
+            ["NULLIF(LTRIM(RTRIM(subcategoria)), '') IS NOT NULL"],
+        )
+    if "categorias distintas" in text:
+        return (
+            "COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria))))",
+            ["NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL"],
+        )
+    if "vendedores distintos" in text:
+        return (
+            "COUNT(DISTINCT vendedor_codigo)",
+            [
+                "NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') "
+                "IS NOT NULL"
+            ],
+        )
+    if "clientes distintos" in text:
+        return (
+            "COUNT(DISTINCT TercerosID)",
+            ["TercerosID IS NOT NULL"],
+        )
+    if (
+        "lineas" in text
+        and re.search(r"cantidad(?:es)?\s+negativ", text)
+        and re.search(r"\b(cuantas?|numero)\b|cantidad\s+de\b", text)
+    ):
+        return ("COUNT(*)", [])
+    if "documentos" in text:
+        extra = [
+            "NumeroDocumento IS NOT NULL",
+            "COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento))",
+        ]
+        # Caller separates expression/filters from this marker convention.
+        return (extra[1], [extra[0]])
+    if (
+        "iva" in text
+        and not explicit_sin
+        and not explicit_con
+        and re.search(r"\biva\b", text)
+    ):
+        return ("CAST(SUM(TotalMasIva - TotalSinIva) AS decimal(18, 2))", [])
+    if "margen" in text and ("bruto" in text or "ponderado" in text):
+        return (
+            "CAST(SUM(TotalSinIva - ValorCosto) / "
+            "NULLIF(SUM(TotalSinIva), 0) AS decimal(18, 6))",
+            [],
+        )
+    if "utilidad" in text or "ganancia" in text:
+        return ("CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))", [])
+    if "costo de ventas" in text:
+        return ("CAST(SUM(ValorCosto) AS decimal(18, 2))", [])
+    if "cantidad neta" in text:
+        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
+    if "devuelto" in text or (
+        ("cantidad negativa" in text or "cantidades negativas" in text)
+        and ("valor" in text or "venta" in text)
+    ):
+        return ("CAST(SUM(TotalSinIva) AS decimal(18, 2))", [])
+    if "cantidad negativa" in text or "cantidades negativas" in text:
+        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
+    if re.search(r"cantidad(?:es)?\s+positiv", text) and (
+        "venta" in text or "valor" in text
+    ):
+        return ("CAST(SUM(TotalSinIva) AS decimal(18, 2))", [])
+    if explicit_sin or explicit_con:
+        column = "TotalMasIva" if explicit_con else "TotalSinIva"
+        return (f"CAST(SUM({column}) AS decimal(18, 2))", [])
+    return None
+
+
+def _ext_rank(text: str) -> int | None:
+    match = re.search(
+        r"\b(\d{1,2}|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|veinte)\b",
+        text,
+    )
+    if not match:
+        match = re.search(r"\b(top|mejores|peores|primeros)\b", text)
+        if not match:
+            return None
+        return 5
+    token = match.group(1)
+    value = int(token) if token.isdigit() else _EXT_NUMBERS[token]
+    return value if 1 <= value <= 20 else None
+
+
+def _ext_structured(
+    raw: str,
+    work: str,
+    ranges: list[tuple[str, str]],
+    branch: str | None,
+    branch_list: list[str] | None,
+    filters: list[str],
+) -> str | None:
+    if "sucursales" in raw and "lineas" in raw:
+        codes = branch_list or ["FED", "FEF", "FET"]
+        extra = filters + [f"DocumentosCodigo IN ('{', '.join(codes)}')"]
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            "SELECT DISTINCT DocumentosCodigo AS clave FROM banco_datos "
+            f"WHERE {where}"
+        )
+    if "cada sucursal" in raw:
+        if "utilidad" in raw or "ganancia" in raw:
+            value = "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
+            extra = filters + ["DocumentosCodigo IS NOT NULL"]
+        elif "venta" in raw and "sin iva" in raw:
+            value = "CAST(SUM(TotalSinIva) AS decimal(18, 2))"
+            extra = filters
+        else:
+            return None
+        if branch_list:
+            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            "SELECT DocumentosCodigo AS clave, "
+            f"{value} AS valor FROM banco_datos WHERE {where} "
+            "GROUP BY DocumentosCodigo"
+        )
+    if "cada categoria" in raw and ("utilidad" in raw or "ganancia" in raw):
+        extra = filters + ["categoria IS NOT NULL"]
+        if branch_list:
+            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            "SELECT categoria AS clave, "
+            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY categoria"
+        )
+    if (
+        "productos" in raw
+        and ("utilidad" in raw or "ganancia" in raw)
+        and ("menor" in raw or "peores" in raw or "mayor" in raw)
+    ):
+        rank = _ext_rank(raw)
+        if rank is None:
+            return None
+        direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
+        extra = filters + ["ArticulosCodigo IS NOT NULL"]
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            f"SELECT TOP {rank} ArticulosCodigo AS clave, "
+            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY ArticulosCodigo "
+            f"ORDER BY valor {direction}, clave ASC"
+        )
+    if "categorias" in raw and (
+        "mayor" in raw or "menor" in raw or "top" in raw or "peores" in raw
+    ):
+        rank = _ext_rank(raw)
+        if rank is None:
+            return None
+        value = (
+            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
+            if "utilidad" in raw or "ganancia" in raw
+            else "CAST(SUM(TotalSinIva) AS decimal(18, 2))"
+        )
+        direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
+        extra = filters + ["NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL"]
+        if branch_list:
+            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            f"SELECT TOP {rank} UPPER(LTRIM(RTRIM(categoria))) AS clave, "
+            f"{value} AS valor FROM banco_datos WHERE {where} "
+            "GROUP BY UPPER(LTRIM(RTRIM(categoria))) "
+            f"ORDER BY valor {direction}, clave ASC"
+        )
+    if "proveedores" in raw and ("mayor" in raw or "top" in raw or "primeros" in raw):
+        rank = _ext_rank(raw)
+        if rank is None:
+            return None
+        extra = filters + ["proveedor IS NOT NULL"]
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            f"SELECT TOP {rank} proveedor AS clave, "
+            "CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY proveedor "
+            "ORDER BY valor DESC, clave ASC"
+        )
+    return None
+
+
+def _ext_special(text: str) -> str | None:
+    if "conjunto anonimizado de clientes" in text:
+        parsed = _ext_parse_periods(text)
+        if not parsed or not _ext_ranges_closed(parsed[1]):
+            return None
+        where = _where(
+            parsed[1],
+            ["TercerosID IS NOT NULL"],
+            None,
+            branch_negative=False,
+            exclude_returns=False,
+        )
+        return (
+            "SELECT DISTINCT CONVERT(varchar(64), "
+            "HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave "
+            f"FROM banco_datos WHERE {where}"
+        )
+    if "cada mes" in text and "hasta" in text:
+        match = re.search(
+            rf"\bcada\s+mes\s+de\s+(20\d{{2}})\s+hasta\s+({_EXT_MONTH_RE})\b",
+            text,
+        )
+        if not match:
+            return None
+        year = int(match.group(1))
+        month = _MONTHS[match.group(2)]
+        end = _window(year, month)[1]
+        today = _business_today()
+        if end > f"{today.year:04d}-{today.month:02d}-01":
+            return None
+        start = f"{year:04d}-01-01"
+        where = _where(
+            [(start, end)],
+            ["MONTH(Fecha) IS NOT NULL"],
+            None,
+            branch_negative=False,
+            exclude_returns=False,
+        )
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            "CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha)"
+        )
+    if "entre" in text and "compara" in text:
+        parsed = _ext_parse_periods(text)
+        if not parsed or len(parsed[1]) != 1 or not _ext_ranges_closed(parsed[1]):
+            return None
+        work, ranges = parsed
+        branches = _ext_find_branches(work)
+        if len(branches) < 2:
+            return None
+        first = branches[0][2]
+        second = branches[1][2]
+        if first == second or "sin iva" not in text:
+            return None
+        where = _where(
+            ranges,
+            [],
+            None,
+            branch_negative=False,
+            exclude_returns=False,
+        )
+        return (
+            f"SELECT CAST(SUM(CASE WHEN DocumentosCodigo = '{first}' "
+            "THEN TotalSinIva END) AS decimal(18, 2)) AS valor_a, "
+            f"CAST(SUM(CASE WHEN DocumentosCodigo = '{second}' "
+            "THEN TotalSinIva END) AS decimal(18, 2)) AS valor_b "
+            f"FROM banco_datos WHERE {where}"
+        )
+    return None
+
+
+def _extended_deterministic_sql(question: str) -> str | None:
+    raw = _fold(question)
+    if not raw or _blocked(raw) or re.search(r"\bpor\b", raw):
+        return None
+    multi_branch = (
+        len(set(re.findall(r"\b(fed|fef|fet)\b", raw))) >= 2 and "sucursal" in raw
+    )
+    if re.search(r"\bo\b", raw) and not multi_branch:
+        return None
+    if re.search(r"\bcada\b", raw) and not (
+        any(phrase in raw for phrase in ("cada sucursal", "cada categoria"))
+        or ("cada mes" in raw and "hasta" in raw)
+    ):
+        return None
+    if re.search(r"\bfacturas?\b", raw):
+        return None
+    if "devoluc" in raw:
+        return None
+    if re.search(r"\bventas?\b", raw) and any(
+        word in raw for word in ("margen", "utilidad", "ganancia")
+    ):
+        return None
+    if re.search(r"\b(?:negativ[oa]s?|positiv[oa]s?)\b", raw) and not (
+        re.search(r"\bcantidad(?:es)?\s+(?:negativ|positiv)", raw)
+        or ("productos" in raw and "utilidad" in raw and re.search(r"negativ", raw))
+    ):
+        return None
+    if re.search(
+        r"\b(?:marca|proveedor|articulo|producto|bodega)\s+"
+        r"(?!distintas?\b|con\b|que\b)[a-z0-9]{2,24}\b",
+        raw,
+    ):
+        return None
+    special = _ext_special(raw)
+    if special is not None:
+        return special
+    parsed = _ext_parse_periods(raw)
+    if parsed is None:
+        return None
+    work, ranges = parsed
+    if not _ext_ranges_closed(ranges):
+        return None
+    branch_matches = _ext_find_branches(work)
+    branch, branch_list, work = _ext_branch(work)
+    if branch_list is None and len(branch_matches) > 1:
+        return None
+    category_filter, work = _ext_category_filter(work)
+    qty_filters = _ext_qty_filters(raw)
+    filters = ([category_filter] if category_filter else []) + qty_filters
+
+    structured = _ext_structured(raw, work, ranges, branch, branch_list, filters)
+    if structured is not None:
+        return structured
+
+    # Count products with negative gross profit.
+    if (
+        "productos" in raw
+        and ("utilidad" in raw or "ganancia" in raw)
+        and re.search(r"negativ[oa]s?", raw)
+        and len(ranges) == 1
+    ):
+        where = _where(
+            ranges, filters, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            "SELECT COUNT(*) AS valor FROM (SELECT ArticulosCodigo "
+            f"FROM banco_datos WHERE {where} "
+            "GROUP BY ArticulosCodigo "
+            "HAVING SUM(TotalSinIva - ValorCosto) < 0) negativos"
+        )
+
+    # Customers with at least N distinct documents.
+    freq = re.search(
+        r"al\s+menos\s+(\d{1,2}|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+documentos?",
+        raw,
+    )
+    if freq and "clientes" in raw:
+        token = freq.group(1)
+        minimum = int(token) if token.isdigit() else _EXT_NUMBERS[token]
+        extra = filters + ["TercerosID IS NOT NULL", "NumeroDocumento IS NOT NULL"]
+        if branch_list:
+            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        return (
+            "SELECT COUNT(*) AS valor FROM (SELECT TercerosID "
+            f"FROM banco_datos WHERE {where} GROUP BY TercerosID "
+            "HAVING COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', "
+            f"NumeroDocumento)) >= {minimum}) frecuentes"
+        )
+
+    if len(ranges) == 2:
+        metric: str | None = None
+        column: str | None = None
+        if "utilidad" in raw or "ganancia" in raw:
+            metric, column = "profit", "(TotalSinIva - ValorCosto)"
+        elif "documentos" in raw:
+            metric = "docs"
+        elif "iva" in raw and "sin iva" not in raw and "con iva" not in raw:
+            metric, column = "tax", "(TotalMasIva - TotalSinIva)"
+        elif "venta" in raw and ("sin iva" in raw or "con iva" in raw):
+            metric = "sales_con" if "con iva" in raw else "sales_sin"
+            column = "TotalMasIva" if metric == "sales_con" else "TotalSinIva"
+        elif "compara" in raw and "sin iva" in raw:
+            metric, column = "sales_sin", "TotalSinIva"
+        if metric is None:
+            return None
+        extra = list(filters)
+        if branch_list:
+            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        if metric == "docs":
+            extra.append("NumeroDocumento IS NOT NULL")
+        where = _where(
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
+        )
+        left, right = ranges
+        if metric == "docs":
+            left_expr = (
+                "COUNT(DISTINCT CASE WHEN Fecha >= "
+                f"'{left[0]}' AND Fecha < '{left[1]}' THEN "
+                "CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
+            )
+            right_expr = (
+                "COUNT(DISTINCT CASE WHEN Fecha >= "
+                f"'{right[0]}' AND Fecha < '{right[1]}' THEN "
+                "CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
+            )
+        else:
+            assert column is not None
+            left_expr = _period_sum(column, left, "valor_a")
+            right_expr = _period_sum(column, right, "valor_b")
+            left_expr = left_expr.replace(" AS valor_a", "")
+            right_expr = right_expr.replace(" AS valor_b", "")
+        return (
+            f"SELECT {left_expr} AS valor_a, {right_expr} AS valor_b "
+            f"FROM banco_datos WHERE {where}"
+        )
+
+    if not _ext_leftover_ok(work, set()):
+        return None
+
+    scalar = _ext_scalar_metric(raw)
+    if scalar is None:
+        return None
+    expr, metric_filters = scalar
+    extra = list(filters) + list(metric_filters)
+    if branch_list:
+        extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+    where = _where(ranges, extra, branch, branch_negative=False, exclude_returns=False)
+    return f"SELECT {expr} AS valor FROM banco_datos WHERE {where}"

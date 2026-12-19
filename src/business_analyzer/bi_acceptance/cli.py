@@ -9,13 +9,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
 _CACHE = Path(
     os.getenv("BI_ACCEPTANCE_CACHE", "~/.cache/depotru-bi-acceptance")
 ).expanduser()
+
+
+def _cache_root() -> Path:
+    return Path(os.getenv("BI_ACCEPTANCE_CACHE", str(_CACHE))).expanduser()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -48,6 +54,12 @@ def _live_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=float(os.getenv("BI_ACCEPTANCE_REQUEST_INTERVAL_S", "0")),
+    )
+    parser.add_argument("--continue-on-quota", action="store_true")
 
 
 def _prepare_import_env() -> None:
@@ -112,17 +124,35 @@ def _public_summary(summary: dict) -> dict:
             "ambiguous",
             "unavailable",
             "failed",
+            "failed_answers",
+            "failed_refusals",
             "unexecuted",
+            "unexecuted_answers",
+            "unexecuted_refusals",
+            "expected_answers",
+            "expected_refusals",
             "accuracy_denominator",
             "correct_supported",
             "incorrect_supported",
             "correct_refusals",
+            "answer_accuracy",
+            "refusal_accuracy",
+            "overall_accuracy",
             "supported_numerical_accuracy",
             "capability_coverage",
             "business_accuracy",
+            "paused",
+            "pause_reason",
         )
         if key in summary
     }
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def _live(args: argparse.Namespace, items: list[dict]) -> int:
@@ -139,45 +169,81 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
 
     selected = list(SURFACES) if args.surface == "all" else [args.surface]
     resume = args.resume or args.command == "resume"
+    cache_root = _cache_root()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + f"-{os.getpid()}"
+    run_dir = cache_root / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, Any] = {
+        "schema": 1,
+        "run_id": run_id,
+        "mode": args.command,
+        "surfaces": selected,
+        "question_ids": [str(item["id"]) for item in items],
+        "limit": int(args.limit),
+        "resume": bool(resume),
+        "interval_s": float(args.interval),
+        "continue_on_quota": bool(args.continue_on_quota),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "contexts": {surface: _context(surface).__dict__ for surface in selected},
+    }
     summaries = []
-    for surface in selected:
-        checkpoint = Checkpoint(
-            _CACHE / f"{surface}-checkpoint.json", _context(surface)
-        )
-        pending = checkpoint.pending(items) if resume else list(items)
-        reused = checkpoint.reused_results(items) if resume else []
-        ask = ask_for(surface)
+    try:
+        for surface in selected:
+            checkpoint = Checkpoint(
+                cache_root / f"{surface}-checkpoint.json", _context(surface)
+            )
+            pending = checkpoint.pending(items) if resume else list(items)
+            reused = checkpoint.reused_results(items) if resume else []
+            ask = ask_for(surface)
 
-        def _remember(result: dict, checkpoint: Checkpoint = checkpoint) -> None:
-            checkpoint.record(result)
+            def _remember(result: dict, checkpoint: Checkpoint = checkpoint) -> None:
+                checkpoint.record(result)
 
-        fresh = _acceptance().run_set(
-            pending,
-            query=_query,
-            ask=ask,
-            surface=surface,
-            on_result=_remember,
-        )
-        summary = _acceptance().combine_results(
-            items,
-            fresh.get("results") or [],
-            reused,
-            surface=surface,
-        )
-        artifact = _CACHE / f"{surface}-latest.json"
-        artifact.parent.mkdir(parents=True, exist_ok=True)
-        temporary = artifact.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        os.replace(temporary, artifact)
-        public = _public_summary(summary)
-        public["executed_now"] = len(pending)
-        public["reused_success"] = len(reused)
-        summaries.append(public)
+            fresh = _acceptance().run_set(
+                pending,
+                query=_query,
+                ask=ask,
+                surface=surface,
+                on_result=_remember,
+                min_interval_s=float(args.interval),
+                stop_on_quota=not bool(args.continue_on_quota),
+            )
+            summary = _acceptance().combine_results(
+                items,
+                fresh.get("results") or [],
+                reused,
+                surface=surface,
+            )
+            if fresh.get("paused"):
+                summary["paused"] = True
+                summary["pause_reason"] = fresh.get("pause_reason")
+            else:
+                summary["paused"] = False
+                summary["pause_reason"] = None
+            artifact = cache_root / f"{surface}-latest.json"
+            _write_json(artifact, summary)
+            _write_json(run_dir / f"{surface}-summary.json", summary)
+            if checkpoint.path.exists():
+                shutil.copy2(checkpoint.path, run_dir / f"{surface}-checkpoint.json")
+            public = _public_summary(summary)
+            public["executed_now"] = len(fresh.get("results") or [])
+            public["reused_success"] = len(reused)
+            summaries.append(public)
+    except Exception as exc:
+        manifest["finished_at"] = datetime.now(timezone.utc).isoformat()
+        manifest["error_type"] = type(exc).__name__
+        _write_json(run_dir / "manifest.json", manifest)
+        raise
+    manifest["finished_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["summaries"] = summaries
+    manifest["paused"] = any(item.get("paused") for item in summaries)
+    _write_json(run_dir / "manifest.json", manifest)
     print(
         json.dumps(
             {
                 "mode": "live",
                 "surfaces_exercised": selected,
+                "run_dir": str(run_dir),
                 "summaries": summaries,
             },
             indent=2,

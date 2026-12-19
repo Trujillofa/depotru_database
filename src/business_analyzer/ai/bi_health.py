@@ -37,7 +37,7 @@ def collect_health(
         "provider": {
             "name": os.getenv("AI_PROVIDER", ""),
             "failover_enabled": failover,
-            "local_model_configured": bool(os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b")),
+            "local_fallback_enabled": False,
         },
         "telemetry": telemetry_snapshot(),
     }

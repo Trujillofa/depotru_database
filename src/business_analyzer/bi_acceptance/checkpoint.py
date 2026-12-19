@@ -159,6 +159,11 @@ def _attempt(result: dict[str, Any], context: RunContext) -> dict[str, Any]:
         "comparison": result.get("comparison"),
         "category": result.get("category"),
         "failure_kind": failure if isinstance(failure, str) else None,
+        "provider_failure": (
+            result.get("provider_failure")
+            if isinstance(result.get("provider_failure"), str)
+            else None
+        ),
         "dataset_fingerprint": context.dataset_fingerprint,
         "code_revision": context.code_revision,
         "reference_version": context.reference_version,
@@ -178,6 +183,8 @@ def _result_from_receipt(
         "difference_class": receipt.get("difference_class"),
         "outcome": receipt.get("outcome")
         or ("supported" if receipt.get("passed") else "failed"),
+        "failure_kind": receipt.get("failure_kind"),
+        "provider_failure": receipt.get("provider_failure"),
         "reused": True,
     }
 

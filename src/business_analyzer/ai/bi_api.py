@@ -1256,6 +1256,9 @@ def _after_model_failure(
         return fallback
     if failure.get("failure_kind") == "invalid_sql":
         return failure
+    provider_failure = failure.get("provider_failure")
+    if provider_failure in {"quota", "billing", "timeout", "unavailable"}:
+        return failure
     from business_analyzer.ai.deterministic_sql import clarification
 
     message = clarification(question)
@@ -1293,39 +1296,11 @@ def ask_nl(
             },
         )
 
-    from business_analyzer.ai.answer_quality import public_message
-    from business_analyzer.ai.capability import (
-        classify_business_capability,
-        definitional_answer,
-    )
+    from business_analyzer.ai.capability import preflight_question
 
-    defined = definitional_answer(q)
-    if defined:
-        return _finish_ask(
-            q,
-            {
-                "type": "text",
-                "id": ask_id,
-                "ok": True,
-                "text": defined,
-                "sql": None,
-                "columns": [],
-                "rows": [],
-                "row_count": 0,
-            },
-        )
-    refused = classify_business_capability(q)
-    if refused:
-        return _finish_ask(
-            q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": public_message(refused),
-                "ok": False,
-                "failure_kind": refused,
-            },
-        )
+    preflight = preflight_question(q)
+    if preflight is not None:
+        return _finish_ask(q, {**preflight, "id": ask_id})
 
     engine = vn if vn is not None else _get_vanna()
     try:
@@ -1343,6 +1318,16 @@ def ask_nl(
         )
 
         kind = classify_exception(exc)
+        failure = {
+            "type": "error",
+            "id": ask_id,
+            "error": public_message(kind),
+            "ok": False,
+            "failure_kind": kind,
+        }
+        provider_failure = getattr(exc, "code", None)
+        if isinstance(provider_failure, str):
+            failure["provider_failure"] = provider_failure
         return _finish_ask(
             q,
             _after_model_failure(
@@ -1350,13 +1335,7 @@ def ask_nl(
                 ask_id,
                 engine,
                 row_limit,
-                {
-                    "type": "error",
-                    "id": ask_id,
-                    "error": public_message(kind),
-                    "ok": False,
-                    "failure_kind": kind,
-                },
+                failure,
             ),
         )
 
@@ -1461,17 +1440,18 @@ def ask_nl(
         )
 
         kind = classify_exception(exc)
-        return _finish_ask(
-            q,
-            {
-                "type": "error",
-                "id": ask_id,
-                "error": public_message(kind),
-                "ok": False,
-                "failure_kind": kind,
-                "sql": sql,
-            },
-        )
+        failure = {
+            "type": "error",
+            "id": ask_id,
+            "error": public_message(kind),
+            "ok": False,
+            "failure_kind": kind,
+            "sql": sql,
+        }
+        provider_failure = getattr(exc, "code", None)
+        if isinstance(provider_failure, str):
+            failure["provider_failure"] = provider_failure
+        return _finish_ask(q, failure)
 
     columns, rows = _dataframe_to_rows(df, limit=row_limit)
     total = None
