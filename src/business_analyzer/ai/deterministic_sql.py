@@ -849,9 +849,12 @@ _EXT_ALLOWED = (
         "sucursales",
         "tuvo",
         "tuvieron",
+        "vendimos",
+        "vendieron",
         "vendio",
         "vendida",
         "vendido",
+        "costos",
         "vendedor",
         "vendedores",
     }
@@ -934,17 +937,17 @@ def _ext_find_branches(text: str) -> list[tuple[int, str, str]]:
 def _ext_branch(
     text: str,
 ) -> tuple[str | None, list[str] | None, str]:
-    codes_found = re.findall(r"\b(fed|fef|fet)\b", text)
-    if len(set(codes_found)) >= 2:
-        codes = sorted({code.upper() for code in codes_found})
-        cleaned = re.sub(r"\b(fed|fef|fet|sucursal(?:es)?)\b", " ", text)
-        return None, codes, " ".join(cleaned.split())
     matches = _ext_find_branches(text)
     if not matches:
         return None, None, text
-    start, phrase, code = matches[0]
-    cleaned = _remove_span(text, start, start + len(phrase))
-    return code, None, cleaned
+    codes = sorted({code for _start, _phrase, code in matches})
+    cleaned = text
+    for start, phrase, _code in sorted(matches, key=lambda item: item[0], reverse=True):
+        cleaned = _remove_span(cleaned, start, start + len(phrase))
+    if len(codes) >= 2:
+        cleaned = re.sub(r"\b(?:sucursal(?:es)?|sede(?:s)?)\b", " ", cleaned)
+        return None, codes, " ".join(cleaned.split())
+    return codes[0], None, " ".join(cleaned.split())
 
 
 def _ext_category_filter(text: str) -> tuple[str | None, str]:
@@ -975,84 +978,147 @@ def _ext_leftover_ok(text: str, extra: set[str] | None = None) -> bool:
     return all(token in allowed for token in text.split())
 
 
+_EXT_AGG_COLUMNS = {
+    "sales_sin": "TotalSinIva",
+    "sales_con": "TotalMasIva",
+    "cost": "ValorCosto",
+    "profit": "(TotalSinIva - ValorCosto)",
+    "tax": "(TotalMasIva - TotalSinIva)",
+}
+_EXT_SALES_RE = re.compile(r"\bventas?\b|\bvend(?:i|io|ida|ido|idas|idos|imos|ieron)\b")
+
+
+def _ext_financial_kind(text: str) -> str | None:
+    """Resolve one explicit financial metric; reject conflicts and lost tax mode."""
+    explicit_sin = "sin iva" in text
+    explicit_con = "con iva" in text
+    if explicit_sin and explicit_con:
+        return None
+    iva_mentions = len(re.findall(r"\biva\b", text))
+    qualifier_mentions = int(explicit_sin) + int(explicit_con)
+    has_tax = iva_mentions > qualifier_mentions
+    has_margin = bool(re.search(r"\bmargen(?:es)?\b", text))
+    has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", text))
+    has_cost = bool(re.search(r"\bcostos?\b", text))
+    sales_text = re.sub(r"\bcostos?\s+de\s+ventas?\b", " ", text)
+    has_sales = bool(_EXT_SALES_RE.search(sales_text))
+    if has_tax:
+        if has_margin or has_profit or has_cost or explicit_sin or explicit_con:
+            return None
+        return "tax"
+    if has_margin:
+        if has_profit or has_cost or has_sales or explicit_sin or explicit_con:
+            return None
+        return "margin"
+    if has_profit:
+        if has_cost or has_sales or explicit_sin or explicit_con:
+            return None
+        return "profit"
+    if has_cost:
+        if has_sales or explicit_sin or explicit_con:
+            return None
+        return "cost"
+    if explicit_sin:
+        return "sales_sin"
+    if explicit_con:
+        return "sales_con"
+    return None
+
+
 def _ext_scalar_metric(text: str) -> tuple[str, list[str]] | None:
     explicit_sin = "sin iva" in text
     explicit_con = "con iva" in text
-    if "marcas distintas" in text:
-        return (
+    if explicit_sin and explicit_con:
+        return None
+    kind = _ext_financial_kind(text)
+    distinct = (
+        (
+            "marcas distintas",
             "COUNT(DISTINCT UPPER(LTRIM(RTRIM(marca))))",
             ["NULLIF(LTRIM(RTRIM(marca)), '') IS NOT NULL"],
-        )
-    if "subcategorias distintas" in text:
-        return (
+        ),
+        (
+            "subcategorias distintas",
             "COUNT(DISTINCT UPPER(LTRIM(RTRIM(subcategoria))))",
             ["NULLIF(LTRIM(RTRIM(subcategoria)), '') IS NOT NULL"],
-        )
-    if "categorias distintas" in text:
-        return (
+        ),
+        (
+            "categorias distintas",
             "COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria))))",
             ["NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL"],
-        )
-    if "vendedores distintos" in text:
-        return (
+        ),
+        (
+            "vendedores distintos",
             "COUNT(DISTINCT vendedor_codigo)",
             [
                 "NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') "
                 "IS NOT NULL"
             ],
-        )
-    if "clientes distintos" in text:
-        return (
+        ),
+        (
+            "clientes distintos",
             "COUNT(DISTINCT TercerosID)",
             ["TercerosID IS NOT NULL"],
+        ),
+    )
+    found_distinct = [
+        item for item in distinct if re.search(rf"\b{re.escape(item[0])}\b", text)
+    ]
+    if found_distinct:
+        if len(found_distinct) != 1 or kind is not None:
+            return None
+        _phrase, expr, filters = found_distinct[0]
+        return str(expr), list(filters)
+    if "documentos" in text:
+        if kind is not None:
+            return None
+        return (
+            "COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento))",
+            ["NumeroDocumento IS NOT NULL"],
         )
     if (
         "lineas" in text
         and re.search(r"cantidad(?:es)?\s+negativ", text)
         and re.search(r"\b(cuantas?|numero)\b|cantidad\s+de\b", text)
     ):
+        if kind is not None:
+            return None
         return ("COUNT(*)", [])
-    if "documentos" in text:
-        extra = [
-            "NumeroDocumento IS NOT NULL",
-            "COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', NumeroDocumento))",
-        ]
-        # Caller separates expression/filters from this marker convention.
-        return (extra[1], [extra[0]])
-    if (
-        "iva" in text
-        and not explicit_sin
-        and not explicit_con
-        and re.search(r"\biva\b", text)
+    if "cantidad neta" in text:
+        if kind is not None:
+            return None
+        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
+    has_negative = "cantidad negativa" in text or "cantidades negativas" in text
+    if "devuelto" in text or (has_negative and ("valor" in text or "venta" in text)):
+        if kind not in {None, "sales_sin", "sales_con"}:
+            return None
+        column = (
+            "TotalMasIva" if (explicit_con or kind == "sales_con") else "TotalSinIva"
+        )
+        return (f"CAST(SUM({column}) AS decimal(18, 2))", [])
+    if has_negative:
+        if kind is not None:
+            return None
+        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
+    if re.search(r"cantidad(?:es)?\s+positiv", text) and (
+        "venta" in text or "valor" in text
     ):
-        return ("CAST(SUM(TotalMasIva - TotalSinIva) AS decimal(18, 2))", [])
-    if "margen" in text and ("bruto" in text or "ponderado" in text):
+        if kind not in {None, "sales_sin", "sales_con"}:
+            return None
+        column = (
+            "TotalMasIva" if (explicit_con or kind == "sales_con") else "TotalSinIva"
+        )
+        return (f"CAST(SUM({column}) AS decimal(18, 2))", [])
+    if kind == "margin":
         return (
             "CAST(SUM(TotalSinIva - ValorCosto) / "
             "NULLIF(SUM(TotalSinIva), 0) AS decimal(18, 6))",
             [],
         )
-    if "utilidad" in text or "ganancia" in text:
-        return ("CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))", [])
-    if "costo de ventas" in text:
-        return ("CAST(SUM(ValorCosto) AS decimal(18, 2))", [])
-    if "cantidad neta" in text:
-        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
-    if "devuelto" in text or (
-        ("cantidad negativa" in text or "cantidades negativas" in text)
-        and ("valor" in text or "venta" in text)
-    ):
-        return ("CAST(SUM(TotalSinIva) AS decimal(18, 2))", [])
-    if "cantidad negativa" in text or "cantidades negativas" in text:
-        return ("CAST(SUM(Cantidad) AS decimal(18, 2))", [])
-    if re.search(r"cantidad(?:es)?\s+positiv", text) and (
-        "venta" in text or "valor" in text
-    ):
-        return ("CAST(SUM(TotalSinIva) AS decimal(18, 2))", [])
-    if explicit_sin or explicit_con:
-        column = "TotalMasIva" if explicit_con else "TotalSinIva"
-        return (f"CAST(SUM({column}) AS decimal(18, 2))", [])
-    return None
+    agg_column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+    if agg_column is None:
+        return None
+    return (f"CAST(SUM({agg_column}) AS decimal(18, 2))", [])
 
 
 def _ext_rank(text: str) -> int | None:
@@ -1082,6 +1148,8 @@ def _ext_structured(
     branch_list: list[str] | None,
     filters: list[str],
 ) -> str | None:
+    if not _ext_leftover_ok(work, set()):
+        return None
     if "sucursales" in raw and "lineas" in raw:
         codes = branch_list or ["FED", "FEF", "FET"]
         extra = filters + [_ext_in_clause(codes)]
@@ -1089,18 +1157,14 @@ def _ext_structured(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
         return (
-            "SELECT DISTINCT DocumentosCodigo AS clave FROM banco_datos "
-            f"WHERE {where}"
+            f"SELECT DISTINCT DocumentosCodigo AS clave FROM banco_datos WHERE {where}"
         )
     if "cada sucursal" in raw:
-        if "utilidad" in raw or "ganancia" in raw:
-            value = "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
-            extra = filters + ["DocumentosCodigo IS NOT NULL"]
-        elif "venta" in raw and "sin iva" in raw:
-            value = "CAST(SUM(TotalSinIva) AS decimal(18, 2))"
-            extra = filters
-        else:
+        kind = _ext_financial_kind(raw)
+        column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+        if column is None:
             return None
+        extra = filters + ["DocumentosCodigo IS NOT NULL"]
         if branch_list:
             extra.append(_ext_in_clause(branch_list))
         where = _where(
@@ -1108,10 +1172,14 @@ def _ext_structured(
         )
         return (
             "SELECT DocumentosCodigo AS clave, "
-            f"{value} AS valor FROM banco_datos WHERE {where} "
-            "GROUP BY DocumentosCodigo"
+            f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY DocumentosCodigo"
         )
-    if "cada categoria" in raw and ("utilidad" in raw or "ganancia" in raw):
+    if "cada categoria" in raw:
+        kind = _ext_financial_kind(raw)
+        column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+        if column is None:
+            return None
         extra = filters + ["categoria IS NOT NULL"]
         if branch_list:
             extra.append(_ext_in_clause(branch_list))
@@ -1120,39 +1188,41 @@ def _ext_structured(
         )
         return (
             "SELECT categoria AS clave, "
-            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor "
+            f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
             f"FROM banco_datos WHERE {where} GROUP BY categoria"
         )
-    if (
-        "productos" in raw
-        and ("utilidad" in raw or "ganancia" in raw)
-        and ("menor" in raw or "peores" in raw or "mayor" in raw)
-    ):
+    ranking_word = re.search(
+        r"\b(?:mayor(?:es)?|menor(?:es)?|peores?|top|primeros?)\b", raw
+    )
+    if "productos" in raw and ranking_word:
+        kind = _ext_financial_kind(raw)
+        column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+        if column is None:
+            return None
         rank = _ext_rank(raw)
         if rank is None:
             return None
         direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
         extra = filters + ["ArticulosCodigo IS NOT NULL"]
+        if branch_list:
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
         return (
             f"SELECT TOP {rank} ArticulosCodigo AS clave, "
-            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2)) AS valor "
+            f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
             f"FROM banco_datos WHERE {where} GROUP BY ArticulosCodigo "
             f"ORDER BY valor {direction}, clave ASC"
         )
-    if "categorias" in raw and (
-        "mayor" in raw or "menor" in raw or "top" in raw or "peores" in raw
-    ):
+    if "categorias" in raw and ranking_word:
+        kind = _ext_financial_kind(raw)
+        column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+        if column is None:
+            return None
         rank = _ext_rank(raw)
         if rank is None:
             return None
-        value = (
-            "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
-            if "utilidad" in raw or "ganancia" in raw
-            else "CAST(SUM(TotalSinIva) AS decimal(18, 2))"
-        )
         direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
         extra = filters + ["NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL"]
         if branch_list:
@@ -1162,102 +1232,182 @@ def _ext_structured(
         )
         return (
             f"SELECT TOP {rank} UPPER(LTRIM(RTRIM(categoria))) AS clave, "
-            f"{value} AS valor FROM banco_datos WHERE {where} "
+            f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} "
             "GROUP BY UPPER(LTRIM(RTRIM(categoria))) "
             f"ORDER BY valor {direction}, clave ASC"
         )
-    if "proveedores" in raw and ("mayor" in raw or "top" in raw or "primeros" in raw):
+    if "proveedores" in raw and ranking_word:
+        kind = _ext_financial_kind(raw)
+        column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+        if column is None:
+            return None
         rank = _ext_rank(raw)
         if rank is None:
             return None
+        direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
         extra = filters + ["proveedor IS NOT NULL"]
+        if branch_list:
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
         return (
             f"SELECT TOP {rank} proveedor AS clave, "
-            "CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
+            f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
             f"FROM banco_datos WHERE {where} GROUP BY proveedor "
-            "ORDER BY valor DESC, clave ASC"
+            f"ORDER BY valor {direction}, clave ASC"
         )
     return None
 
 
-def _ext_special(text: str) -> str | None:
-    if "conjunto anonimizado de clientes" in text:
-        parsed = _ext_parse_periods(text)
-        if not parsed or not _ext_ranges_closed(parsed[1]):
+def _ext_anonymous_sql(raw: str) -> str | None:
+    parsed = _ext_parse_periods(raw)
+    if not parsed or not _ext_ranges_closed(parsed[1]):
+        return None
+    if _ext_financial_kind(raw) is not None:
+        return None
+    work, ranges = parsed
+    branch, branch_list, work = _ext_branch(work)
+    if (
+        re.search(r"\b(?:sucursal(?:es)?|sede(?:s)?)\b", raw)
+        and branch is None
+        and branch_list is None
+    ):
+        return None
+    category_filter, work = _ext_category_filter(work)
+    if not _ext_leftover_ok(work, set()):
+        return None
+    filters = ([category_filter] if category_filter else []) + _ext_qty_filters(raw)
+    if branch_list:
+        filters.append(_ext_in_clause(branch_list))
+    filters.append("TercerosID IS NOT NULL")
+    where = _where(
+        ranges,
+        filters,
+        branch,
+        branch_negative=False,
+        exclude_returns=False,
+    )
+    return (
+        "SELECT DISTINCT CONVERT(varchar(64), "
+        "HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave "
+        f"FROM banco_datos WHERE {where}"
+    )
+
+
+def _ext_monthly_sql(raw: str) -> str | None:
+    match = re.search(
+        rf"\bcada\s+mes\s+de\s+(20\d{{2}})\s+hasta\s+({_EXT_MONTH_RE})\b",
+        raw,
+    )
+    if not match or raw.count("cada") != 1:
+        return None
+    year = int(match.group(1))
+    month = _MONTHS[match.group(2)]
+    end = _window(year, month)[1]
+    today = _business_today()
+    if end > f"{today.year:04d}-{today.month:02d}-01":
+        return None
+    start = f"{year:04d}-01-01"
+    work = _remove_span(raw, match.start(), match.end())
+    if _ext_parse_periods(work) is not None:
+        return None
+    branch, branch_list, work = _ext_branch(work)
+    if (
+        re.search(r"\b(?:sucursal(?:es)?|sede(?:s)?)\b", raw)
+        and branch is None
+        and branch_list is None
+    ):
+        return None
+    category_filter, work = _ext_category_filter(work)
+    if not _ext_leftover_ok(work, set()):
+        return None
+    kind = _ext_financial_kind(raw)
+    column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+    if column is None:
+        return None
+    filters = ([category_filter] if category_filter else []) + _ext_qty_filters(raw)
+    if branch_list:
+        filters.append(_ext_in_clause(branch_list))
+    where = _where(
+        [(start, end)],
+        filters + ["MONTH(Fecha) IS NOT NULL"],
+        branch,
+        branch_negative=False,
+        exclude_returns=False,
+    )
+    return (
+        "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+        f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
+        f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha)"
+    )
+
+
+def _ext_branch_comparison_sql(raw: str) -> str | None:
+    parsed = _ext_parse_periods(raw)
+    if not parsed or len(parsed[1]) != 1 or not _ext_ranges_closed(parsed[1]):
+        return None
+    work, ranges = parsed
+    matches = _ext_find_branches(work)
+    ordered: list[str] = []
+    for _start, _phrase, code in matches:
+        if code not in ordered:
+            ordered.append(code)
+    if len(ordered) != 2:
+        return None
+    cleaned = work
+    for start, phrase, _code in sorted(matches, key=lambda item: item[0], reverse=True):
+        cleaned = _remove_span(cleaned, start, start + len(phrase))
+    cleaned = re.sub(r"\b(?:entre|sucursal(?:es)?|sede(?:s)?)\b", " ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    category_filter, cleaned = _ext_category_filter(cleaned)
+    qty_filters = _ext_qty_filters(raw)
+    if not _ext_leftover_ok(cleaned, set()):
+        return None
+    filters = ([category_filter] if category_filter else []) + qty_filters
+    filters.append(_ext_in_clause(ordered))
+    kind = _ext_financial_kind(raw)
+    if "documentos" in raw:
+        if kind is not None:
             return None
+        filters.append("NumeroDocumento IS NOT NULL")
         where = _where(
-            parsed[1],
-            ["TercerosID IS NOT NULL"],
-            None,
-            branch_negative=False,
-            exclude_returns=False,
+            ranges, filters, None, branch_negative=False, exclude_returns=False
+        )
+        first, second = ordered
+        left = (
+            f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{first}' THEN "
+            "CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
+        )
+        right = (
+            f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{second}' THEN "
+            "CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
         )
         return (
-            "SELECT DISTINCT CONVERT(varchar(64), "
-            "HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave "
+            f"SELECT {left} AS valor_a, {right} AS valor_b "
             f"FROM banco_datos WHERE {where}"
         )
-    if "cada mes" in text and "hasta" in text:
-        match = re.search(
-            rf"\bcada\s+mes\s+de\s+(20\d{{2}})\s+hasta\s+({_EXT_MONTH_RE})\b",
-            text,
-        )
-        if not match:
-            return None
-        year = int(match.group(1))
-        month = _MONTHS[match.group(2)]
-        end = _window(year, month)[1]
-        today = _business_today()
-        if end > f"{today.year:04d}-{today.month:02d}-01":
-            return None
-        start = f"{year:04d}-01-01"
-        where = _where(
-            [(start, end)],
-            ["MONTH(Fecha) IS NOT NULL"],
-            None,
-            branch_negative=False,
-            exclude_returns=False,
-        )
-        return (
-            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
-            "CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor "
-            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha)"
-        )
-    if "entre" in text and "compara" in text:
-        parsed = _ext_parse_periods(text)
-        if not parsed or len(parsed[1]) != 1 or not _ext_ranges_closed(parsed[1]):
-            return None
-        work, ranges = parsed
-        branches = _ext_find_branches(work)
-        if len(branches) < 2:
-            return None
-        first = branches[0][2]
-        second = branches[1][2]
-        if first == second or "sin iva" not in text:
-            return None
-        where = _where(
-            ranges,
-            [],
-            None,
-            branch_negative=False,
-            exclude_returns=False,
-        )
-        return (
-            f"SELECT CAST(SUM(CASE WHEN DocumentosCodigo = '{first}' "
-            "THEN TotalSinIva END) AS decimal(18, 2)) AS valor_a, "
-            f"CAST(SUM(CASE WHEN DocumentosCodigo = '{second}' "
-            "THEN TotalSinIva END) AS decimal(18, 2)) AS valor_b "
-            f"FROM banco_datos WHERE {where}"
-        )
-    return None
+    column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+    if column is None:
+        return None
+    where = _where(ranges, filters, None, branch_negative=False, exclude_returns=False)
+    first, second = ordered
+    return (
+        f"SELECT CAST(SUM(CASE WHEN DocumentosCodigo = '{first}' "
+        f"THEN {column} END) AS decimal(18, 2)) AS valor_a, "
+        f"CAST(SUM(CASE WHEN DocumentosCodigo = '{second}' "
+        f"THEN {column} END) AS decimal(18, 2)) AS valor_b "
+        f"FROM banco_datos WHERE {where}"
+    )
 
 
 def _extended_deterministic_sql(question: str) -> str | None:
     raw = _fold(question)
     if not raw or _blocked(raw) or re.search(r"\bpor\b", raw):
+        return None
+    negation = raw.replace("sin iva", " ").replace("sin categoria informada", " ")
+    if re.search(r"\bsin\b", negation):
         return None
     multi_branch = (
         len(set(re.findall(r"\b(fed|fef|fet)\b", raw))) >= 2 and "sucursal" in raw
@@ -1288,18 +1438,33 @@ def _extended_deterministic_sql(question: str) -> str | None:
         raw,
     ):
         return None
-    special = _ext_special(raw)
-    if special is not None:
-        return special
+    if "conjunto anonimizado de clientes" in raw:
+        return _ext_anonymous_sql(raw)
+    if "cada mes" in raw and "hasta" in raw:
+        return _ext_monthly_sql(raw)
+    branch_codes = {code for _start, _phrase, code in _ext_find_branches(raw)}
+    if (
+        re.search(r"\b(?:compara|comparar|comparacion|contra|versus|vs)\b", raw)
+        and len(branch_codes) >= 2
+    ):
+        return _ext_branch_comparison_sql(raw)
     parsed = _ext_parse_periods(raw)
     if parsed is None:
         return None
     work, ranges = parsed
     if not _ext_ranges_closed(ranges):
         return None
-    branch_matches = _ext_find_branches(work)
     branch, branch_list, work = _ext_branch(work)
-    if branch_list is None and len(branch_matches) > 1:
+    if branch_list is not None and not (
+        "cada sucursal" in raw or ("sucursales" in raw and "lineas" in raw)
+    ):
+        return None
+    if (
+        re.search(r"\b(?:sucursal(?:es)?|sede(?:s)?)\b", raw)
+        and branch is None
+        and branch_list is None
+        and "cada sucursal" not in raw
+    ):
         return None
     category_filter, work = _ext_category_filter(work)
     qty_filters = _ext_qty_filters(raw)
@@ -1312,12 +1477,17 @@ def _extended_deterministic_sql(question: str) -> str | None:
     # Count products with negative gross profit.
     if (
         "productos" in raw
-        and ("utilidad" in raw or "ganancia" in raw)
+        and _ext_financial_kind(raw) == "profit"
         and re.search(r"negativ[oa]s?", raw)
         and len(ranges) == 1
     ):
+        if not _ext_leftover_ok(work, set()):
+            return None
+        extra = list(filters)
+        if branch_list:
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
-            ranges, filters, branch, branch_negative=False, exclude_returns=False
+            ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
         return (
             "SELECT COUNT(*) AS valor FROM (SELECT ArticulosCodigo "
@@ -1328,10 +1498,13 @@ def _extended_deterministic_sql(question: str) -> str | None:
 
     # Customers with at least N distinct documents.
     freq = re.search(
-        r"al\s+menos\s+(\d{1,2}|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+documentos?",
+        r"al\s+menos\s+(\d{1,2}|uno|dos|tres|cuatro|cinco|seis|siete|"
+        r"ocho|nueve|diez)\s+documentos?",
         raw,
     )
     if freq and "clientes" in raw:
+        if _ext_financial_kind(raw) is not None or not _ext_leftover_ok(work, set()):
+            return None
         token = freq.group(1)
         minimum = int(token) if token.isdigit() else _EXT_NUMBERS[token]
         extra = filters + ["TercerosID IS NOT NULL", "NumeroDocumento IS NOT NULL"]
@@ -1348,20 +1521,17 @@ def _extended_deterministic_sql(question: str) -> str | None:
         )
 
     if len(ranges) == 2:
-        metric: str | None = None
+        kind = _ext_financial_kind(raw)
+        metric = "docs" if "documentos" in raw else None
         column: str | None = None
-        if "utilidad" in raw or "ganancia" in raw:
-            metric, column = "profit", "(TotalSinIva - ValorCosto)"
-        elif "documentos" in raw:
-            metric = "docs"
-        elif "iva" in raw and "sin iva" not in raw and "con iva" not in raw:
-            metric, column = "tax", "(TotalMasIva - TotalSinIva)"
-        elif "venta" in raw and ("sin iva" in raw or "con iva" in raw):
-            metric = "sales_con" if "con iva" in raw else "sales_sin"
-            column = "TotalMasIva" if metric == "sales_con" else "TotalSinIva"
-        elif "compara" in raw and "sin iva" in raw:
-            metric, column = "sales_sin", "TotalSinIva"
-        if metric is None:
+        if metric == "docs":
+            if kind is not None:
+                return None
+        else:
+            column = _EXT_AGG_COLUMNS.get(kind) if kind else None
+            if column is None:
+                return None
+        if not _ext_leftover_ok(work, set()):
             return None
         extra = list(filters)
         if branch_list:

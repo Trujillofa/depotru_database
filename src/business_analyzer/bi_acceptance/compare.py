@@ -116,6 +116,53 @@ def reference_parts(
     return {}
 
 
+_REFERENCE_COLUMNS = {
+    "decimal_sum": ("valor",),
+    "integer": ("valor",),
+    "zero": ("valor",),
+    "ratio": ("numerador", "denominador"),
+    "percentage": ("numerador", "denominador"),
+    "pair": ("valor_a", "valor_b"),
+}
+
+
+def _validated_reference_parts(
+    comparison: str, rows: list[Any] | None
+) -> tuple[dict[str, Decimal | None] | None, str | None]:
+    """Validate the reference row shape before any NULL-to-zero normalization."""
+    columns = _REFERENCE_COLUMNS.get(comparison)
+    if columns is None:
+        return None, "mismatch"
+    if rows is None:
+        return None, "not_run"
+    if not isinstance(rows, list) or not rows:
+        return None, "missing_reference"
+    if len(rows) != 1:
+        return None, "cardinality"
+    row = rows[0]
+    if not isinstance(row, dict):
+        return None, "malformed"
+    folded = {str(key).lower(): key for key in row}
+    if len(folded) != len(row):
+        return None, "malformed"
+    expected = set(columns)
+    if not expected.issubset(folded):
+        return None, "missing_column"
+    if set(folded) != expected:
+        return None, "unexpected_column"
+    parts: dict[str, Decimal | None] = {}
+    for column in columns:
+        raw = row[folded[column]]
+        if raw is None:
+            parts[column] = None
+            continue
+        parsed = _decimal(raw)
+        if parsed is None:
+            return None, "malformed"
+        parts[column] = parsed
+    return parts, None
+
+
 def _engine_numbers(payload: dict[str, Any]) -> list[Decimal]:
     raw_rows = payload.get("rows")
     rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
@@ -223,19 +270,22 @@ def judge(
     if comparison == "member_set":
         return _judge_members(rows, _engine_rows(payload))
     if comparison == "zero":
-        return _judge_zero(rows, payload)
+        return _judge_zero(reference_rows, payload)
     if comparison == "empty":
         engine_rows = _engine_rows(payload)
         passed = rows == [] and engine_rows == [] and payload.get("ok") is True
         return _public(passed, comparison, "within_tolerance" if passed else "mismatch")
-    parts = reference_parts(comparison, rows)
+    parts, reference_error = _validated_reference_parts(comparison, reference_rows)
+    if reference_error is not None:
+        return _public(False, comparison, reference_error)
+    assert parts is not None
     numbers = _engine_numbers(payload)
     if comparison in {"decimal_sum", "integer"}:
         ref = parts.get("valor")
         got = numbers[0] if len(numbers) == 1 else None
-        # SQL SUM over no matching rows is NULL; treat it as numeric zero,
-        # while rejection of a missing/empty engine result stays strict.
-        if ref is None:
+        # SQL SUM over no matching rows is NULL; only a present `valor` cell
+        # with NULL is normalized, never a missing or malformed reference row.
+        if ref is None and comparison == "decimal_sum":
             ref = Decimal(0)
         if got is None and _single_null_scalar(payload):
             got = Decimal(0)
@@ -365,13 +415,15 @@ def _member_keys(rows: list[Any]) -> tuple[list[str], str | None]:
 
 
 def _judge_zero(
-    reference_rows: list[dict[str, Any]], payload: dict[str, Any]
+    reference_rows: list[dict[str, Any]] | None, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    parts = reference_parts("decimal_sum", reference_rows)
+    parts, reference_error = _validated_reference_parts("zero", reference_rows)
+    if reference_error is not None:
+        return _public(False, "zero", reference_error)
+    assert parts is not None
     numbers = _engine_numbers(payload)
     ref = parts.get("valor")
-    # SQL SUM over an empty filtered set is NULL; zero expectation accepts
-    # that as zero, but the engine must still return an actual zero value.
+    # A present NULL `valor` cell from SQL SUM can represent an empty sum.
     if ref is None:
         ref = Decimal(0)
     got = numbers[0] if len(numbers) == 1 else None
