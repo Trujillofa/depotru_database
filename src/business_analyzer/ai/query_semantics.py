@@ -253,7 +253,9 @@ def _sales_is_tax_context(text: str) -> bool:
         clause_tail = tail[: boundary.start()] if boundary else tail
         complement = re.search(
             r"\b(?:de|del|en|sobre|por)\s+"
-            r"(?:(?:las?|los?|el|la|lo|total\s+de)\s+)*ventas?\b",
+            r"(?:(?:las?|los?|el|la|lo)\s+)?"
+            r"(?:total\s+de\s+)?"
+            r"(?:(?:las?|los?|el|la|lo)\s*)?ventas?\b",
             clause_tail,
         )
         if complement:
