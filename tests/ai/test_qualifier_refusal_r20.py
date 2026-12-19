@@ -82,5 +82,5 @@ def test_supported_branch_and_brand_filters_still_answer(monkeypatch):
     )
     assert result["ok"] is True
     assert "DocumentosCodigo = 'FET'" in result["sql"]
-    assert "marca = 'SIKA'" in result["sql"]
+    assert "UPPER(LTRIM(RTRIM(marca))) = 'SIKA'" in result["sql"]
     assert len(engine.db.sql) == 1

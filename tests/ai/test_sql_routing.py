@@ -30,7 +30,7 @@ def test_supported_standalone_question_uses_deterministic_aliased_sql():
     sql = AIVanna.generate_sql(vn, question)
     assert sql
     lower = sql.lower()
-    assert "cast(sum(totalsiniva) as decimal(18, 2)) as valor" in lower
+    assert "cast(coalesce(sum(totalsiniva), 0) as decimal(18, 2)) as valor" in lower
     assert "documentoscodigo not in ('xy', 'as', 'ts', 'yx', 'isc')" in lower
     vn._query_cache.set.assert_called_with(question, sql)
 

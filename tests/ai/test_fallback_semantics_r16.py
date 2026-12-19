@@ -134,7 +134,7 @@ def test_negative_brand_filter_drops_that_brand(monkeypatch):
         rows,
     )
     assert result["ok"] is True
-    assert "marca <> 'SIKA'" in result["sql"]
+    assert "UPPER(LTRIM(RTRIM(marca))) <> 'SIKA'" in result["sql"]
     assert _value(result) == 8
 
 

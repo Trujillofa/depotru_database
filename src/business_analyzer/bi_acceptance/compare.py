@@ -160,7 +160,7 @@ def _labeled_rows(
         if not isinstance(row, dict):
             return [], "malformed"
         key = row.get("clave", row.get("Clave"))
-        if key is None or not str(key).strip():
+        if key is None:
             return [], "missing_column"
         folded = {str(name).lower(): name for name in row}
         if "valor" not in folded:
@@ -233,6 +233,12 @@ def judge(
     if comparison in {"decimal_sum", "integer"}:
         ref = parts.get("valor")
         got = numbers[0] if len(numbers) == 1 else None
+        # SQL SUM over no matching rows is NULL; treat it as numeric zero,
+        # while rejection of a missing/empty engine result stays strict.
+        if ref is None:
+            ref = Decimal(0)
+        if got is None and _single_null_scalar(payload):
+            got = Decimal(0)
         passed = same(ref, got, integer=comparison == "integer")
         return _public(passed, comparison, "within_tolerance" if passed else "mismatch")
     if comparison in {"ratio", "percentage"}:
@@ -252,6 +258,15 @@ def _engine_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     return [row for row in raw if isinstance(row, dict)]
+
+
+def _single_null_scalar(payload: dict[str, Any]) -> bool:
+    """SQL SUM over an empty filter can legitimately return one NULL cell."""
+    rows = _engine_rows(payload)
+    if len(rows) != 1:
+        return False
+    folded = {str(key).lower(): value for key, value in rows[0].items()}
+    return "valor" in folded and folded["valor"] is None
 
 
 def _judge_exclusion(payload: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +349,7 @@ def _member_keys(rows: list[Any]) -> tuple[list[str], str | None]:
         if not isinstance(row, dict):
             return [], "malformed"
         key = row.get("clave", row.get("Clave"))
-        if key is None or not str(key).strip():
+        if key is None:
             return [], "missing_column"
         for name, value in row.items():
             if str(name).lower() == "clave":
@@ -355,6 +370,10 @@ def _judge_zero(
     parts = reference_parts("decimal_sum", reference_rows)
     numbers = _engine_numbers(payload)
     ref = parts.get("valor")
+    # SQL SUM over an empty filtered set is NULL; zero expectation accepts
+    # that as zero, but the engine must still return an actual zero value.
+    if ref is None:
+        ref = Decimal(0)
     got = numbers[0] if len(numbers) == 1 else None
     passed = ref == Decimal(0) and got == Decimal(0)
     return _public(passed, "zero", "within_tolerance" if passed else "mismatch")

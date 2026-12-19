@@ -4,6 +4,7 @@ import json
 
 from business_analyzer.bi_acceptance.catalog import questions
 from business_analyzer.bi_acceptance.cli import main
+from business_analyzer.bi_acceptance.compare import judge
 from business_analyzer.bi_acceptance.runner import run_set, summarize
 
 
@@ -60,6 +61,42 @@ def test_catalog_refusals_are_excluded_from_answer_denominator():
     assert summary["refusal_accuracy"] == 1.0
     assert summary["overall_accuracy"] == 1.0
     assert summary["accuracy_denominator"] == 90
+
+
+def test_null_scalar_and_blank_ranking_key_match_the_same_reference():
+    null_scalar = judge(
+        "decimal_sum",
+        [{"valor": None}],
+        {"ok": True, "rows": [{"valor": None}]},
+    )
+    missing_scalar = judge(
+        "decimal_sum",
+        [{"valor": None}],
+        {"ok": True, "rows": []},
+    )
+    blank_ranking = judge(
+        "ranking",
+        [{"clave": "", "valor": 2}, {"clave": "B", "valor": 1}],
+        {
+            "ok": True,
+            "rows": [{"clave": "", "valor": "2"}, {"clave": "B", "valor": "1"}],
+        },
+    )
+    zero_from_null = judge(
+        "zero",
+        [{"valor": None}],
+        {"ok": True, "rows": [{"valor": "0"}]},
+    )
+    zero_sum = judge(
+        "decimal_sum",
+        [{"valor": None}],
+        {"ok": True, "rows": [{"valor": "0"}]},
+    )
+    assert null_scalar["passed"] is True
+    assert missing_scalar["passed"] is False
+    assert blank_ranking["passed"] is True
+    assert zero_from_null["passed"] is True
+    assert zero_sum["passed"] is True
 
 
 def test_unexecuted_items_remain_in_expected_denominators():

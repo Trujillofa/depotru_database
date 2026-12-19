@@ -340,7 +340,8 @@ def _exclusions(
         token = match.group(1)
         if not _token_ok(token):
             return None
-        filters.append(f"{column} <> '{token.upper()}'")
+        target = "UPPER(LTRIM(RTRIM(marca)))" if column == "marca" else column
+        filters.append(f"{target} <> '{token.upper()}'")
         text = _remove(text, match.group(0))
     if re.search(r"\bsin\b", text):
         return None
@@ -409,7 +410,8 @@ def _filters(text: str) -> tuple[str | None, list[str]]:
         match = re.search(rf"\b{keyword}\s+([a-z0-9]{{2,24}})\b", text)
         if match is None or not _token_ok(match.group(1)):
             return None, []
-        filters.append(f"{column} = '{match.group(1).upper()}'")
+        target = "UPPER(LTRIM(RTRIM(marca)))" if column == "marca" else column
+        filters.append(f"{target} = '{match.group(1).upper()}'")
         text = _remove(text, match.group(0))
     if re.search(r"\bvendedor\b", text):
         match = re.search(r"\bvendedor\s+(\d{1,6})\b", text)
@@ -703,11 +705,11 @@ def _value(metric: str) -> str | None:
     if metric == "customers":
         return "COUNT(DISTINCT TercerosID)"
     if metric == "sales_sin":
-        return "CAST(SUM(TotalSinIva) AS decimal(18, 2))"
+        return "CAST(COALESCE(SUM(TotalSinIva), 0) AS decimal(18, 2))"
     if metric == "sales_con":
-        return "CAST(SUM(TotalMasIva) AS decimal(18, 2))"
+        return "CAST(COALESCE(SUM(TotalMasIva), 0) AS decimal(18, 2))"
     if metric == "profit":
-        return "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
+        return "CAST(COALESCE(SUM(TotalSinIva - ValorCosto), 0) AS decimal(18, 2))"
     if metric == "margin":
         return (
             "CAST(SUM(TotalSinIva - ValorCosto) / "
@@ -715,7 +717,7 @@ def _value(metric: str) -> str | None:
         )
     if metric == "returns":
         return (
-            "CAST(SUM(CASE WHEN Cantidad < 0 THEN TotalSinIva ELSE 0 END) "
+            "CAST(COALESCE(SUM(CASE WHEN Cantidad < 0 THEN TotalSinIva ELSE 0 END), 0) "
             "AS decimal(18, 2))"
         )
     if metric == "avg_sin":
@@ -1068,6 +1070,10 @@ def _ext_rank(text: str) -> int | None:
     return value if 1 <= value <= 20 else None
 
 
+def _ext_in_clause(codes: list[str]) -> str:
+    return "DocumentosCodigo IN (" + ", ".join(f"'{code}'" for code in codes) + ")"
+
+
 def _ext_structured(
     raw: str,
     work: str,
@@ -1078,7 +1084,7 @@ def _ext_structured(
 ) -> str | None:
     if "sucursales" in raw and "lineas" in raw:
         codes = branch_list or ["FED", "FEF", "FET"]
-        extra = filters + [f"DocumentosCodigo IN ('{', '.join(codes)}')"]
+        extra = filters + [_ext_in_clause(codes)]
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1096,7 +1102,7 @@ def _ext_structured(
         else:
             return None
         if branch_list:
-            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1108,7 +1114,7 @@ def _ext_structured(
     if "cada categoria" in raw and ("utilidad" in raw or "ganancia" in raw):
         extra = filters + ["categoria IS NOT NULL"]
         if branch_list:
-            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1150,7 +1156,7 @@ def _ext_structured(
         direction = "ASC" if ("menor" in raw or "peores" in raw) else "DESC"
         extra = filters + ["NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL"]
         if branch_list:
-            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1330,7 +1336,7 @@ def _extended_deterministic_sql(question: str) -> str | None:
         minimum = int(token) if token.isdigit() else _EXT_NUMBERS[token]
         extra = filters + ["TercerosID IS NOT NULL", "NumeroDocumento IS NOT NULL"]
         if branch_list:
-            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+            extra.append(_ext_in_clause(branch_list))
         where = _where(
             ranges, extra, branch, branch_negative=False, exclude_returns=False
         )
@@ -1359,7 +1365,7 @@ def _extended_deterministic_sql(question: str) -> str | None:
             return None
         extra = list(filters)
         if branch_list:
-            extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+            extra.append(_ext_in_clause(branch_list))
         if metric == "docs":
             extra.append("NumeroDocumento IS NOT NULL")
         where = _where(
@@ -1397,6 +1403,6 @@ def _extended_deterministic_sql(question: str) -> str | None:
     expr, metric_filters = scalar
     extra = list(filters) + list(metric_filters)
     if branch_list:
-        extra.append(f"DocumentosCodigo IN ('{', '.join(branch_list)}')")
+        extra.append(_ext_in_clause(branch_list))
     where = _where(ranges, extra, branch, branch_negative=False, exclude_returns=False)
     return f"SELECT {expr} AS valor FROM banco_datos WHERE {where}"

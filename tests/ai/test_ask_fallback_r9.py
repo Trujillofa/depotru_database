@@ -95,7 +95,7 @@ def test_branch_filters_survive_provider_timeout(question, needle):
 def test_brand_and_product_filters_are_kept():
     _engine, brand = _ask("Ventas sin IVA de la marca SIKA en noviembre de 2026")
     assert brand["ok"] is True
-    assert "marca = 'SIKA'" in brand["sql"]
+    assert "UPPER(LTRIM(RTRIM(marca))) = 'SIKA'" in brand["sql"]
     _engine, product = _ask("Ventas sin IVA del articulo ABC123 en noviembre de 2026")
     assert product["ok"] is True
     assert "ArticulosCodigo = 'ABC123'" in product["sql"]
