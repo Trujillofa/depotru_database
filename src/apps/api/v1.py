@@ -285,7 +285,11 @@ async def affinity_contract(audience: Audience = Depends(require_scoped_api_key)
 
 class BiAskBody(BaseModel):
     question: str
-    row_limit: int = Field(default=100, ge=1, le=500)
+    row_limit: int = Field(
+        default=100,
+        ge=1,
+        le=max(1, int(os.getenv("BI_ASK_MAX_ROW_LIMIT", "500"))),
+    )
 
 
 class BiManagerBody(BaseModel):

@@ -135,11 +135,18 @@ def _json_request(
     return payload if isinstance(payload, dict) else unexecuted("malformed_surface")
 
 
+def _acceptance_row_limit() -> int:
+    try:
+        return max(1, int(os.getenv("BI_ACCEPTANCE_ROW_LIMIT", "5000")))
+    except (TypeError, ValueError):
+        return 5000
+
+
 def engine_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
     def _call() -> dict[str, Any]:
         from business_analyzer.ai.bi_api import ask_nl
 
-        result = ask_nl(question)
+        result = ask_nl(question, row_limit=_acceptance_row_limit())
         return result if isinstance(result, dict) else unexecuted("engine")
 
     return _limit(_call, timeout_s)
@@ -220,7 +227,7 @@ def bff_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
                 "X-API-Key": key,
                 "X-Audience": os.getenv("BI_BENCH_AUDIENCE", "bi"),
             },
-            body={"question": question},
+            body={"question": question, "row_limit": _acceptance_row_limit()},
         )
         result = payload.get("result") if isinstance(payload, dict) else None
         return result if isinstance(result, dict) else payload
@@ -244,7 +251,7 @@ def inbox_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
             method="POST",
             timeout_s=left,
             headers={"Content-Type": "application/json", "Cookie": cookie},
-            body={"question": question},
+            body={"question": question, "row_limit": _acceptance_row_limit()},
         )
         result = payload.get("result") if isinstance(payload, dict) else None
         return result if isinstance(result, dict) else payload
