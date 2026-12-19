@@ -12,6 +12,7 @@ import time
 
 from .circuit_breaker import CircuitBreakerError, with_circuit_breaker
 from .deterministic_sql import DeterministicRefusal, deterministic_refusal
+from .query_semantics import validate_semantic_sql
 
 # Late-bound by business_analyzer.ai.vanna after AIVanna is composed.
 AIVanna = None
@@ -108,6 +109,8 @@ class SqlRuntimeMixin:
                 return template
 
             cached = self._query_cache.get(question)
+            if cached and not validate_semantic_sql(question, cached):
+                cached = None
             if cached:
                 if self._is_year_month_comparison_question(question):
                     cached_lower = cached.lower()
@@ -522,6 +525,8 @@ class SqlRuntimeMixin:
                     repaired_generated
                 )
                 post_candidate = self._ensure_document_exclusion(repaired_generated)
+                if not validate_semantic_sql(question, post_candidate):
+                    return None
                 self._query_cache.set(question, post_candidate)
                 return post_candidate
             return generated

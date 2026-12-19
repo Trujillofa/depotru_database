@@ -11,6 +11,15 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from business_analyzer.ai.query_semantics import (
+    _EXT_SALES_RE,
+    AggregateSemantics,
+    _count_entity,
+    analyze_semantics,
+    parse_business_query,
+    semantic_conflict,
+    validate_semantic_sql,
+)
 from depotru_kernel.documents import (
     commercial_invoice_sql_in_list,
     excluded_document_sql_in_list,
@@ -850,13 +859,17 @@ def _where(
 
 def deterministic_sql(question: str) -> str | None:
     """Return proven SQL for core or extended deterministic intents."""
+    if semantic_conflict(question):
+        return None
     semantics = _parse_aggregate_semantics(_fold(question))
     if semantics is not None and semantics.conflict:
         return None
     sql = _core_deterministic_sql(question)
-    if sql is not None:
-        return sql
-    return _extended_deterministic_sql(question)
+    if sql is None:
+        sql = _extended_deterministic_sql(question)
+    if sql is not None and not validate_semantic_sql(question, sql):
+        return None
+    return sql
 
 
 _EXT_NUMBERS = {
@@ -1070,226 +1083,11 @@ _EXT_AGG_COLUMNS = {
     "profit": "(TotalSinIva - ValorCosto)",
     "tax": "(TotalMasIva - TotalSinIva)",
 }
-_EXT_SALES_RE = re.compile(r"\bventas?\b|\bvend(?:i|io|ida|ido|idas|idos|imos|ieron)\b")
-_COUNT_SALES_RE = re.compile(
-    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?ventas?\b"
-)
-_COUNT_DOCS_RE = re.compile(
-    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?"
-    r"documentos?(?:\s+de\s+ventas?)?\b"
-)
-_COUNT_INVOICES_RE = re.compile(
-    r"\b(?:cuantas?|cuantos?|numero|cantidad)\s+(?:total\s+)?(?:de\s+)?"
-    r"facturas?(?:\s+de\s+ventas?)?\b"
-)
-_QUANTITY_PHRASE_RE = re.compile(
-    r"\bcantidad(?:es)?\s+(?:neta\s+|netas\s+)?vendid[ao]s?\b"
-)
-
-
-@dataclass(frozen=True)
-class AggregateSemantics:
-    """Independent annotation of aggregation, metric, tax, denominator, grouping."""
-
-    aggregation: str
-    metrics: tuple[str, ...]
-    tax: str
-    conflict: bool
-    operations: tuple[str, ...] = ()
-    denominator: str | None = None
-    grouping: str | None = None
-
-
-def _count_entity(text: str) -> str | None:
-    if _COUNT_INVOICES_RE.search(text):
-        return "invoices"
-    if _COUNT_DOCS_RE.search(text):
-        return "documents"
-    if _COUNT_SALES_RE.search(text):
-        return "sales"
-    return None
-
-
-def _semantic_tax(text: str) -> tuple[str, bool]:
-    explicit_sin = "sin iva" in text
-    explicit_con = "con iva" in text
-    residual = re.sub(r"\b(?:sin|con)\s+iva\b", " ", text)
-    bare_iva = bool(re.search(r"\biva\b", residual))
-    if explicit_sin and explicit_con:
-        return "conflict", bare_iva
-    if explicit_sin:
-        return "sin_iva", bare_iva
-    if explicit_con:
-        return "con_iva", bare_iva
-    return "none", bare_iva
 
 
 def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
-    """Parse aggregation, metric, tax, denominator, grouping independently."""
-    if not text:
-        return None
-    count_entity = _count_entity(text)
-    count_entity_conflict = False
-    if count_entity is not None:
-        parts = re.split(r"\b(?:y|e)\b", text, maxsplit=1)
-        if len(parts) == 2:
-            extra_entities: set[str] = set()
-            tail = parts[1]
-            if re.search(r"\bventas?\b", tail):
-                extra_entities.add("sales")
-            if re.search(r"\bfacturas?\b", tail):
-                extra_entities.add("invoices")
-            if re.search(r"\bdocumentos?\b", tail):
-                extra_entities.add("documents")
-            if extra_entities - {count_entity}:
-                count_entity_conflict = True
-    tax, bare_iva = _semantic_tax(text)
-
-    sales_text = re.sub(r"\bcostos?\s+de\s+ventas?\b", " ", text)
-    quantity = False
-    if count_entity is None:
-        if _QUANTITY_PHRASE_RE.search(text) or re.search(
-            r"\bcantidad(?:es)?\s+netas?\b", text
-        ):
-            quantity = True
-        else:
-            qclean = re.sub(
-                r"\bcantidad(?:es)?\s+(?:negativ|positiv)[oa]s?\b", " ", text
-            )
-            if re.search(r"\bcantidad\b", qclean) and not re.search(
-                r"\b(?:lineas?|productos?)\b", qclean
-            ):
-                quantity = True
-    if quantity:
-        sales_text = _QUANTITY_PHRASE_RE.sub(" ", sales_text)
-        sales_text = re.sub(r"\bcantidad(?:es)?\s+netas?\b", " ", sales_text)
-    if count_entity == "documents":
-        sales_text = re.sub(
-            r"\b(?:documentos?|facturas?)\s+(?:de\s+)?ventas?\b", " ", sales_text
-        )
-
-    has_sales = bool(_EXT_SALES_RE.search(sales_text))
-    has_cost = bool(re.search(r"\bcostos?\b", text))
-    has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", text))
-    has_margin = bool(re.search(r"\bmargen(?:es)?\b", text))
-    sales_is_tax_context = bool(
-        re.search(
-            r"\biva\b.*\b(?:de|del|en|sobre|por)\s+(?:las?\s+|los\s+)?ventas?\b",
-            text,
-        )
-    )
-
-    metrics: list[str] = []
-
-    def add_metric(name: str) -> None:
-        if name not in metrics:
-            metrics.append(name)
-
-    if bare_iva:
-        add_metric("tax")
-        if has_sales and not sales_is_tax_context:
-            add_metric("sales")
-        if has_cost:
-            add_metric("cost")
-        if has_profit:
-            add_metric("profit")
-        if has_margin:
-            add_metric("margin")
-        if quantity:
-            add_metric("quantity")
-        if count_entity is not None:
-            add_metric("sales" if count_entity != "documents" else "documents")
-    else:
-        if has_sales or count_entity in {"sales", "invoices"}:
-            add_metric("sales")
-        if has_cost:
-            add_metric("cost")
-        if has_profit:
-            add_metric("profit")
-        if has_margin:
-            add_metric("margin")
-        if quantity:
-            add_metric("quantity")
-        if count_entity == "documents":
-            add_metric("documents")
-
-    if not metrics and "ticket" in text:
-        add_metric("sales")
-    if not metrics:
-        return None
-
-    has_avg = bool(re.search(r"\b(?:promedio|media)\b", text))
-    daily_avg = has_avg and bool(re.search(r"\bdiari[oa]s?\b", text))
-    ticket = "ticket" in text and bool(re.search(r"\b(?:promedio|medio)\b", text))
-    minmax = bool(
-        re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", text)
-    )
-    operations: list[str] = []
-    if count_entity is not None:
-        operations.append("count")
-    if daily_avg:
-        operations.append("daily_average")
-    if ticket:
-        operations.append("ticket")
-    if has_avg and not daily_avg and not ticket:
-        operations.append("average")
-    if minmax:
-        operations.append("minmax")
-    if not operations:
-        operations.append("margin_ratio" if metrics == ["margin"] else "sum")
-
-    if len(operations) == 1:
-        aggregation = operations[0]
-    else:
-        aggregation = "compound"
-    conflict = (
-        tax == "conflict"
-        or len(metrics) != 1
-        or len(operations) != 1
-        or count_entity_conflict
-    )
-    if len(metrics) == 1 and len(operations) == 1:
-        metric = metrics[0]
-        aggregation = operations[0]
-        if bare_iva and tax in {"sin_iva", "con_iva"}:
-            conflict = True
-        if metric in {"cost", "quantity", "tax"} and tax in {"sin_iva", "con_iva"}:
-            conflict = True
-        if metric in {"profit", "margin"} and tax == "con_iva":
-            conflict = True
-        if metric == "documents" and tax in {"sin_iva", "con_iva"}:
-            conflict = True
-        if aggregation == "ticket" and metric != "sales":
-            conflict = True
-        if aggregation == "daily_average" and metric in {"margin"}:
-            conflict = True
-        if aggregation == "count" and metric not in {"sales", "documents"}:
-            conflict = True
-
-    denominator = None
-    if len(operations) == 1:
-        denominator = {
-            "ticket": "document",
-            "daily_average": "day",
-            "average": "unspecified",
-            "margin_ratio": "sales",
-        }.get(operations[0])
-    grouping = None
-    if re.search(r"\b(?:cada\s+mes|mensual(?:es)?|por\s+mes)\b", text):
-        grouping = "month"
-    elif "cada sucursal" in text:
-        grouping = "branch"
-    elif "cada categoria" in text:
-        grouping = "category"
-    return AggregateSemantics(
-        aggregation=aggregation,
-        metrics=tuple(metrics),
-        tax=tax,
-        conflict=conflict,
-        operations=tuple(operations),
-        denominator=denominator,
-        grouping=grouping,
-    )
+    """Compatibility wrapper over the structured semantic parser."""
+    return analyze_semantics(text)
 
 
 def _semantic_column(metric: str, tax: str) -> str | None:
@@ -2160,7 +1958,7 @@ def _ext_has_unqualified_average(raw: str) -> bool:
 def _ext_conflicting_financial(raw: str) -> bool:
     semantics = _parse_aggregate_semantics(raw)
     if semantics is not None:
-        return semantics.conflict
+        return bool(semantics.conflict)
     if "sin iva" in raw and "con iva" in raw:
         return True
     has_cost = bool(re.search(r"\bcostos?\b", raw))
@@ -2185,6 +1983,14 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
     raw = _fold(question)
     if not raw or deterministic_sql(question) is not None:
         return None
+    query = parse_business_query(question)
+    if query.conflict:
+        return (
+            "unsupported",
+            "La pregunta combina varios cálculos, métricas o entidades que no "
+            "se pueden responder de forma completa en una sola consulta. "
+            "Reformule un único cálculo soportado.",
+        )
     explicit_period = _ext_parse_periods(raw) is not None or _periods(raw) is not None
     monthly = bool(re.search(r"\b(?:cada\s+mes|mensual(?:es)?)\b", raw))
     has_financial = bool(_FINANCIAL_HINT_RE.search(raw)) or _ext_financial_kind(raw)

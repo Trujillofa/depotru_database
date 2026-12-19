@@ -12,7 +12,7 @@ from typing import Any, Optional, Protocol
 logger = logging.getLogger(__name__)
 
 _CACHE_PREFIX = "depotru:query:"
-QUERY_CACHE_VERSION = "r25"
+QUERY_CACHE_VERSION = "r28"
 
 
 def _cache_namespace(namespace: Optional[str]) -> str:
