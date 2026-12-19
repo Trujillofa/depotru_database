@@ -12,7 +12,7 @@ from typing import Any, Optional, Protocol
 logger = logging.getLogger(__name__)
 
 _CACHE_PREFIX = "depotru:query:"
-QUERY_CACHE_VERSION = "r28"
+QUERY_CACHE_VERSION = "r29"
 
 
 def _cache_namespace(namespace: Optional[str]) -> str:
@@ -25,6 +25,9 @@ class QueryCache(Protocol):
         ...
 
     def set(self, key: str, value: Any) -> None:
+        ...
+
+    def delete(self, key: str) -> None:
         ...
 
 
@@ -52,6 +55,9 @@ class MemoryQueryCache:
 
     def set(self, key: str, value: Any) -> None:
         self._cache[self._normalize(key)] = {"v": value, "t": time.time()}
+
+    def delete(self, key: str) -> None:
+        self._cache.pop(self._normalize(key), None)
 
 
 class RedisQueryCache:
@@ -91,6 +97,9 @@ class RedisQueryCache:
     def set(self, key: str, value: Any) -> None:
         payload = json.dumps(value, default=str)
         self._client.setex(self._normalize(key), self.ttl, payload)
+
+    def delete(self, key: str) -> None:
+        self._client.delete(self._normalize(key))
 
 
 # Backward-compatible alias used by ai/base.py

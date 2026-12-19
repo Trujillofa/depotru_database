@@ -1208,6 +1208,17 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
+def _frame_row_count(frame: Any, *, fallback: int) -> int:
+    try:
+        import pandas as pd
+
+        if isinstance(frame, pd.DataFrame):
+            return int(len(frame))
+    except Exception:  # noqa: BLE001
+        pass
+    return int(fallback)
+
+
 def _deterministic_fallback(
     question: str, ask_id: str, engine: Any, row_limit: int
 ) -> Dict[str, Any] | None:
@@ -1223,22 +1234,26 @@ def _deterministic_fallback(
         return None
     if not is_read_only_sql(prepared):
         return None
-    prepared = inject_select_top(prepared, row_limit)
+    display_sql = inject_select_top(prepared, row_limit)
+    execution_sql = inject_select_top(prepared, row_limit + 1)
     try:
-        frame = _run_ask_sql(engine, prepared)
+        frame = _run_ask_sql(engine, execution_sql)
     except Exception:  # noqa: BLE001
         return None
     columns, rows = _dataframe_to_rows(frame, limit=row_limit)
+    total = _frame_row_count(frame, fallback=len(rows))
+    truncated = total > row_limit
     return {
         "type": "df",
         "id": ask_id,
         "ok": True,
-        "sql": prepared,
+        "sql": display_sql,
         "columns": columns,
         "rows": rows,
         "row_count": len(rows),
-        "total_row_count": len(rows),
-        "truncated": False,
+        "row_limit": int(row_limit),
+        "total_row_count": None if truncated else total,
+        "truncated": truncated,
         "provider": "deterministic",
     }
 
@@ -1441,10 +1456,11 @@ def ask_nl(
             ),
         )
 
-    sql = inject_select_top(sql, row_limit)
+    display_sql = inject_select_top(sql, row_limit)
+    execution_sql = inject_select_top(sql, row_limit + 1)
 
     try:
-        df = _run_ask_sql(engine, sql)
+        df = _run_ask_sql(engine, execution_sql)
     except Exception as exc:  # noqa: BLE001
         logger.exception("bi ask run_sql failed")
         from business_analyzer.ai.answer_quality import (
@@ -1459,7 +1475,7 @@ def ask_nl(
             "error": public_message(kind),
             "ok": False,
             "failure_kind": kind,
-            "sql": sql,
+            "sql": display_sql,
         }
         provider_failure = getattr(exc, "code", None)
         if isinstance(provider_failure, str):
@@ -1467,14 +1483,8 @@ def ask_nl(
         return _finish_ask(q, failure)
 
     columns, rows = _dataframe_to_rows(df, limit=row_limit)
-    total = None
-    try:
-        import pandas as pd
-
-        if isinstance(df, pd.DataFrame):
-            total = int(len(df))
-    except Exception:  # noqa: BLE001
-        total = len(rows)
+    total = _frame_row_count(df, fallback=len(rows))
+    truncated = total > row_limit
 
     return _finish_ask(
         q,
@@ -1482,12 +1492,13 @@ def ask_nl(
             "type": "df",
             "id": ask_id,
             "ok": True,
-            "sql": sql,
+            "sql": display_sql,
             "columns": columns,
             "rows": rows,
             "row_count": len(rows),
-            "total_row_count": total,
-            "truncated": bool(total is not None and total > len(rows)),
+            "row_limit": int(row_limit),
+            "total_row_count": None if truncated else total,
+            "truncated": truncated,
         },
     )
 

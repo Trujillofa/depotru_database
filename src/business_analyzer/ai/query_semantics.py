@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import cast
+from zoneinfo import ZoneInfo
 
-SEMANTIC_VERSION = "r28"
+SEMANTIC_VERSION = "r29"
 
 _EXT_SALES_RE = re.compile(r"\bventas?\b|\bvend(?:i|io|ida|ido|idas|idos|imos|ieron)\b")
 _COUNT_SALES_RE = re.compile(
@@ -58,6 +61,7 @@ _CLAUSE_SPLIT_RE = re.compile(
 _BRANCH_PATTERNS: tuple[tuple[str, str], ...] = (
     ("sika center", "FEF"),
     ("almacen principal", "FED"),
+    ("sede almacen", "FED"),
     ("calle 5", "FET"),
     ("fet", "FET"),
     ("fed", "FED"),
@@ -108,6 +112,15 @@ class BusinessQuery:
     reason: str | None = None
     grouping: str | None = None
     branches: tuple[str, ...] = ()
+    branch_exclude: bool = False
+    periods: tuple[tuple[str, str], ...] = ()
+    period_kind: str = "unspecified"
+    relative_period: str | None = None
+    filters: tuple[tuple[str, str], ...] = ()
+    comparison: str | None = None
+    rank: int | None = None
+    rank_direction: str | None = None
+    output_shape: str | None = None
     version: str = SEMANTIC_VERSION
 
 
@@ -342,6 +355,14 @@ def analyze_semantics(text: str) -> AggregateSemantics | None:
 
     if not metrics and "ticket" in text:
         add_metric("sales")
+    if (
+        not metrics
+        and ("sin iva" in text or "con iva" in text)
+        and re.search(r"\b(?:valor|importe)\b", text)
+    ):
+        add_metric("sales")
+    if not metrics and re.search(r"\bcantidades?\s+negativ[oa]s?\b", text):
+        add_metric("quantity")
     if not metrics:
         return None
 
@@ -591,6 +612,337 @@ def _clause_expressions(
     return [], False
 
 
+_MONTH_NUMBERS: dict[str, int] = {
+    "enero": 1,
+    "febrero": 2,
+    "marzo": 3,
+    "abril": 4,
+    "mayo": 5,
+    "junio": 6,
+    "julio": 7,
+    "agosto": 8,
+    "septiembre": 9,
+    "setiembre": 9,
+    "octubre": 10,
+    "noviembre": 11,
+    "diciembre": 12,
+}
+_WEEKDAY_NAMES: dict[str, str] = {
+    "lunes": "monday",
+    "martes": "tuesday",
+    "miercoles": "wednesday",
+    "jueves": "thursday",
+    "viernes": "friday",
+    "sabado": "saturday",
+    "domingo": "sunday",
+}
+_NUMBER_WORDS: dict[str, int] = {
+    "un": 1,
+    "uno": 1,
+    "una": 1,
+    "dos": 2,
+    "tres": 3,
+    "cuatro": 4,
+    "cinco": 5,
+    "seis": 6,
+    "siete": 7,
+    "ocho": 8,
+    "nueve": 9,
+    "diez": 10,
+    "once": 11,
+    "doce": 12,
+    "quince": 15,
+    "veinte": 20,
+}
+
+
+def _semantic_today() -> date:
+    return datetime.now(ZoneInfo("America/Bogota")).date()
+
+
+def _month_window(year: int, month: int) -> tuple[str, str]:
+    start = date(year, month, 1)
+    if month == 12:
+        end = date(year + 1, 1, 1)
+    else:
+        end = date(year, month + 1, 1)
+    return start.isoformat(), end.isoformat()
+
+
+def _parse_period_requirements(
+    text: str, grouping: str | None
+) -> tuple[tuple[tuple[str, str], ...], str, str | None]:
+    """Extract exact closed date windows or an explicit relative period."""
+    today = _semantic_today()
+    months = "|".join(_MONTH_NUMBERS)
+
+    range_match = re.search(
+        rf"\b(?:entre\s+el|del)\s+(\d{{1,2}})\s+(?:y|al)\s+(?:el\s+)?"
+        rf"(\d{{1,2}})\s+de\s+({months})\s+(?:de\s+)?(20\d{{2}})\b",
+        text,
+    )
+    if range_match:
+        first, last, month_name, year_text = range_match.groups()
+        year, month = int(year_text), _MONTH_NUMBERS[month_name]
+        first_day, last_day = int(first), int(last)
+        if 1 <= first_day <= last_day <= 31:
+            try:
+                start = date(year, month, first_day)
+                end = date(year, month, last_day) + timedelta(days=1)
+                return ((start.isoformat(), end.isoformat()),), "windows", None
+            except ValueError:
+                pass
+
+    trend_match = re.search(
+        rf"\bcada\s+mes\s+de\s+(20\d{{2}})\s+hasta\s+({months})\b", text
+    )
+    if trend_match:
+        year = int(trend_match.group(1))
+        last_month = _MONTH_NUMBERS[trend_match.group(2)]
+        start = date(year, 1, 1)
+        end = (
+            date(year + 1, 1, 1) if last_month == 12 else date(year, last_month + 1, 1)
+        )
+        return ((start.isoformat(), end.isoformat()),), "windows", None
+
+    monthly_year = re.search(r"\bcada\s+mes\s+(?:de|del\s+ano)\s+(20\d{2})\b", text)
+    if monthly_year:
+        year = int(monthly_year.group(1))
+        start = date(year, 1, 1)
+        if year < today.year:
+            end = date(year + 1, 1, 1)
+        elif year == today.year:
+            end = date(year, today.month, 1)
+        else:
+            return (), "unspecified", None
+        if end <= start:
+            return (), "relative", None
+        return ((start.isoformat(), end.isoformat()),), "windows", None
+
+    month_matches = list(re.finditer(rf"\b({months})\s+(?:de\s+)?(20\d{{2}})\b", text))
+    if month_matches:
+        windows: list[tuple[str, str]] = []
+        for found in month_matches:
+            window = _month_window(int(found.group(2)), _MONTH_NUMBERS[found.group(1)])
+            if window not in windows:
+                windows.append(window)
+        return tuple(windows), "windows", None
+
+    year_matches = list(re.finditer(r"\bano\s+(?:de\s+)?(20\d{2})\b", text))
+    if not year_matches:
+        year_matches = list(re.finditer(r"\b(20\d{2})\b", text))
+    if year_matches:
+        windows = []
+        for found in year_matches:
+            year = int(found.group(1))
+            window = (f"{year:04d}-01-01", f"{year + 1:04d}-01-01")
+            if window not in windows:
+                windows.append(window)
+        return tuple(windows), "windows", None
+
+    last_days = re.search(r"\bultimos?\s+(\d{1,3})\s+dias?\b", text)
+    if last_days:
+        return (), "relative", f"last_{int(last_days.group(1))}_days"
+    if any(token in text for token in ("este ano", "ano actual", "ytd")):
+        return (), "relative", "current_year"
+    if any(token in text for token in ("este mes", "este periodo")):
+        return (), "relative", "current_month"
+    if any(token in text for token in ("mes pasado", "ultimo mes", "mes anterior")):
+        return (), "relative", "previous_month"
+    if "comparando anos" in text or "comparacion de anos" in text:
+        return (), "relative", "compare_years"
+    return (), ("monthly" if grouping == "month" else "unspecified"), None
+
+
+def _parse_ranking(text: str) -> tuple[str | None, int | None, str | None]:
+    """Return ranking dimension, explicit limit, and direction when requested."""
+    ranking_cue = re.search(
+        r"\b(?:top|ranking|mayor(?:es)?|menor(?:es)?|mejor(?:es)?|"
+        r"peor(?:es)?|primeros?|mas\s+vendid[oa]s?|menos\s+vendid[oa]s?|"
+        r"con\s+mayor|con\s+menor|con\s+mejor|con\s+peor|"
+        r"vendid[oa]s?\s+en\s+inventario|inventario\s+vendido)\b",
+        text,
+    )
+    if not ranking_cue:
+        return None, None, None
+    dimension: str | None = None
+    for name, pattern in (
+        ("customer", r"\bclientes?\b"),
+        ("vendor", r"\bvendedores?\b"),
+        ("supplier", r"\bproveedores?\b"),
+        ("category", r"\bcategorias?\b"),
+        ("product", r"\b(?:productos?|articulos?)\b"),
+        ("brand", r"\bmarcas?\b"),
+    ):
+        if re.search(pattern, text):
+            dimension = name
+            break
+    if dimension is None:
+        return None, None, None
+    direction = (
+        "asc"
+        if re.search(
+            r"\b(?:menor(?:es)?|peor(?:es)?|menos\s+vendid[oa]s?|"
+            r"menor\s+(?:venta|utilidad|facturacion|margen))\b",
+            text,
+        )
+        else "desc"
+    )
+    rank: int | None = None
+    top = re.search(r"\btop\s+(\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")\b", text)
+    if top:
+        token = top.group(1)
+        rank = int(token) if token.isdigit() else _NUMBER_WORDS[token]
+    if rank is None:
+        number = re.search(
+            r"\b(?:los|las)?\s*(\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")\s+"
+            r"(?:productos?|categorias?|proveedores?|clientes?|vendedores?|marcas?)\b",
+            text,
+        )
+        if number:
+            token = number.group(1)
+            rank = int(token) if token.isdigit() else _NUMBER_WORDS[token]
+    if rank is not None and not (1 <= rank <= 100):
+        rank = None
+    return dimension, rank, direction
+
+
+def _detect_grouping(
+    text: str, base_grouping: str | None, ranking_dimension: str | None
+) -> str | None:
+    if base_grouping:
+        return base_grouping
+    if ranking_dimension:
+        return ranking_dimension
+    if re.search(
+        r"\b(?:cada\s+mes|por\s+mes|mes\s+a\s+mes|al\s+mes|mensual(?:es)?)\b", text
+    ):
+        return "month"
+    if re.search(r"\b(?:cada|por)\s+(?:sucursal(?:es)?|sede(?:s)?)\b", text):
+        return "branch"
+    if re.search(r"\b(?:cada|por)\s+categoria(?:s)?\b", text):
+        return "category"
+    if re.search(r"\b(?:cada|por)\s+marca(?:s)?\b", text):
+        return "brand"
+    if re.search(r"\b(?:cada|por)\s+vendedor(?:es)?\b", text):
+        return "vendor"
+    if re.search(r"\b(?:cada|por)\s+proveedor(?:es)?\b", text):
+        return "supplier"
+    if re.search(r"\b(?:cada|por)\s+producto(?:s)?\b", text):
+        return "product"
+    if re.search(r"\b(?:cada|por)\s+cliente(?:s)?\b", text):
+        return "customer"
+    if re.search(r"\b(?:cada|por)\s+dia(?:s)?\b", text):
+        return "day"
+    if "dia de la semana" in text or "dias de la semana" in text:
+        return "weekday"
+    if re.search(r"\bpor\s+tipo\s+de\s+documento\b|\bpor\s+documento\b", text):
+        return "document_type"
+    if re.search(r"\bpor\s+(?:almacen|bodega)\b", text):
+        return "warehouse"
+    if re.search(r"\bultimos?\s+\d{1,3}\s+dias?\b", text):
+        return "day"
+    if re.search(r"\bcredito\b.*\b(?:vs|versus|frente\s+a|compar)", text):
+        return "credit_type"
+    if re.search(r"\ben\s+flo\b", text):
+        return "warehouse"
+    if re.search(
+        r"\bventas?\s+de\s+productos?\s+[a-z0-9]+" r"(?:\s+o\s+[a-z0-9]+)?\s*$",
+        text,
+    ):
+        return "brand"
+    if re.search(r"\bventas?\s+de\s+[a-z0-9]+\s*$", text):
+        return "brand"
+    return None
+
+
+def _parse_filters(text: str) -> tuple[tuple[tuple[str, str], ...], bool]:
+    filters: list[tuple[str, str]] = []
+    for found in re.finditer(r"\bmarca\s+([a-z0-9]{2,})\b", text):
+        token = found.group(1)
+        if token not in {
+            "con",
+            "sin",
+            "de",
+            "del",
+            "la",
+            "el",
+            "los",
+            "las",
+            "que",
+            "en",
+            "por",
+            "para",
+            "cada",
+            "distintas",
+            "distintos",
+        }:
+            prefix = text[max(0, found.start() - 4) : found.start()]
+            kind = "brand_excluded" if prefix.rstrip().endswith("sin") else "brand"
+            filters.append((kind, token.upper()))
+    for found in re.finditer(r"\bproveedor\s+([a-z0-9]{2,})\b", text):
+        token = found.group(1)
+        if token not in {"con", "sin", "de", "del", "el", "la", "que"}:
+            prefix = text[max(0, found.start() - 4) : found.start()]
+            kind = (
+                "supplier_excluded" if prefix.rstrip().endswith("sin") else "supplier"
+            )
+            filters.append((kind, token.upper()))
+    for found in re.finditer(r"\bcliente\s+([a-z0-9]{2,})\b", text):
+        token = found.group(1)
+        if token not in {
+            "con",
+            "sin",
+            "de",
+            "del",
+            "el",
+            "la",
+            "que",
+            "distintos",
+            "distintas",
+            "principal",
+        }:
+            filters.append(("customer", token.upper()))
+    if "con categoria informada" in text:
+        filters.append(("category", "present"))
+    elif "sin categoria informada" in text:
+        filters.append(("category", "missing"))
+    if re.search(r"\bcantidades?\s+negativ[oa]s?\b|\bdevuelto\b", text):
+        filters.append(("quantity", "negative"))
+    if re.search(r"\bcantidades?\s+positiv[oa]s?\b", text):
+        filters.append(("quantity", "positive"))
+    for word, canonical in _WEEKDAY_NAMES.items():
+        if re.search(rf"\b{word}\b", text):
+            filters.append(("weekday", canonical))
+            break
+
+    branch_phrase = r"almacen\s+principal|calle\s+5|sika\s+center|" r"fef|fed|fet"
+    branch_exclude = bool(
+        re.search(
+            rf"\bsin\s+(?:la\s+)?(?:sucursal\s+|sede\s+)?(?:{branch_phrase})\b", text
+        )
+    )
+    return tuple(dict.fromkeys(filters)), branch_exclude
+
+
+def _parse_output_shape(text: str) -> str | None:
+    if "j3system" in text:
+        if re.search(r"\b(?:agrupadas?|por\s+bodega|por\s+almacen|group)\b", text):
+            return "j3system_warehouse_summary"
+        return "j3system_rows"
+    if re.search(r"\bque\s+sucursales?\b.*\btuvieron\s+lineas?\b", text):
+        return "branch_set"
+    if "conjunto anonimizado de clientes" in text:
+        return "anonymous_customers"
+    if re.search(
+        r"\bclientes?\b.*\bal\s+menos\s+(?:dos|tres|cuatro|cinco|seis|"
+        r"siete|ocho|nueve|diez|\d+)\s+documentos?\b",
+        text,
+    ):
+        return "frequent_customers"
+    return None
+
+
 def parse_business_query(question: str) -> BusinessQuery:
     """Build an immutable semantic interpretation of a Spanish question."""
     normalized = fold_text(question)
@@ -703,13 +1055,35 @@ def parse_business_query(question: str) -> BusinessQuery:
         if semantics is not None
         else tuple(expr.aggregation for expr in expressions)
     )
-    grouping = semantics.grouping if semantics is not None else None
-    if grouping is None:
+    base_grouping = semantics.grouping if semantics is not None else None
+    if base_grouping is None:
         for expr in expressions:
             if expr.grouping:
-                grouping = expr.grouping
+                base_grouping = expr.grouping
                 break
+    ranking_dimension, rank, rank_direction = _parse_ranking(normalized)
+    grouping = _detect_grouping(normalized, base_grouping, ranking_dimension)
+    periods, period_kind, relative_period = _parse_period_requirements(
+        normalized, grouping
+    )
+    filters, branch_exclude = _parse_filters(normalized)
     branches = _extract_branches(normalized)
+    output_shape = _parse_output_shape(normalized)
+    comparison: str | None = None
+    comparison_word = bool(
+        re.search(
+            r"\b(?:compara|comparar|comparacion|contra|versus|vs|frente a|comparando)\b",
+            normalized,
+        )
+    )
+    if len(periods) > 1 and (comparison_word or "contra" in normalized):
+        comparison = "periods"
+    elif len(branches) == 2 and (comparison_word or "entre" in normalized):
+        comparison = "branches"
+    elif "comparando anos" in normalized or "comparacion de anos" in normalized:
+        comparison = "years"
+    if branch_exclude and branches:
+        comparison = None
     return BusinessQuery(
         raw=question,
         normalized=normalized,
@@ -722,6 +1096,15 @@ def parse_business_query(question: str) -> BusinessQuery:
         reason=reason,
         grouping=grouping,
         branches=branches,
+        branch_exclude=branch_exclude,
+        periods=periods,
+        period_kind=period_kind,
+        relative_period=relative_period,
+        filters=filters,
+        comparison=comparison,
+        rank=rank,
+        rank_direction=rank_direction,
+        output_shape=output_shape,
     )
 
 
@@ -729,196 +1112,16 @@ def semantic_conflict(question: str) -> bool:
     return parse_business_query(question).conflict
 
 
-def _issue(issues: list[str], condition: bool, message: str) -> None:
-    if not condition:
-        issues.append(message)
-
-
 def semantic_sql_issues(query: BusinessQuery, sql: str) -> tuple[str, ...]:
-    """Verify that SQL contains evidence for the parsed business calculation."""
-    issues: list[str] = []
-    if not sql or not sql.strip():
-        return ("empty_sql",)
-    if query.conflict:
-        return ("conflicting_semantics",)
-    if len(query.expressions) != 1:
-        return ("expression_count_mismatch",)
-    expr = query.expressions[0]
-    lower = sql.lower()
-    collapsed = re.sub(r"\s+", " ", lower)
-    metric = expr.metric
-    aggregation = expr.aggregation
-    tax = expr.tax_mode
+    """Verify the SQL AST implements the parsed business calculation."""
+    from business_analyzer.ai.sql_semantic_validation import (
+        semantic_sql_issues as structural_semantic_sql_issues,
+    )
 
-    if expr.special == "negative_profit_products":
-        _issue(issues, "count(" in collapsed, "count_missing")
-        _issue(issues, "group by" in collapsed, "grouping_missing")
-        _issue(
-            issues,
-            "totalsiniva" in lower and "valorcosto" in lower and "< 0" in collapsed,
-            "negative_profit_evidence_missing",
-        )
-        _issue(issues, "articuloscodigo" in lower, "product_key_missing")
-        return tuple(issues)
-    if expr.special == "negative_lines":
-        _issue(issues, "count(" in collapsed, "count_missing")
-        _issue(
-            issues,
-            bool(re.search(r"cantidad\s*<\s*0", collapsed)),
-            "negative_quantity_missing",
-        )
-        return tuple(issues)
-
-    if aggregation == "count" or metric in {
-        "documents",
-        "invoices",
-        "customers",
-        "products",
-        "lines",
-        "brands",
-        "categories",
-        "subcategories",
-        "vendors",
-        "suppliers",
-    }:
-        entity = expr.entity or metric
-        _issue(issues, bool(re.search(r"count\s*\(", collapsed)), "count_missing")
-        if entity == "sales":
-            _issue(
-                issues,
-                "documentoscodigo" in lower and "numerodocumento" in lower,
-                "sales_count_identity_missing",
-            )
-            _issue(
-                issues,
-                all(code in lower for code in ("fed", "fef", "fet")),
-                "commercial_invoice_filter_missing",
-            )
-        elif entity == "invoices":
-            _issue(
-                issues,
-                "documentoscodigo" in lower and "numerodocumento" in lower,
-                "invoice_identity_missing",
-            )
-            _issue(
-                issues,
-                all(code in lower for code in ("fed", "fef", "fet")),
-                "commercial_invoice_filter_missing",
-            )
-        elif entity == "documents":
-            _issue(
-                issues,
-                "documentoscodigo" in lower and "numerodocumento" in lower,
-                "document_identity_missing",
-            )
-        elif entity == "customers":
-            _issue(issues, "tercerosid" in lower, "customer_identity_missing")
-        elif entity in {
-            "brands",
-            "categories",
-            "subcategories",
-            "vendors",
-            "suppliers",
-        }:
-            # Distinct-entity calculations use their own column and DISTINCT.
-            column = {
-                "brands": "marca",
-                "categories": "categoria",
-                "subcategories": "subcategoria",
-                "vendors": "vendedor",
-                "suppliers": "proveedor",
-            }[entity]
-            _issue(
-                issues,
-                "distinct" in collapsed and column in lower,
-                "distinct_evidence_missing",
-            )
-        elif entity == "products":
-            _issue(
-                issues,
-                "articuloscodigo" in lower or "distinct" in collapsed,
-                "product_evidence_missing",
-            )
-        elif entity == "lines":
-            _issue(issues, "cantidad" in lower, "line_evidence_missing")
-        return tuple(issues)
-
-    if metric == "sales":
-        expected = "totalmasiva" if tax == "con_iva" else "totalsiniva"
-        forbidden = "totalsiniva" if tax == "con_iva" else "totalmasiva"
-        _issue(issues, expected in lower, f"sales_column_missing:{expected}")
-        _issue(issues, forbidden not in lower, f"wrong_sales_tax_basis:{forbidden}")
-    elif metric == "cost":
-        _issue(issues, "valorcosto" in lower, "cost_column_missing")
-        _issue(issues, "totalmasiva" not in lower, "wrong_cost_tax_basis")
-    elif metric == "profit":
-        _issue(
-            issues,
-            "totalsiniva" in lower and "valorcosto" in lower and "-" in collapsed,
-            "profit_expression_missing",
-        )
-        _issue(issues, "totalmasiva" not in lower, "wrong_profit_tax_basis")
-    elif metric == "margin":
-        _issue(
-            issues,
-            "totalsiniva" in lower
-            and "valorcosto" in lower
-            and "/" in collapsed
-            and "nullif" in lower,
-            "margin_ratio_missing",
-        )
-        _issue(issues, "totalmasiva" not in lower, "wrong_margin_tax_basis")
-    elif metric == "tax":
-        _issue(
-            issues,
-            "totalmasiva" in lower and "totalsiniva" in lower and "-" in collapsed,
-            "tax_expression_missing",
-        )
-    elif metric == "quantity":
-        _issue(issues, "cantidad" in lower, "quantity_column_missing")
-        _issue(
-            issues,
-            "sum(" in collapsed or "avg(" in collapsed,
-            "quantity_aggregation_missing",
-        )
-    else:
-        # Unknown metric/shape: the deterministic builder already rejected it.
-        return tuple(issues)
-
-    if aggregation == "sum":
-        _issue(issues, "sum(" in collapsed, "sum_missing")
-    elif aggregation == "ticket":
-        _issue(issues, "count(distinct" in collapsed, "ticket_denominator_missing")
-        _issue(issues, "nullif" in lower, "ticket_zero_guard_missing")
-        _issue(issues, "sum(" in collapsed, "ticket_numerator_missing")
-    elif aggregation == "daily_average":
-        _issue(issues, "avg(" in collapsed, "daily_average_missing")
-        _issue(issues, "sum(" in collapsed, "daily_total_missing")
-        _issue(issues, "group by" in collapsed, "daily_grouping_missing")
-    elif aggregation == "margin_ratio":
-        _issue(issues, "/" in collapsed and "nullif" in lower, "margin_ratio_missing")
-    elif aggregation == "average":
-        _issue(issues, "avg(" in collapsed, "average_missing")
-    elif aggregation == "minmax":
-        _issue(issues, "min(" in collapsed or "max(" in collapsed, "minmax_missing")
-
-    if expr.grouping == "month" or "cada mes" in query.normalized:
-        _issue(
-            issues,
-            bool(re.search(r"month\s*\(\s*fecha\s*\)", collapsed))
-            or "group by" in collapsed,
-            "month_grouping_missing",
-        )
-    for branch in query.branches:
-        _issue(issues, branch.lower() in lower, f"branch_missing:{branch}")
-    for year in sorted(set(re.findall(r"\b(20\d{2})\b", query.normalized))):
-        _issue(issues, year in lower, f"period_year_missing:{year}")
-    return tuple(issues)
+    return cast(tuple[str, ...], structural_semantic_sql_issues(query, sql))
 
 
 def validate_semantic_sql(question: str, sql: str) -> bool:
-    """Return True when SQL is safe for the parsed question (or unparsed)."""
+    """Return True only when the SQL implements the parsed question."""
     query = parse_business_query(question)
-    if not query.expressions and not query.conflict:
-        return True
     return not semantic_sql_issues(query, sql)

@@ -60,9 +60,32 @@ class SqlRuntimeMixin:
 
     def generate_sql(
         self, question: str, allow_llm_to_see_data: bool = True, **kwargs
-    ) -> str:
+    ) -> str | None:
+        """Generate SQL and reject any statement that fails semantic validation."""
+        sql = self._generate_sql_candidate(
+            question, allow_llm_to_see_data=allow_llm_to_see_data, **kwargs
+        )
+        if not isinstance(sql, str) or not sql.strip():
+            return sql
+        if validate_semantic_sql(question, sql):
+            return sql
+        cache = getattr(self, "_query_cache", None)
+        if cache is not None:
+            try:
+                cached = cache.get(question)
+                if cached == sql:
+                    delete = getattr(cache, "delete", None)
+                    if callable(delete):
+                        delete(question)
+            except Exception:
+                pass
+        return None
+
+    def _generate_sql_candidate(
+        self, question: str, allow_llm_to_see_data: bool = True, **kwargs
+    ) -> str | None:
         """
-        Generate SQL with circuit breaker and retry logic.
+        Generate SQL candidate with circuit breaker and template routing.
         """
         try:
             self._clear_manager_report_result()
@@ -110,6 +133,9 @@ class SqlRuntimeMixin:
 
             cached = self._query_cache.get(question)
             if cached and not validate_semantic_sql(question, cached):
+                delete = getattr(self._query_cache, "delete", None)
+                if callable(delete):
+                    delete(question)
                 cached = None
             if cached:
                 if self._is_year_month_comparison_question(question):

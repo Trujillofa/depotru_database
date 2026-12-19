@@ -195,7 +195,7 @@ def test_catalog_expected_answers_are_deterministic_and_refusals_unified():
         assert classify_business_capability(question) is None, item["id"]
         assert deterministic_sql(question) is not None, item["id"]
         covered += 1
-    assert covered == 90
+    assert covered == 390
 
 
 def test_extended_sql_parses_as_tsql():

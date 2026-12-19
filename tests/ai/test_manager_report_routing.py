@@ -118,7 +118,11 @@ def test_golden_sql_questions_not_routed_to_report():
     with patch.object(
         AIVanna,
         "_top_customers_sql_template",
-        return_value="SELECT 1",
+        return_value=(
+            "SELECT TOP 10 TercerosNombres AS Cliente, "
+            "SUM(TotalMasIva) AS Ventas FROM banco_datos "
+            "GROUP BY TercerosNombres ORDER BY Ventas DESC"
+        ),
     ):
         sql = AIVanna.generate_sql(vn, "Top 10 clientes con mayor facturación")
     assert "select" in sql.lower()
