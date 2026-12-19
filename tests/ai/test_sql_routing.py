@@ -7,8 +7,14 @@ import pytest
 from business_analyzer.ai.base import AIVanna
 
 
-def _generate_sql_no_cache(question: str) -> str:
+def _bare_vanna() -> AIVanna:
     vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
+    return vn
+
+
+def _generate_sql_no_cache(question: str) -> str:
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = None
     vn.provider = "grok"
@@ -16,7 +22,7 @@ def _generate_sql_no_cache(question: str) -> str:
 
 
 def test_supported_standalone_question_uses_deterministic_aliased_sql():
-    vn = object.__new__(AIVanna)
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = "SELECT SUM(TotalSinIva) FROM banco_datos"
     vn.provider = "groq"

@@ -4,6 +4,13 @@ from unittest.mock import MagicMock, patch
 
 from business_analyzer.ai.base import AIVanna
 
+
+def _bare_vanna() -> AIVanna:
+    vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
+    return vn
+
+
 PINTUCO_UI_BAD_SQL = """
 SELECT
     Marca_Proveedor,
@@ -81,7 +88,7 @@ GROUP BY Marca_Proveedor
         """.strip()
         cache = MagicMock()
         cache.get.return_value = stale_sql
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -137,7 +144,7 @@ GROUP BY Marca_Proveedor
         """.strip()
         cache = MagicMock()
         cache.get.return_value = case_only_sql
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -157,7 +164,7 @@ GROUP BY Marca_Proveedor
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -236,7 +243,7 @@ GROUP BY Marca_Proveedor
             lambda: None,
         )
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         AIVanna.run_sql(vn, PINTUCO_UI_BAD_SQL)
 
         assert captured["sql"] is not None
@@ -272,7 +279,7 @@ GROUP BY Marca_Proveedor
             lambda: None,
         )
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn.run_sql = run_sql_mssql
         AIVanna.run_sql(vn, PINTUCO_UI_BAD_SQL)
 
@@ -312,7 +319,7 @@ class TestTopCustomersTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(AIVanna, "_is_top_customers_question", return_value=True):
@@ -363,7 +370,7 @@ class TestVendedorPerformanceTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -401,7 +408,7 @@ class TestDocumentTypeSalesTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -437,7 +444,7 @@ class TestDailyAverageByMonthTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         with patch.object(
@@ -492,7 +499,7 @@ class TestBranchStoreSalesTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.SIKA_CENTER_QUESTION)
@@ -524,7 +531,7 @@ class TestBranchLeastSoldProducts:
         cache = MagicMock()
         cache.get.return_value = None
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.QUESTION)
@@ -553,7 +560,7 @@ class TestBranchLeastSoldProducts:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.QUESTION)
@@ -581,6 +588,7 @@ class TestBranchLeastSoldProducts:
         cache.get.return_value = None
 
         vn = object.__new__(EnhancedAIVanna)
+        vn._init_manager_report_context()
         vn._query_cache = cache
         clear_chart_query_context()
         set_chart_query_context(question=self.QUESTION)
@@ -602,7 +610,7 @@ class TestBareTopNFollowup:
 
         cache = MagicMock()
         cache.get.return_value = None
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
         result = AIVanna.generate_sql(vn, resolved)
 
@@ -637,7 +645,7 @@ class TestLastNDaysSalesTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.QUESTION)
@@ -703,7 +711,7 @@ class TestBrandTopProductsTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.SIKA_QUESTION)
@@ -723,7 +731,7 @@ class TestBrandTopProductsTemplate:
         cache = MagicMock()
         cache.get.return_value = stale_sql
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
 
         result = AIVanna.generate_sql(vn, self.EURO_QUESTION)
@@ -783,7 +791,7 @@ class TestBrandByDocument:
         assert "sika" in lower
 
     def test_generate_sql_routes_to_document_template(self):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = MagicMock()
         vn._query_cache.get.return_value = None
         vn.provider = "grok"
@@ -813,7 +821,7 @@ class TestBrandAtWarehouse:
         assert "invventas" not in lower
 
     def test_generate_sql_routes_to_banco_datos_template(self):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = MagicMock()
         vn._query_cache.get.return_value = None
         vn.provider = "grok"
@@ -846,7 +854,7 @@ class TestBrandByWarehouse:
         assert "invimpresionfactura" not in lower
 
     def test_generate_sql_routes_to_warehouse_template(self):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = MagicMock()
         vn._query_cache.get.return_value = None
         vn.provider = "grok"
@@ -864,7 +872,7 @@ GROUP BY iif.Almancen
         """.strip()
         cache = MagicMock()
         cache.get.return_value = stale
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         vn._query_cache = cache
         vn.provider = "grok"
         sql = AIVanna.generate_sql(vn, self.QUESTION)
@@ -939,14 +947,14 @@ class TestYearMonthComparison:
 
 class TestConnectToMssql:
     def test_connect_to_mssql_binds_project_run_sql(self):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         AIVanna.connect_to_mssql(vn)
         assert vn.run_sql_is_set
         assert vn.dialect == "T-SQL / Microsoft SQL Server"
         assert vn.run_sql.__func__ is AIVanna.run_sql
 
     def test_connect_to_mssql_odbc_uses_project_run_sql(self, monkeypatch):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         monkeypatch.setattr(
             AIVanna,
             "run_sql",
@@ -987,7 +995,7 @@ class TestRunSqlRetry:
         )
         monkeypatch.setenv("DB_QUERY_RETRIES", "2")
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         df = AIVanna.run_sql(vn, "SELECT 1 AS ping")
         assert calls["count"] == 2
         assert not df.empty
@@ -1028,13 +1036,13 @@ class TestRunSqlRetry:
         )
         monkeypatch.setenv("DB_QUERY_RETRIES", "2")
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         df = AIVanna.run_sql(vn, "SELECT 1 AS ping")
         assert calls["count"] == 2
         assert not df.empty
 
     def test_ensure_project_run_sql_rebinds_sqlalchemy_wrapper(self):
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
 
         def run_sql_mssql(_sql):
             return None
@@ -1048,6 +1056,7 @@ class TestRunSqlRetry:
         from vanna_grok import EnhancedAIVanna
 
         vn = object.__new__(EnhancedAIVanna)
+        vn._init_manager_report_context()
 
         def run_sql_mssql(_sql):
             return None
@@ -1089,7 +1098,7 @@ class TestRunSqlRetry:
         )
         monkeypatch.setenv("DB_QUERY_RETRIES", "2")
 
-        vn = object.__new__(AIVanna)
+        vn = _bare_vanna()
         df = AIVanna.run_sql(vn, "SELECT 1 AS ping")
         assert calls["count"] == 2
         assert not df.empty

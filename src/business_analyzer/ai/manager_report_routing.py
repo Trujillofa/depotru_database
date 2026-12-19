@@ -182,14 +182,13 @@ class ManagerReportMixin:
         lines.append("")
         return "\n".join(lines)
 
+    def _init_manager_report_context(self) -> None:
+        self._manager_report_ctx_var = contextvars.ContextVar(
+            f"manager_report_result_{id(self)}", default=None
+        )
+
     def _manager_report_context(self) -> contextvars.ContextVar:
-        var = self.__dict__.get("_manager_report_ctx_var")
-        if var is None:
-            var = contextvars.ContextVar(
-                f"manager_report_result_{id(self)}", default=None
-            )
-            self.__dict__["_manager_report_ctx_var"] = var
-        return var
+        return self._manager_report_ctx_var
 
     def _clear_manager_report_result(self) -> None:
         self._manager_report_context().set(None)
