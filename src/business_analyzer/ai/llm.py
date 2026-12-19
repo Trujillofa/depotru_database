@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 from functools import wraps
-from typing import Any, Callable, Dict, Optional
+from typing import Callable
 
 from vanna.legacy.chromadb.chromadb_vector import ChromaDB_VectorStore
 from vanna.legacy.openai import OpenAI_Chat
