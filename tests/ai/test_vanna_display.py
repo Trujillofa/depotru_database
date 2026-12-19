@@ -3,7 +3,8 @@
 import pandas as pd
 import pytest
 
-from business_analyzer.ai.formatting import format_dataframe
+from business_analyzer.ai.charts import _normalize_chart_dtypes
+from business_analyzer.ai.formatting import coerce_chart_dataframe, format_dataframe
 
 
 class TestEnhancedVannaDisplay:
@@ -69,3 +70,26 @@ class TestEnhancedVannaDisplay:
         summary = enhanced_vanna.generate_summary("ventas", df)
         assert "1.000" in summary
         assert "9.999" not in summary
+
+    def test_identifier_codes_keep_leading_zeros_in_raw_and_display(
+        self, enhanced_vanna
+    ):
+        raw = pd.DataFrame(
+            {
+                "clave": ["0030050039"],
+                "valor": ["120.50"],
+                "ArticulosCodigo": ["00042"],
+            }
+        )
+        normalized = _normalize_chart_dtypes(raw.copy())
+        assert normalized.iloc[0]["clave"] == "0030050039"
+        assert normalized.iloc[0]["ArticulosCodigo"] == "00042"
+        assert normalized.iloc[0]["valor"] == 120.5
+
+        display = format_dataframe(raw.copy())
+        assert display.iloc[0]["clave"] == "0030050039"
+        assert display.iloc[0]["ArticulosCodigo"] == "00042"
+
+        coerced = coerce_chart_dataframe(display)
+        assert coerced.iloc[0]["clave"] == "0030050039"
+        assert coerced.iloc[0]["ArticulosCodigo"] == "00042"

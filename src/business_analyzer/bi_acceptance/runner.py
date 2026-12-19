@@ -35,6 +35,8 @@ def code_revision() -> str:
         root / "business_analyzer/ai/deterministic_sql.py",
         root / "business_analyzer/ai/sql_runtime.py",
         root / "business_analyzer/ai/flask_app.py",
+        root / "business_analyzer/ai/formatting.py",
+        root / "business_analyzer/ai/charts.py",
         root / "business_analyzer/core/query_cache.py",
         root / "business_analyzer/core/row_limits.py",
         root / "business_analyzer/bi_acceptance/compare.py",
