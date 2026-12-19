@@ -38,6 +38,7 @@ def router():
 def test_wiring_cooldown_and_recovery(router, monkeypatch):
     clock = [10.0]
     monkeypatch.setattr(fo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("BI_GENERATION_MAX_TOKENS", "512")
     call = router.client.chat.completions.create
     call.side_effect = [status(429), answer(), answer(), answer()]
     engine = SimpleNamespace(_bi_failover=router, temperature=0.1)
@@ -51,6 +52,7 @@ def test_wiring_cooldown_and_recovery(router, monkeypatch):
         "first",
     ]
     assert all(c.kwargs["messages"] == PROMPT for c in call.call_args_list)
+    assert all(c.kwargs["max_tokens"] == 512 for c in call.call_args_list)
 
 
 @pytest.mark.parametrize("error", [status(413), status(404), answer("", "length")])

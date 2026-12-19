@@ -265,7 +265,8 @@ class LLMMixin:
     def submit_prompt(self, prompt, **kwargs):
         router = getattr(self, "_bi_failover", None)
         if router is not None and not kwargs.get("model") and not kwargs.get("engine"):
-            return router.generate(prompt, self.temperature)
+            max_tokens = int(os.getenv("BI_GENERATION_MAX_TOKENS", "768"))
+            return router.generate(prompt, self.temperature, max_tokens=max_tokens)
         return super().submit_prompt(prompt, **kwargs)
 
     def get_ai_client(self):
