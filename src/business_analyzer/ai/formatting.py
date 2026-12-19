@@ -6,9 +6,17 @@ Contains number formatting utilities for Colombian pesos, percentages, and thous
 
 import locale
 import re
-from typing import Any
+from typing import Any, NamedTuple, Optional
 
 import pandas as pd
+
+
+class QueryResult(NamedTuple):
+    """Raw numeric and human-formatted frames from one SQL execution."""
+
+    raw: Optional[pd.DataFrame]
+    display: Optional[pd.DataFrame]
+
 
 # English-to-Spanish weekday translations for SQL DATENAME output
 WEEKDAY_TRANSLATIONS = {

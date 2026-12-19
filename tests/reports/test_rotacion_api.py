@@ -180,8 +180,13 @@ class TestRotacionFlaskRoute:
         payload = response.get_json()
         assert payload["type"] == "rotacion"
         assert payload["as_of_date"] == "2026-07-28"
+        url = payload["download_url"]
+        assert url.startswith("/reports/") and "?t=" in url
+        assert "ROTACION_EXISTENCIAS" not in url.split("?", 1)[0]
+        assert client.get(url).status_code == 200
         assert (
-            payload["download_url"] == "/reports/ROTACION_EXISTENCIAS_2026-07-28.html"
+            client.get("/reports/ROTACION_EXISTENCIAS_2026-07-28.html").status_code
+            == 404
         )
 
     def test_generate_rotacion_requires_date(self, rotacion_client):

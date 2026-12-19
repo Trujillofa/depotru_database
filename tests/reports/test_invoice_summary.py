@@ -258,11 +258,15 @@ def test_flask_generate_invoice_summary(tmp_path, monkeypatch):
                 "/api/v0/generate_invoice_summary",
                 json={"invoices": "447748 447777", "format": "html"},
             )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["type"] == "invoice_summary"
-    assert payload["download_url"] == "/reports/RESUMEN_FACTURAS_fredi.html"
-    assert payload["invoice_count"] == 6
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["type"] == "invoice_summary"
+        url = payload["download_url"]
+        assert url.startswith("/reports/") and "?t=" in url
+        assert "RESUMEN_FACTURAS" not in url.split("?", 1)[0]
+        assert client.get(url).status_code == 200
+        assert client.get("/reports/RESUMEN_FACTURAS_fredi.html").status_code == 404
+        assert payload["invoice_count"] == 6
 
 
 def test_flask_generate_invoice_summary_requires_numbers(tmp_path, monkeypatch):

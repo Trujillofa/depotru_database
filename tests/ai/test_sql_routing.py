@@ -7,12 +7,32 @@ import pytest
 from business_analyzer.ai.base import AIVanna
 
 
-def _generate_sql_no_cache(question: str) -> str:
+def _bare_vanna() -> AIVanna:
     vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
+    return vn
+
+
+def _generate_sql_no_cache(question: str) -> str:
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = None
     vn.provider = "grok"
     return AIVanna.generate_sql(vn, question)
+
+
+def test_supported_standalone_question_uses_deterministic_aliased_sql():
+    vn = _bare_vanna()
+    vn._query_cache = MagicMock()
+    vn._query_cache.get.return_value = "SELECT SUM(TotalSinIva) FROM banco_datos"
+    vn.provider = "groq"
+    question = "¿Cuál fue el total de ventas sin IVA en noviembre de 2026?"
+    sql = AIVanna.generate_sql(vn, question)
+    assert sql
+    lower = sql.lower()
+    assert "cast(coalesce(sum(totalsiniva), 0) as decimal(18, 2)) as valor" in lower
+    assert "documentoscodigo not in ('xy', 'as', 'ts', 'yx', 'isc')" in lower
+    vn._query_cache.set.assert_called_with(question, sql)
 
 
 GOLDEN_QUESTIONS = [

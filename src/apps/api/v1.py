@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from depotru_kernel.auth import Audience, ToolScope, audience_may_use
@@ -294,11 +294,13 @@ class BiManagerBody(BaseModel):
     format: str = "html"
     branch: Optional[str] = None
     question: Optional[str] = None
+    background: bool = False
 
 
 class BiKpiBody(BaseModel):
     iso_year: int
     iso_week: int
+    background: bool = False
 
 
 class BiRotacionBody(BaseModel):
@@ -306,6 +308,7 @@ class BiRotacionBody(BaseModel):
     top_n: int = 50
     demand_mode: str = "warehouse"
     format: str = "html"
+    background: bool = False
 
 
 class BiCarteraBody(BaseModel):
@@ -313,12 +316,14 @@ class BiCarteraBody(BaseModel):
     top_n: int = 25
     dso_days: int = 30
     format: str = "html"
+    background: bool = False
 
 
 class BiInvoiceBody(BaseModel):
     invoices: Any
     document_code: Optional[str] = None
     format: str = "html"
+    background: bool = False
 
 
 class BiBrandBody(BaseModel):
@@ -328,6 +333,115 @@ class BiBrandBody(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     format: str = "html"
+    background: bool = False
+
+
+def _verified_actor(request: Request) -> str:
+    """Trust only a server-signed actor. Ignore unsigned identity headers."""
+    from business_analyzer.ai.bi_actor import verify_actor
+
+    secret = os.getenv("BI_ACTOR_SECRET", "")
+    try:
+        return cast(
+            str,
+            verify_actor(
+                request.headers.get("x-bi-actor-id") or "",
+                request.headers.get("x-bi-actor-exp") or "",
+                request.headers.get("x-bi-actor-mac") or "",
+                secret,
+            ),
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Identidad de informe no verificada",
+        )
+
+
+def _optional_actor(request: Request) -> str | None:
+    if not request.headers.get("x-bi-actor-mac"):
+        return None
+    return _verified_actor(request)
+
+
+def _jobs_enabled() -> None:
+    if os.getenv("BI_JOBS_ENABLED") != "1":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Los informes en segundo plano están desactivados.",
+        )
+
+
+def _remember_files(owner: str | None, result: dict) -> dict:
+    from business_analyzer.ai.bi_jobs import filenames_in, get_job_runner
+
+    names = filenames_in(result)
+    if owner and names:
+        from business_analyzer.ai.bi_artifacts import assign_owner
+
+        artifact_id = result.get("artifact_id")
+        if isinstance(artifact_id, str) and artifact_id.strip():
+            if not assign_owner(artifact_id, owner):
+                withheld = dict(result)
+                withheld.pop("download_url", None)
+                withheld.pop("artifact_id", None)
+                withheld.pop("filename", None)
+                return withheld
+        for name in names:
+            get_job_runner().store.grant_file(name, owner)
+        return result
+    result = dict(result)
+    result.pop("download_url", None)
+    result.pop("filename", None)
+    return result
+
+
+def _enqueue(request: Request, audience: Audience, kind: str, fn: Callable[..., Any]):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    _jobs_enabled()
+    owner = _verified_actor(request)
+    job = get_job_runner().submit(kind, owner, fn)
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={"audience": audience.value, "job": job.public()},
+    )
+
+
+@router.get("/bi/health")
+def bi_health(audience: Audience = Depends(require_bi_internal)):
+    """Process and optional SELECT 1. Does not call a model."""
+    from business_analyzer.ai.bi_health import collect_health
+
+    return {"audience": audience.value, **collect_health()}
+
+
+@router.get("/bi/jobs/{job_id}")
+def bi_job_status(
+    job_id: str,
+    request: Request,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    job = get_job_runner().store.get(job_id, _verified_actor(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    return {"audience": audience.value, "job": job.public()}
+
+
+@router.delete("/bi/jobs/{job_id}")
+def bi_job_cancel(
+    job_id: str,
+    request: Request,
+    audience: Audience = Depends(require_bi_internal),
+):
+    from business_analyzer.ai.bi_jobs import get_job_runner
+
+    cancelled = get_job_runner().store.cancel(job_id, _verified_actor(request))
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    return {"audience": audience.value, "status": "cancelled"}
 
 
 class BiTransportBody(BaseModel):
@@ -346,123 +460,155 @@ def bi_recommended_reports(audience: Audience = Depends(require_bi_internal)):
 @router.post("/bi/reports/manager")
 def bi_manager_report(
     body: BiManagerBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_manager_report(
+    def _run(progress):
+        progress(25, "Generando informe")
+        return bi_api.run_manager_report(
             year=body.year,
             month=body.month,
             fmt=body.format,
             branch=body.branch,
             question=body.question,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "manager", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/kpi")
 def bi_kpi_board(
     body: BiKpiBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_kpi_board(iso_year=body.iso_year, iso_week=body.iso_week),
-    }
+    def _run(progress):
+        progress(25, "Generando KPI")
+        return bi_api.run_kpi_board(iso_year=body.iso_year, iso_week=body.iso_week)
+
+    if body.background:
+        return _enqueue(request, audience, "kpi", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/rotacion")
 def bi_rotacion(
     body: BiRotacionBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_rotacion(
+    def _run(progress):
+        progress(25, "Generando rotación")
+        return bi_api.run_rotacion(
             as_of_date=body.as_of_date,
             top_n=body.top_n,
             demand_mode=body.demand_mode,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "rotacion", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/cartera")
 def bi_cartera(
     body: BiCarteraBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_cartera(
+    def _run(progress):
+        progress(25, "Generando cartera")
+        return bi_api.run_cartera(
             as_of_date=body.as_of_date,
             top_n=body.top_n,
             dso_days=body.dso_days,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "cartera", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/invoice")
 def bi_invoice(
     body: BiInvoiceBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_invoice_summary(
+    def _run(progress):
+        progress(25, "Generando facturas")
+        return bi_api.run_invoice_summary(
             invoices=body.invoices,
             document_code=body.document_code,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "invoice", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/brand")
 def bi_brand(
     body: BiBrandBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_brand_report(
+    def _run(progress):
+        progress(25, "Generando marca")
+        return bi_api.run_brand_report(
             brand=body.brand,
             year=body.year,
             as_of=body.as_of,
             start_date=body.start_date,
             end_date=body.end_date,
             fmt=body.format,
-        ),
-    }
+        )
+
+    if body.background:
+        return _enqueue(request, audience, "brand", _run)
+    result = _remember_files(_optional_actor(request), _run(lambda *_args: None))
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/reports/transport")
 def bi_transport_cost(
     body: BiTransportBody,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
     from business_analyzer.ai import bi_api
 
-    return {
-        "audience": audience.value,
-        "result": bi_api.run_transport_cost_report(
+    result = _remember_files(
+        _optional_actor(request),
+        bi_api.run_transport_cost_report(
             year=body.year,
             month=body.month,
             fmt=body.format,
         ),
-    }
+    )
+    return {"audience": audience.value, "result": result}
 
 
 @router.post("/bi/ask")
@@ -481,14 +627,20 @@ def bi_ask(
 @router.get("/bi/reports/files/{filename}")
 def bi_report_file(
     filename: str,
+    request: Request,
     audience: Audience = Depends(require_bi_internal),
 ):
-    """Serve a generated HTML/PDF/markdown report from OUTPUT_DIR (read-only)."""
-    from business_analyzer.ai import bi_api
+    """Serve a generated report only to the actor who created it."""
+    from business_analyzer.ai.bi_jobs import get_job_runner
 
     del audience  # gated by require_bi_internal
+    owner = _verified_actor(request)
+    if not get_job_runner().store.file_allowed(filename, owner):
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
     try:
-        target = bi_api.resolve_report_file(filename)
+        from business_analyzer.ai.bi_artifacts import resolve_for_owner
+
+        target = resolve_for_owner(filename, owner)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Informe no encontrado")
     except PermissionError:
@@ -505,9 +657,11 @@ def bi_report_file(
     elif lower.endswith(".json"):
         media = "application/json"
 
+    from business_analyzer.ai.bi_artifacts import friendly_name
+
     return FileResponse(
         path=str(target),
         media_type=media,
-        filename=target.name,
+        filename=friendly_name(filename),
         content_disposition_type="inline",
     )

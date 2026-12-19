@@ -1,0 +1,68 @@
+# Business acceptance
+
+## Metric dictionary
+
+`business_analyzer.analysis.metrics.dictionary` publishes 25 metrics. Twenty-one have a canonical definition. These four stay unavailable and must not be filled with a guessed formula:
+
+- `cartera_abierta` — only `bi.customer_ar_summary` for one `terceros_id`
+- `rotacion_existencias` — only the rotación report runner
+- `presupuesto` — `available=false` when the source does not respond
+- `flete_transporte` — not subtracted from gross margin
+
+Gross profit is `SUM(TotalSinIva) - SUM(ValorCosto)`. Margin divides that profit by `SUM(TotalSinIva)`. IVA is `SUM(TotalMasIva - TotalSinIva)`. Returns stay in the net unless the question excludes them. Document counts use distinct `DocumentosCodigo` plus `NumeroDocumento`.
+
+Branches: Calle 5 is `FET`, Almacén Principal is `FED`, Sika Center is `FEF` (warehouse `FLO`). The business timezone is `America/Bogota`.
+
+On 2026-12-15 a read-only `INFORMATION_SCHEMA` query reported `banco_datos.Fecha` as `date`. For that type, `Fecha BETWEEN` the first and last calendar day matches the half-open range used by the benchmark reference SQL. The manager predicates were left unchanged.
+
+## Catalog
+
+`business_analyzer.bi_acceptance` holds 132 distinct Spanish questions. Counts below are the minimum and the current catalog:
+
+| Category | Minimum | Current |
+|---|---|---|
+| sales_history | 12 | 25 |
+| profitability | 12 | 12 |
+| inventory | 12 | 12 |
+| customer | 10 | 10 |
+| receivables | 10 | 10 |
+| product_category | 10 | 10 |
+| supplier_brand | 8 | 9 |
+| branch_sales | 8 | 16 |
+| returns | 8 | 8 |
+| invoices | 6 | 8 |
+| refusal | 4 | 12 |
+
+Money comparisons use `Decimal` with a tolerance of `0.01`. Percentage comparisons use the 0–1 ratio and reject a percent-point value such as 50 for one half. Reference SQL is read-only and, when it reads `banco_datos`, includes the five canonical exclusions. Vendor questions count distinct `vendedor_codigo` and do not select names.
+
+Production `ask_nl` does not import this catalog. Ambiguous, unsupported, and unavailable questions are detected by `business_analyzer.ai.capability` from the business shape of the sentence. Definitional answers (returns stay in the net, the five exclusion codes, ticket counted per document) come from the metric dictionary and still have to contain the expected phrases. A numerical question with no SQL result fails.
+
+Older category names were folded into these areas. The extra questions add monthly trend, a partial November period, weighted margin, negative-margin products, least-profitable products, supplier and product rankings, customer counts, repeat-purchase counts, and an anonymized customer set (`HASHBYTES` of `TercerosID`). Inventory valuation, turnover, coverage, replenishment, retention, inactivity, and company-wide receivables stay `unavailable` because those formulas are not defined here. Customer names are not stored.
+
+Commands, from the database worktree with `PYTHONPATH=src`:
+
+```bash
+python -m business_analyzer.bi_acceptance.cli offline
+python -m business_analyzer.bi_acceptance.cli live --confirm-live --surface engine --limit 1
+python -m business_analyzer.bi_acceptance.cli full --confirm-live --surface all
+python -m business_analyzer.bi_acceptance.cli category sales_history --confirm-live --surface engine
+python -m business_analyzer.bi_acceptance.cli single ventas-001 --confirm-live --surface engine
+python -m business_analyzer.bi_acceptance.cli resume --confirm-live --surface engine
+python -m business_analyzer.bi_acceptance.cli compare ~/.cache/depotru-bi-acceptance/engine-latest.json
+```
+
+Surfaces are independent. `engine` calls `ask_nl`. `vanna_http` calls standalone Vanna `/api/v0/generate_sql` and `run_sql`. `bff_http` calls `POST /v1/bi/ask`. `inbox_http` calls the authenticated Inbox `/api/bi/ask`. `full --surface all` prints every requested surface. A missing URL or cookie is `unexecuted`, not a pass and not evidence for another surface. Reference reads use `execute_readonly_query`.
+
+Resume reuses a result only when the newest attempt for that surface, question, dataset fingerprint, code revision, reference version, and reporting cutoff succeeded. A newer failure in the same context is retried. Older attempts stay in the history and are not reused. A different context does not overwrite another context's history. Writes take an exclusive lock and replace the file atomically. An empty selection is not a success.
+
+Live commands require `--confirm-live`. Raw rows stay under `BI_ACCEPTANCE_CACHE` (default `~/.cache/depotru-bi-acceptance`) and are not committed. The public summary reports supported, unsupported, ambiguous, unavailable, failed, and unexecuted counts. It does not treat the offline structural report as live accuracy.
+
+## What was executed on 2026-12-16
+
+- Offline catalog on 2026-12-17: 132 questions, every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
+- CI-safe pytest on 2026-12-17: 2104 passed, 4 skipped, 36 deselected. The four skips remain the pre-existing formatting tests.
+- One application failover probe on 2026-12-17 calls `ask_nl` with the primary forced down. It does not choose the SQL itself. The supported total, Calle 5 filter, invoice count, and explicit comparison matched independent read-only references. An untaxed comparison and an unsupported question executed no SQL. `local_model=not_invoked`. No amounts were printed.
+- One manager data profile for November 2026, measured on 2026-12-15. Only phase durations were printed. See the operations runbook.
+- The full 100-question live sample was not executed.
+
+Inbox and standalone Vanna share the BFF `ask_nl` envelope for NL answers. The standalone Flask table still renders the dataframe; its user-facing SQL and chart errors now use the same Spanish public messages.

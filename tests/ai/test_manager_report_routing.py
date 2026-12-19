@@ -1,5 +1,8 @@
 """Tests for manager report intent routing in AIVanna."""
 
+import contextvars
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -57,11 +60,32 @@ def test_parse_report_format(question, expected):
 
 def _bare_vanna() -> AIVanna:
     vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = None
     vn.provider = "grok"
-    vn._manager_report_result = None
     return vn
+
+
+def _constructed_vanna(monkeypatch) -> AIVanna:
+    """Build a real AIVanna without provider, ChromaDB, or network setup."""
+    from vanna.legacy.chromadb.chromadb_vector import ChromaDB_VectorStore
+    from vanna.legacy.openai import OpenAI_Chat
+
+    from business_analyzer.ai import base
+
+    monkeypatch.setattr(
+        ChromaDB_VectorStore, "__init__", lambda self, config=None: None
+    )
+    monkeypatch.setattr(
+        OpenAI_Chat, "__init__", lambda self, client=None, config=None: None
+    )
+    monkeypatch.setattr(
+        base,
+        "create_ai_client",
+        lambda provider=None: (object(), {"model": "test"}, "openai"),
+    )
+    return AIVanna()
 
 
 def test_generate_sql_routes_manager_report_without_llm():
@@ -74,7 +98,7 @@ def test_generate_sql_routes_manager_report_without_llm():
     with patch.object(AIVanna, "route_manager_report_question", return_value=routed):
         sql = AIVanna.generate_sql(vn, "Genera el informe de mayo 2024")
     assert sql is None
-    assert vn._manager_report_result == routed
+    assert vn.pop_manager_report_result() == routed
 
 
 def test_generate_sql_needs_period_prompt():
@@ -98,4 +122,38 @@ def test_golden_sql_questions_not_routed_to_report():
     ):
         sql = AIVanna.generate_sql(vn, "Top 10 clientes con mayor facturación")
     assert "select" in sql.lower()
-    assert vn._manager_report_result is None
+    assert vn.pop_manager_report_result() is None
+
+
+def test_manager_report_result_is_isolated_across_threads():
+    vn = _bare_vanna()
+    barrier = threading.Barrier(2)
+
+    def worker(marker: str):
+        vn._set_manager_report_result({"status": "success", "marker": marker})
+        barrier.wait(timeout=5)
+        return vn.pop_manager_report_result()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(worker, ("A", "B")))
+
+    assert [result["marker"] for result in results] == ["A", "B"]
+
+
+def test_manager_report_context_initialized_once_during_construction(monkeypatch):
+    vn = _constructed_vanna(monkeypatch)
+    var = vn.__dict__.get("_manager_report_ctx_var")
+    assert isinstance(var, contextvars.ContextVar)
+
+    barrier = threading.Barrier(2)
+
+    def worker(marker: str):
+        assert vn._manager_report_context() is var
+        vn._set_manager_report_result({"status": "success", "marker": marker})
+        barrier.wait(timeout=5)
+        return vn.pop_manager_report_result()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(worker, ("A", "B")))
+
+    assert [result["marker"] for result in results] == ["A", "B"]

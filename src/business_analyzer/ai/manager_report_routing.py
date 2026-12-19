@@ -6,8 +6,13 @@ Builds the monthly gerencial report when the question asks for it.
 
 from __future__ import annotations
 
+import contextvars
+import logging
 import re
+import time
+import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from business_analyzer.core.config import Config
@@ -171,18 +176,31 @@ class ManagerReportMixin:
             lines.extend(
                 [
                     "",
-                    f"✓ Informe {fmt.upper()} guardado en:",
-                    f"  {output_path}",
+                    f"✓ Informe {fmt.upper()} listo: {Path(output_path).name}",
                 ]
             )
         lines.append("")
         return "\n".join(lines)
 
+    def _init_manager_report_context(self) -> None:
+        self._manager_report_ctx_var = contextvars.ContextVar(
+            f"manager_report_result_{id(self)}", default=None
+        )
+
+    def _manager_report_context(self) -> contextvars.ContextVar:
+        return self._manager_report_ctx_var
+
+    def _clear_manager_report_result(self) -> None:
+        self._manager_report_context().set(None)
+
+    def _set_manager_report_result(self, result: Optional[Dict[str, Any]]) -> None:
+        self._manager_report_context().set(result)
+
     def route_manager_report_question(self, question: str) -> Optional[Dict[str, Any]]:
         """
         Build the monthly manager report when the question requests it.
 
-        Returns a result dict (also stored on ``_manager_report_result``) or None
+        Returns a result dict and stores it in request-local state, or None
         when the question is not a manager-report request.
         """
         if not self._is_manager_report_question(question):
@@ -205,20 +223,22 @@ class ManagerReportMixin:
             result = self._build_manager_report(
                 year, month, fmt, branch_document_code=branch
             )
-            self._manager_report_result = result
+            self._set_manager_report_result(result)
             return result
-        except Exception as exc:
+        except Exception:
+            logging.getLogger(__name__).exception("manager report routing failed")
             result = {
                 "status": "error",
-                "message": f"Error generando el informe gerencial: {exc}",
+                "message": "Error generando el informe gerencial.",
             }
-            self._manager_report_result = result
+            self._set_manager_report_result(result)
             return result
 
     def pop_manager_report_result(self) -> Optional[Dict[str, Any]]:
-        """Return and clear the last manager-report routing result."""
-        result = self._manager_report_result
-        self._manager_report_result = None
+        """Return and clear the current request's manager-report result."""
+        var = self._manager_report_context()
+        result = var.get()
+        var.set(None)
         return result
 
     def _build_manager_report(
@@ -231,7 +251,6 @@ class ManagerReportMixin:
     ) -> Dict[str, Any]:
         from business_analyzer.analysis.manager_report import ManagerSalesReport
         from business_analyzer.analysis.manager_report.helpers import (
-            branch_slug,
             report_output_basename,
         )
         from business_analyzer.core.database import ConnectionType
@@ -246,39 +265,49 @@ class ManagerReportMixin:
             db_connection_type=ConnectionType.DIRECT,
             branch_document_code=branch_document_code,
         )
+        started = time.perf_counter()
         data = report.generate()
+        phase_ms: Dict[str, int] = {
+            "report_generate": int((time.perf_counter() - started) * 1000)
+        }
         metadata = data.get("metadata", {})
+        if isinstance(metadata.get("phase_ms"), dict):
+            phase_ms.update(metadata["phase_ms"])
         summary = data.get("formatted", {}).get("summary", {})
 
         ai_data: Dict[str, Any] = {}
         if Config.ENABLE_AI_INSIGHTS:
+            ai_started = time.perf_counter()
             try:
                 ai_data = ReportAIInsights(data, provider=self.provider).generate()
-            except Exception as exc:
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "manager report AI narrative failed"
+                )
                 ai_data = {
                     "ai_analysis_text": (
-                        f"⚠️ No se pudo generar el análisis con IA: {exc}"
+                        "⚠️ No se pudo generar el análisis con IA en este momento."
                     )
                 }
+            phase_ms["ai_insights"] = int((time.perf_counter() - ai_started) * 1000)
 
         output_path: Optional[str] = None
         chart_paths: Dict[str, str] = {}
 
+        render_started = time.perf_counter()
         if fmt in ("html", "pdf"):
             output_dir = Config.ensure_output_dir()
-            slug = branch_slug(branch_document_code)
-            chart_subdir = (
-                f"{slug}_{year}_{month:02d}" if slug else f"{year}_{month:02d}"
-            )
-            chart_dir = output_dir / "charts" / chart_subdir
-            chart_dir.mkdir(parents=True, exist_ok=True)
+            work = output_dir / "bi_work" / uuid.uuid4().hex
+            work.mkdir(parents=True, exist_ok=False)
+            chart_dir = work / "charts"
+            chart_dir.mkdir(parents=True, exist_ok=False)
             chart_paths = ReportChartGenerator(
                 data, output_dir=str(chart_dir)
             ).generate_all()
             filename = report_output_basename(
                 year, month, fmt, branch_document_code=branch_document_code
             )
-            target = output_dir / filename
+            target = work / filename
             if fmt == "html":
                 output_path = HTMLReportGenerator(data, chart_paths, ai_data).generate(
                     str(target)
@@ -291,13 +320,16 @@ class ManagerReportMixin:
             import json
 
             output_dir = Config.ensure_output_dir()
-            target = output_dir / report_output_basename(
+            work = output_dir / "bi_work" / uuid.uuid4().hex
+            work.mkdir(parents=True, exist_ok=False)
+            target = work / report_output_basename(
                 year, month, "json", branch_document_code=branch_document_code
             )
             payload = {"report": data, "ai_insights": ai_data}
             with open(target, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
             output_path = str(target.resolve())
+        phase_ms["render"] = int((time.perf_counter() - render_started) * 1000)
 
         message = self._format_manager_report_message(
             year, month, summary, metadata, output_path, fmt
@@ -314,6 +346,7 @@ class ManagerReportMixin:
             "record_count": metadata.get("record_count", 0),
             "summary": summary,
             "message": message,
+            "phase_ms": phase_ms,
         }
         if branch_document_code:
             result["branch_document_code"] = branch_document_code

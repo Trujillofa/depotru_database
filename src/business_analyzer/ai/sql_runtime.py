@@ -63,11 +63,11 @@ class SqlRuntimeMixin:
         Generate SQL with circuit breaker and retry logic.
         """
         try:
-            self._manager_report_result = None
+            self._clear_manager_report_result()
             if question:
                 routed = self.route_manager_report_question(question)
                 if routed is not None:
-                    self._manager_report_result = routed
+                    self._set_manager_report_result(routed)
                     return None
                 if self._is_brand_by_warehouse_question(question):
                     template = self._brand_sales_by_warehouse_sql_template(question)
@@ -89,6 +89,12 @@ class SqlRuntimeMixin:
                     if template:
                         self._query_cache.set(question, template)
                         return template
+                from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+                deterministic = deterministic_sql(question)
+                if deterministic:
+                    self._query_cache.set(question, deterministic)
+                    return deterministic
 
             # Always regenerate this deterministic aggregate. Previously cached
             # versions counted items and cannot be reused for invoice metrics.

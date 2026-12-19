@@ -9,13 +9,15 @@ from __future__ import annotations
 import os
 import sys
 from functools import wraps
-from typing import Any, Callable, Dict, Optional
+from typing import Callable
 
 from vanna.legacy.chromadb.chromadb_vector import ChromaDB_VectorStore
 from vanna.legacy.openai import OpenAI_Chat
 
 from business_analyzer.core.config import Config
 from business_analyzer.core.query_cache import create_query_cache
+
+from .manager_report_routing import ManagerReportMixin
 
 try:
     from openai import OpenAI
@@ -215,7 +217,7 @@ class LLMMixin:
         self._query_cache = create_query_cache(
             int(os.getenv("CACHE_TTL_SECONDS", "300"))
         )
-        self._manager_report_result: Optional[Dict[str, Any]] = None
+        ManagerReportMixin._init_manager_report_context(self)
         self.ai_client, ai_config, provider_type = _resolve_create_ai_client()(
             self.provider
         )
@@ -228,7 +230,6 @@ class LLMMixin:
                 self.ai_client,
                 ai_config["model"],
                 os.getenv("BI_GROQ_ALTERNATE", "openai/gpt-oss-120b"),
-                os.getenv("BI_LOCAL_MODEL", "qwen2.5:3b"),
             )
 
         # 1. ChromaDB for RAG (local, private, fast)
@@ -263,7 +264,8 @@ class LLMMixin:
     def submit_prompt(self, prompt, **kwargs):
         router = getattr(self, "_bi_failover", None)
         if router is not None and not kwargs.get("model") and not kwargs.get("engine"):
-            return router.generate(prompt, self.temperature)
+            max_tokens = int(os.getenv("BI_GENERATION_MAX_TOKENS", "768"))
+            return router.generate(prompt, self.temperature, max_tokens=max_tokens)
         return super().submit_prompt(prompt, **kwargs)
 
     def get_ai_client(self):

@@ -14,6 +14,7 @@ from business_analyzer.ai.charts import (
     build_smart_figure,
     clear_chart_query_context,
     fig_to_browser_json,
+    set_chart_query_context,
 )
 from business_analyzer.ai.formatting import (
     coerce_chart_dataframe,
@@ -540,8 +541,10 @@ class TestSmartCharts:
 
         monkeypatch.setattr(AIVanna, "generate_plotly_code", _fake_super_generate)
 
-        enhanced_vanna._last_result_df = CLIENT_PROFIT_DF.copy()
-        enhanced_vanna._last_question = "Clientes más rentables por ganancia"
+        set_chart_query_context(
+            raw_df=CLIENT_PROFIT_DF.copy(),
+            question="Clientes más rentables por ganancia",
+        )
 
         code = enhanced_vanna.generate_plotly_code(
             question="Clientes más rentables por ganancia"
@@ -553,7 +556,7 @@ class TestSmartCharts:
         assert super_called["value"] is False
 
     def test_enhanced_ai_vanna_get_plotly_figure_uses_passed_df(self, enhanced_vanna):
-        enhanced_vanna._last_question = "Clientes más rentables por ganancia"
+        set_chart_query_context(question="Clientes más rentables por ganancia")
 
         fig = enhanced_vanna.get_plotly_figure("", CLIENT_PROFIT_DF, dark_mode=False)
 
@@ -570,8 +573,7 @@ class TestSmartCharts:
                 "Ventas_Totales": [3_182_633.104, 138_499_128.2752, 168_369_055.6898],
             }
         )
-        enhanced_vanna._last_question = "ventas de pintuco mes a mes"
-        enhanced_vanna._last_result_df = None
+        set_chart_query_context(question="ventas de pintuco mes a mes")
         cached_display = format_dataframe(raw)
 
         fig = enhanced_vanna.get_plotly_figure("", cached_display, dark_mode=False)

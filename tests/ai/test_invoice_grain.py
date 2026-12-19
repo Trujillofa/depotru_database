@@ -10,9 +10,15 @@ from business_analyzer.ai.bi_api import prepare_ask_sql
 from business_analyzer.ai.training import get_phase1_training_examples
 
 
+def _bare_vanna() -> AIVanna:
+    vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
+    return vn
+
+
 @pytest.mark.parametrize("prepared", [False, True])
 def test_invoice_count_and_ticket_are_per_type_and_number(prepared):
-    vn = object.__new__(AIVanna)
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = (
         "SELECT COUNT(*) AS Numero_Documentos, AVG(TotalMasIva) FROM banco_datos "
@@ -83,7 +89,7 @@ def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
 )
 def test_named_store_routes_to_fed_unless_j3_explicit(branch):
     question = f"Ventas por mes de {branch} en 2026"
-    vn = object.__new__(AIVanna)
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = "SELECT VentaID FROM InvVentas"
     sql = vn.generate_sql(question)
