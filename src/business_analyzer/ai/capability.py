@@ -57,7 +57,10 @@ def definitional_answer(question: str) -> str | None:
     if ("codigo" in text or "código" in text) and "exclu" in text:
         spec = metric_by_id("exclusiones_documentales")
         return f"Se excluyen siempre estos códigos: {spec.formula}."
-    if "ticket" in text and ("linea" in text or "línea" in text or "documento" in text):
+    if "ticket" in text and re.search(
+        r"\bpor\s+(?:la\s+|las?\s+|el\s+|los?\s+)?(?:linea|lineas|documento|documentos)\b",
+        text,
+    ):
         spec = metric_by_id("conteo_documentos")
         return f"El ticket promedio se calcula por documento. {spec.notes}"
     return None

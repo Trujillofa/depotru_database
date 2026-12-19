@@ -850,6 +850,9 @@ def _where(
 
 def deterministic_sql(question: str) -> str | None:
     """Return proven SQL for core or extended deterministic intents."""
+    semantics = _parse_aggregate_semantics(_fold(question))
+    if semantics is not None and semantics.conflict:
+        return None
     sql = _core_deterministic_sql(question)
     if sql is not None:
         return sql
@@ -1086,19 +1089,22 @@ _QUANTITY_PHRASE_RE = re.compile(
 
 @dataclass(frozen=True)
 class AggregateSemantics:
-    """Independent annotation of aggregation, metric, and tax qualifiers."""
+    """Independent annotation of aggregation, metric, tax, denominator, grouping."""
 
     aggregation: str
     metrics: tuple[str, ...]
     tax: str
     conflict: bool
+    operations: tuple[str, ...] = ()
+    denominator: str | None = None
+    grouping: str | None = None
 
 
 def _count_entity(text: str) -> str | None:
     if _COUNT_INVOICES_RE.search(text):
         return "invoices"
     if _COUNT_DOCS_RE.search(text):
-        return "invoices" if "factur" in text else "documents"
+        return "documents"
     if _COUNT_SALES_RE.search(text):
         return "sales"
     return None
@@ -1119,10 +1125,24 @@ def _semantic_tax(text: str) -> tuple[str, bool]:
 
 
 def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
-    """Parse aggregation, metric, and tax independently before SQL generation."""
+    """Parse aggregation, metric, tax, denominator, grouping independently."""
     if not text:
         return None
     count_entity = _count_entity(text)
+    count_entity_conflict = False
+    if count_entity is not None:
+        parts = re.split(r"\b(?:y|e)\b", text, maxsplit=1)
+        if len(parts) == 2:
+            extra_entities: set[str] = set()
+            tail = parts[1]
+            if re.search(r"\bventas?\b", tail):
+                extra_entities.add("sales")
+            if re.search(r"\bfacturas?\b", tail):
+                extra_entities.add("invoices")
+            if re.search(r"\bdocumentos?\b", tail):
+                extra_entities.add("documents")
+            if extra_entities - {count_entity}:
+                count_entity_conflict = True
     tax, bare_iva = _semantic_tax(text)
 
     sales_text = re.sub(r"\bcostos?\s+de\s+ventas?\b", " ", text)
@@ -1152,36 +1172,49 @@ def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
     has_cost = bool(re.search(r"\bcostos?\b", text))
     has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", text))
     has_margin = bool(re.search(r"\bmargen(?:es)?\b", text))
+    sales_is_tax_context = bool(
+        re.search(
+            r"\biva\b.*\b(?:de|del|en|sobre|por)\s+(?:las?\s+|los\s+)?ventas?\b",
+            text,
+        )
+    )
 
     metrics: list[str] = []
+
+    def add_metric(name: str) -> None:
+        if name not in metrics:
+            metrics.append(name)
+
     if bare_iva:
-        metrics.append("tax")
+        add_metric("tax")
+        if has_sales and not sales_is_tax_context:
+            add_metric("sales")
         if has_cost:
-            metrics.append("cost")
+            add_metric("cost")
         if has_profit:
-            metrics.append("profit")
+            add_metric("profit")
         if has_margin:
-            metrics.append("margin")
+            add_metric("margin")
         if quantity:
-            metrics.append("quantity")
+            add_metric("quantity")
         if count_entity is not None:
-            metrics.append("sales" if count_entity != "documents" else "documents")
+            add_metric("sales" if count_entity != "documents" else "documents")
     else:
         if has_sales or count_entity in {"sales", "invoices"}:
-            metrics.append("sales")
+            add_metric("sales")
         if has_cost:
-            metrics.append("cost")
+            add_metric("cost")
         if has_profit:
-            metrics.append("profit")
+            add_metric("profit")
         if has_margin:
-            metrics.append("margin")
+            add_metric("margin")
         if quantity:
-            metrics.append("quantity")
+            add_metric("quantity")
         if count_entity == "documents":
-            metrics.append("documents")
+            add_metric("documents")
 
     if not metrics and "ticket" in text:
-        metrics.append("sales")
+        add_metric("sales")
     if not metrics:
         return None
 
@@ -1191,24 +1224,33 @@ def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
     minmax = bool(
         re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", text)
     )
+    operations: list[str] = []
     if count_entity is not None:
-        aggregation = "count"
-    elif minmax:
-        aggregation = "minmax"
-    elif daily_avg:
-        aggregation = "daily_average"
-    elif ticket:
-        aggregation = "ticket"
-    elif has_avg:
-        aggregation = "average"
-    elif metrics == ["margin"]:
-        aggregation = "margin_ratio"
-    else:
-        aggregation = "sum"
+        operations.append("count")
+    if daily_avg:
+        operations.append("daily_average")
+    if ticket:
+        operations.append("ticket")
+    if has_avg and not daily_avg and not ticket:
+        operations.append("average")
+    if minmax:
+        operations.append("minmax")
+    if not operations:
+        operations.append("margin_ratio" if metrics == ["margin"] else "sum")
 
-    conflict = tax == "conflict" or len(metrics) != 1
-    if len(metrics) == 1:
+    if len(operations) == 1:
+        aggregation = operations[0]
+    else:
+        aggregation = "compound"
+    conflict = (
+        tax == "conflict"
+        or len(metrics) != 1
+        or len(operations) != 1
+        or count_entity_conflict
+    )
+    if len(metrics) == 1 and len(operations) == 1:
         metric = metrics[0]
+        aggregation = operations[0]
         if bare_iva and tax in {"sin_iva", "con_iva"}:
             conflict = True
         if metric in {"cost", "quantity", "tax"} and tax in {"sin_iva", "con_iva"}:
@@ -1223,11 +1265,30 @@ def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
             conflict = True
         if aggregation == "count" and metric not in {"sales", "documents"}:
             conflict = True
+
+    denominator = None
+    if len(operations) == 1:
+        denominator = {
+            "ticket": "document",
+            "daily_average": "day",
+            "average": "unspecified",
+            "margin_ratio": "sales",
+        }.get(operations[0])
+    grouping = None
+    if re.search(r"\b(?:cada\s+mes|mensual(?:es)?|por\s+mes)\b", text):
+        grouping = "month"
+    elif "cada sucursal" in text:
+        grouping = "branch"
+    elif "cada categoria" in text:
+        grouping = "category"
     return AggregateSemantics(
         aggregation=aggregation,
         metrics=tuple(metrics),
         tax=tax,
         conflict=conflict,
+        operations=tuple(operations),
+        denominator=denominator,
+        grouping=grouping,
     )
 
 
