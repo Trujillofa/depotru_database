@@ -407,13 +407,15 @@ def independent_questions() -> list[dict[str, Any]]:
     index = 0
 
     # 120 scalar period totals, rotating branches and months across 2024.
+    # Sika Center has no 2024 rows; use only the branches represented in 2024.
+    branches_2024 = _BRANCHES[:3]
     for metric_index, (metric, template, comparison, metric_id) in enumerate(
         _SCALAR_METRICS
     ):
         for month_index in range(10):
             month_name, month_number = _MONTHS[month_index]
-            branch_phrase, branch_code = _BRANCHES[
-                (metric_index + month_index) % len(_BRANCHES)
+            branch_phrase, branch_code = branches_2024[
+                (metric_index + month_index) % len(branches_2024)
             ]
             index += 1
             question = template.format(
