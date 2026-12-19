@@ -7,6 +7,7 @@ instead of substituting a company-wide sales total.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -133,6 +134,7 @@ _ALLOWED = {
     "top",
     "total",
     "tres",
+    "totales",
     "unico",
     "unicos",
     "un",
@@ -855,6 +857,11 @@ _EXT_ALLOWED = (
         "vendida",
         "vendido",
         "costos",
+        "diaria",
+        "diario",
+        "media",
+        "mensual",
+        "mensuales",
         "vendedor",
         "vendedores",
     }
@@ -1148,6 +1155,11 @@ def _ext_structured(
     branch_list: list[str] | None,
     filters: list[str],
 ) -> str | None:
+    if re.search(
+        r"\b(?:promedio|media|ticket|minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b",
+        raw,
+    ):
+        return None
     if not _ext_leftover_ok(work, set()):
         return None
     if "sucursales" in raw and "lineas" in raw:
@@ -1262,6 +1274,11 @@ def _ext_structured(
 
 
 def _ext_anonymous_sql(raw: str) -> str | None:
+    if re.search(
+        r"\b(?:promedio|media|ticket|minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b",
+        raw,
+    ):
+        return None
     parsed = _ext_parse_periods(raw)
     if not parsed or not _ext_ranges_closed(parsed[1]):
         return None
@@ -1296,22 +1313,81 @@ def _ext_anonymous_sql(raw: str) -> str | None:
     )
 
 
-def _ext_monthly_sql(raw: str) -> str | None:
+def _ext_monthly_period(raw: str) -> tuple[str, str, str] | None:
+    """Parse an explicit or default closed monthly range without guessing dates."""
+    today = _business_today()
     match = re.search(
         rf"\bcada\s+mes\s+de\s+(20\d{{2}})\s+hasta\s+({_EXT_MONTH_RE})\b",
         raw,
     )
-    if not match or raw.count("cada") != 1:
+    if match and raw.count("cada") == 1:
+        year = int(match.group(1))
+        month = _MONTHS[match.group(2)]
+        end = _window(year, month)[1]
+        if end > f"{today.year:04d}-{today.month:02d}-01":
+            return None
+        start = f"{year:04d}-01-01"
+        return _remove_span(raw, match.start(), match.end()), start, end
+
+    full_year = re.search(
+        rf"\bcada\s+mes\s+(?:de|del\s+ano)\s+(20\d{{2}})\b",
+        raw,
+    )
+    if full_year and raw.count("cada") == 1:
+        year = int(full_year.group(1))
+        if year > today.year:
+            return None
+        start = f"{year:04d}-01-01"
+        if year < today.year:
+            end = f"{year + 1:04d}-01-01"
+        else:
+            end = f"{today.year:04d}-{today.month:02d}-01"
+        if end <= start:
+            return None
+        return _remove_span(raw, full_year.start(), full_year.end()), start, end
+
+    monthly = re.search(r"\b(?:cada\s+mes|mensual(?:es)?)\b", raw)
+    if not monthly:
         return None
-    year = int(match.group(1))
-    month = _MONTHS[match.group(2)]
-    end = _window(year, month)[1]
-    today = _business_today()
-    if end > f"{today.year:04d}-{today.month:02d}-01":
+    explicit_year = re.search(r"\b(20\d{2})\b", raw)
+    explicit_month = re.search(rf"\b({_EXT_MONTH_RE})\b", raw)
+    if explicit_year:
+        if explicit_month is not None:
+            return None
+        year = int(explicit_year.group(1))
+        if year > today.year:
+            return None
+        start = f"{year:04d}-01-01"
+        if year < today.year:
+            end = f"{year + 1:04d}-01-01"
+        else:
+            end = f"{today.year:04d}-{today.month:02d}-01"
+        work = _remove_span(raw, explicit_year.start(), explicit_year.end())
+        work = re.sub(r"\b(?:cada\s+mes|mensual(?:es)?)\b", " ", work)
+        return " ".join(work.split()), start, end
+    if explicit_month is not None:
         return None
-    start = f"{year:04d}-01-01"
-    work = _remove_span(raw, match.start(), match.end())
+    start = f"{today.year:04d}-01-01"
+    end = f"{today.year:04d}-{today.month:02d}-01"
+    if end <= start:
+        return None
+    work = re.sub(r"\b(?:cada\s+mes|mensual(?:es)?)\b", " ", raw)
+    return " ".join(work.split()), start, end
+
+
+def _ext_monthly_sql(raw: str) -> str | None:
+    period = _ext_monthly_period(raw)
+    if period is None:
+        return None
+    work, start, end = period
     if _ext_parse_periods(work) is not None:
+        return None
+    if re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", raw):
+        return None
+    has_avg = bool(re.search(r"\b(?:promedio|media)\b", raw))
+    avg_daily = _ext_has_daily_average(raw)
+    ticket = "ticket" in raw and bool(re.search(r"\b(?:promedio|medio)\b", raw))
+    if has_avg and not avg_daily and not ticket:
         return None
     branch, branch_list, work = _ext_branch(work)
     if (
@@ -1323,10 +1399,52 @@ def _ext_monthly_sql(raw: str) -> str | None:
     category_filter, work = _ext_category_filter(work)
     if not _ext_leftover_ok(work, set()):
         return None
+
+    explicit_sin = "sin iva" in raw
+    explicit_con = "con iva" in raw
     kind = _ext_financial_kind(raw)
-    column = _EXT_AGG_COLUMNS.get(kind) if kind else None
-    if column is None:
+    mode = "sum"
+    column: str | None = None
+    if ticket:
+        if kind not in {None, "sales_sin", "sales_con"}:
+            return None
+        if explicit_sin and explicit_con:
+            return None
+        column = "TotalMasIva" if explicit_con or kind == "sales_con" else "TotalSinIva"
+        mode = "ticket"
+    elif avg_daily:
+        if kind == "margin":
+            return None
+        if kind is None:
+            if explicit_sin or explicit_con or not _EXT_SALES_RE.search(raw):
+                return None
+            column = "TotalSinIva"
+        elif kind in {"sales_sin", "sales_con"}:
+            column = "TotalMasIva" if kind == "sales_con" else "TotalSinIva"
+        elif kind in _EXT_AGG_COLUMNS:
+            column = _EXT_AGG_COLUMNS[kind]
+        else:
+            return None
+        mode = "daily_avg"
+    elif kind == "margin":
+        mode = "margin"
+    elif kind in _EXT_AGG_COLUMNS:
+        column = _EXT_AGG_COLUMNS[kind]
+    elif (
+        kind is None
+        and not explicit_sin
+        and not explicit_con
+        and _EXT_SALES_RE.search(raw)
+        and not any(
+            word in raw
+            for word in ("costo", "costos", "margen", "utilidad", "ganancia", "iva")
+        )
+    ):
+        # Canonical sales basis when a monthly question does not name an IVA side.
+        column = "TotalSinIva"
+    else:
         return None
+
     filters = ([category_filter] if category_filter else []) + _ext_qty_filters(raw)
     if branch_list:
         filters.append(_ext_in_clause(branch_list))
@@ -1336,15 +1454,51 @@ def _ext_monthly_sql(raw: str) -> str | None:
         branch,
         branch_negative=False,
         exclude_returns=False,
+        invoice_only=(mode == "ticket"),
     )
-    return (
-        "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
-        f"CAST(SUM({column}) AS decimal(18, 2)) AS valor "
-        f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha)"
-    )
+    if mode == "sum":
+        assert column is not None
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            f"CAST(COALESCE(SUM({column}), 0) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
+            "ORDER BY MONTH(Fecha)"
+        )
+    if mode == "margin":
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            "CAST(SUM(TotalSinIva - ValorCosto) / NULLIF(SUM(TotalSinIva), 0) "
+            "AS decimal(18, 6)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
+            "ORDER BY MONTH(Fecha)"
+        )
+    if mode == "ticket":
+        assert column is not None
+        return (
+            "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
+            f"CAST(SUM({column}) / NULLIF({_DOCS}, 0) AS decimal(18, 2)) AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY MONTH(Fecha) "
+            "ORDER BY MONTH(Fecha)"
+        )
+    if mode == "daily_avg":
+        assert column is not None
+        return (
+            "SELECT CAST(dias.mes AS varchar(2)) AS clave, "
+            "CAST(AVG(dias.total_dia) AS decimal(18, 2)) AS valor FROM ("
+            "SELECT MONTH(Fecha) AS mes, Fecha AS dia, "
+            f"SUM({column}) AS total_dia FROM banco_datos WHERE {where} "
+            "GROUP BY MONTH(Fecha), Fecha"
+            ") AS dias GROUP BY dias.mes ORDER BY dias.mes"
+        )
+    return None
 
 
 def _ext_branch_comparison_sql(raw: str) -> str | None:
+    if re.search(
+        r"\b(?:promedio|media|ticket|minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b",
+        raw,
+    ):
+        return None
     parsed = _ext_parse_periods(raw)
     if not parsed or len(parsed[1]) != 1 or not _ext_ranges_closed(parsed[1]):
         return None
@@ -1416,7 +1570,7 @@ def _extended_deterministic_sql(question: str) -> str | None:
         return None
     if re.search(r"\bcada\b", raw) and not (
         any(phrase in raw for phrase in ("cada sucursal", "cada categoria"))
-        or ("cada mes" in raw and "hasta" in raw)
+        or "cada mes" in raw
     ):
         return None
     if re.search(r"\bfacturas?\b", raw):
@@ -1440,7 +1594,7 @@ def _extended_deterministic_sql(question: str) -> str | None:
         return None
     if "conjunto anonimizado de clientes" in raw:
         return _ext_anonymous_sql(raw)
-    if "cada mes" in raw and "hasta" in raw:
+    if re.search(r"\b(?:cada\s+mes|mensual(?:es)?)\b", raw):
         return _ext_monthly_sql(raw)
     branch_codes = {code for _start, _phrase, code in _ext_find_branches(raw)}
     if (
@@ -1448,6 +1602,11 @@ def _extended_deterministic_sql(question: str) -> str | None:
         and len(branch_codes) >= 2
     ):
         return _ext_branch_comparison_sql(raw)
+    if re.search(
+        r"\b(?:promedio|media|ticket|minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b",
+        raw,
+    ):
+        return None
     parsed = _ext_parse_periods(raw)
     if parsed is None:
         return None
@@ -1576,3 +1735,187 @@ def _extended_deterministic_sql(question: str) -> str | None:
         extra.append(_ext_in_clause(branch_list))
     where = _where(ranges, extra, branch, branch_negative=False, exclude_returns=False)
     return f"SELECT {expr} AS valor FROM banco_datos WHERE {where}"
+
+
+@dataclass(frozen=True)
+class DeterministicRoute:
+    """One of supported SQL, explicit refusal, or unrecognized for model flow."""
+
+    kind: str
+    sql: str | None = None
+    failure_kind: str | None = None
+    message: str | None = None
+
+
+class DeterministicRefusal(Exception):
+    """Typed refusal raised before cache lookup or model invocation."""
+
+    def __init__(self, failure_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+        self.message = message
+
+
+_FINANCIAL_HINT_RE = re.compile(
+    r"\b(?:venta|ventas|vende|vendio|vendimos|vendieron|factur\w*|"
+    r"costo|costos|margen|utilidad|ganancia|iva|ticket|valor|valores|"
+    r"cantidad|cantidades|descuento|impuesto|neto|netos|bruto|brutos)\b"
+)
+_COMPARISON_RE = re.compile(r"\b(?:compara|comparar|comparacion|contra|versus|vs)\b")
+
+
+def _ext_has_daily_average(raw: str) -> bool:
+    return bool(
+        re.search(r"\b(?:promedio|media)\b", raw) and re.search(r"\bdiari[oa]s?\b", raw)
+    )
+
+
+def _ext_has_unqualified_average(raw: str) -> bool:
+    has_avg = bool(re.search(r"\b(?:promedio|media)\b", raw))
+    if not has_avg:
+        return False
+    if "ticket" in raw and re.search(r"\b(?:promedio|medio)\b", raw):
+        return False
+    if _ext_has_daily_average(raw):
+        return False
+    return True
+
+
+def _ext_conflicting_financial(raw: str) -> bool:
+    if "sin iva" in raw and "con iva" in raw:
+        return True
+    has_cost = bool(re.search(r"\bcostos?\b", raw))
+    has_sales = bool(_EXT_SALES_RE.search(raw))
+    has_margin = bool(re.search(r"\bmargen(?:es)?\b", raw))
+    has_profit = bool(re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", raw))
+    if has_cost and has_sales:
+        return True
+    if (has_margin or has_profit) and (has_cost or has_sales or "iva" in raw):
+        return True
+    if (
+        has_sales
+        and re.search(r"\biva\b", raw)
+        and not ("sin iva" in raw or "con iva" in raw or "impuesto" in raw)
+    ):
+        return True
+    return False
+
+
+def deterministic_refusal(question: str) -> tuple[str, str] | None:
+    """Return (failure_kind, Spanish message) for explicit unsupported shapes."""
+    raw = _fold(question)
+    if not raw or deterministic_sql(question) is not None:
+        return None
+    explicit_period = _ext_parse_periods(raw) is not None or _periods(raw) is not None
+    monthly = bool(re.search(r"\b(?:cada\s+mes|mensual(?:es)?)\b", raw))
+    has_financial = bool(_FINANCIAL_HINT_RE.search(raw)) or _ext_financial_kind(raw)
+    has_avg = _ext_has_unqualified_average(raw)
+    has_minmax = bool(
+        re.search(r"\b(?:minim[oa]s?|maxim[oa]s?|mediana|percentil\w*)\b", raw)
+    )
+    codes = {code for _start, _phrase, code in _ext_find_branches(raw)}
+    comparison = bool(_COMPARISON_RE.search(raw))
+
+    if monthly:
+        if has_avg:
+            return (
+                "ambiguous",
+                "La pregunta pide un promedio mensual sin indicar el denominador. "
+                "Indique si es por día, por documento o por línea.",
+            )
+        if has_minmax:
+            return (
+                "ambiguous",
+                "Indique si desea el mínimo o máximo por día, por documento o por línea.",
+            )
+        if len(codes) > 2 and comparison:
+            return (
+                "unsupported",
+                "Solo se puede comparar hasta dos sucursales a la vez.",
+            )
+        if _ext_conflicting_financial(raw):
+            return (
+                "unsupported",
+                "La combinación de métricas o tratamiento de IVA no está "
+                "soportada para la consulta mensual.",
+            )
+        if has_financial or "ticket" in raw:
+            return (
+                "ambiguous",
+                "Indique un periodo mensual cerrado y un único cálculo soportado.",
+            )
+        return None
+
+    if has_avg and has_financial:
+        return (
+            "ambiguous",
+            "La pregunta pide un promedio sin indicar el denominador. "
+            "Indique si es por día, por documento o por línea.",
+        )
+    if has_minmax and has_financial:
+        return (
+            "ambiguous",
+            "Indique si desea el mínimo o máximo por día, por documento o por línea.",
+        )
+    if len(codes) >= 3 and comparison:
+        return (
+            "unsupported",
+            "Solo se puede comparar dos sucursales a la vez.",
+        )
+    if has_financial and explicit_period:
+        if _ext_conflicting_financial(raw):
+            return (
+                "unsupported",
+                "La combinación de métricas o tratamiento de IVA no está soportada.",
+            )
+        if re.search(
+            r"\bsin\s+(?:la\s+|el\s+)?(?:sucursal|sede|marca|proveedor|"
+            r"articulo|producto|bodega|almacen|calle|sika|fed|fef|fet)\b",
+            raw,
+        ):
+            return (
+                "unsupported",
+                "Los filtros de exclusión solicitados no están soportados en "
+                "una consulta determinística.",
+            )
+        if re.search(r"\b(?:cada|individual|individuales)\b", raw):
+            return (
+                "unsupported",
+                "Esa agrupación o granularidad no está soportada con los filtros disponibles.",
+            )
+        if re.search(r"\b(?:negativ[oa]s?|positiv[oa]s?)\b", raw):
+            return (
+                "unsupported",
+                "Ese filtro de signo no está soportado para la métrica solicitada.",
+            )
+        if re.search(r"\bfacturas?\b", raw) and not re.search(
+            r"\b(?:cuantas?|numero|documentos?)\b", raw
+        ):
+            return (
+                "unsupported",
+                "Esa granularidad por factura no está soportada.",
+            )
+        if re.search(r"\bsolo\s+(?:de\s+)?(?:facturas|las\s+facturas)\b", raw):
+            return (
+                "unsupported",
+                "Esa restricción de facturas no está soportada.",
+            )
+        if re.search(r"\bo\b", raw) or re.search(r"\by\b", raw):
+            return (
+                "unsupported",
+                "La pregunta mezcla filtros o métricas que no se pueden combinar "
+                "de forma determinística.",
+            )
+    return None
+
+
+def route_deterministic(question: str) -> DeterministicRoute:
+    """Classify before cache lookup/model: sql, refusal, or unrecognized."""
+    sql = deterministic_sql(question)
+    if sql is not None:
+        return DeterministicRoute("sql", sql=sql)
+    refusal = deterministic_refusal(question)
+    if refusal is not None:
+        kind, message = refusal
+        return DeterministicRoute("refusal", failure_kind=kind, message=message)
+    return DeterministicRoute("unrecognized")

@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from depotru_kernel.auth import Audience, ToolScope, audience_may_use
 from depotru_tools.latency import get_latency_recorder, make_deadline, snapshot_latency
@@ -285,11 +285,23 @@ async def affinity_contract(audience: Audience = Depends(require_scoped_api_key)
 
 class BiAskBody(BaseModel):
     question: str
-    row_limit: int = Field(
-        default=100,
-        ge=1,
-        le=max(1, int(os.getenv("BI_ASK_MAX_ROW_LIMIT", "500"))),
-    )
+    row_limit: int = Field(default=100, ge=1)
+
+    @field_validator("row_limit")
+    @classmethod
+    def _validate_row_limit(cls, value: int) -> int:
+        from business_analyzer.core.row_limits import (
+            RowLimitConfigurationError,
+            bff_max_row_limit,
+        )
+
+        try:
+            maximum = bff_max_row_limit()
+        except RowLimitConfigurationError as exc:
+            raise ValueError(str(exc)) from exc
+        if value > maximum:
+            raise ValueError(f"row_limit no puede superar {maximum} filas.")
+        return value
 
 
 class BiManagerBody(BaseModel):

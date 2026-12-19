@@ -11,6 +11,7 @@ import os
 import time
 
 from .circuit_breaker import CircuitBreakerError, with_circuit_breaker
+from .deterministic_sql import DeterministicRefusal, deterministic_refusal
 
 # Late-bound by business_analyzer.ai.vanna after AIVanna is composed.
 AIVanna = None
@@ -69,6 +70,9 @@ class SqlRuntimeMixin:
                 if routed is not None:
                     self._set_manager_report_result(routed)
                     return None
+                refusal = deterministic_refusal(question)
+                if refusal is not None:
+                    raise DeterministicRefusal(*refusal)
                 if self._is_brand_by_warehouse_question(question):
                     template = self._brand_sales_by_warehouse_sql_template(question)
                     if template:
@@ -521,6 +525,8 @@ class SqlRuntimeMixin:
                 self._query_cache.set(question, post_candidate)
                 return post_candidate
             return generated
+        except DeterministicRefusal:
+            raise
         except CircuitBreakerError as e:
             print(f"🛑 AI Provider {self.provider.upper()} is currently offline: {e}")
             return None

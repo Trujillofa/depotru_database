@@ -87,6 +87,18 @@ def preflight_question(question: str) -> dict[str, Any] | None:
             "failure_kind": refused,
             "sql": None,
         }
+    from business_analyzer.ai.deterministic_sql import deterministic_refusal
+
+    explicit = deterministic_refusal(question)
+    if explicit is not None:
+        kind, message = explicit
+        return {
+            "type": "error",
+            "ok": False,
+            "error": message,
+            "failure_kind": kind,
+            "sql": None,
+        }
     return None
 
 

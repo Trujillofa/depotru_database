@@ -12,6 +12,12 @@ from typing import Any, Optional, Protocol
 logger = logging.getLogger(__name__)
 
 _CACHE_PREFIX = "depotru:query:"
+QUERY_CACHE_VERSION = "r25"
+
+
+def _cache_namespace(namespace: Optional[str]) -> str:
+    raw = namespace if namespace is not None else QUERY_CACHE_VERSION
+    return (raw or "").strip().lower()
 
 
 class QueryCache(Protocol):
@@ -25,12 +31,14 @@ class QueryCache(Protocol):
 class MemoryQueryCache:
     """Thread-local-friendly in-process TTL cache."""
 
-    def __init__(self, ttl: int = 300) -> None:
+    def __init__(self, ttl: int = 300, namespace: Optional[str] = "") -> None:
         self.ttl = ttl
+        self.namespace = _cache_namespace(namespace)
         self._cache: dict[str, dict[str, Any]] = {}
 
     def _normalize(self, key: str) -> str:
-        return (key or "").lower().strip()
+        base = (key or "").lower().strip()
+        return f"{self.namespace}:{base}" if self.namespace else base
 
     def get(self, key: str) -> Optional[Any]:
         k = self._normalize(key)
@@ -49,8 +57,11 @@ class MemoryQueryCache:
 class RedisQueryCache:
     """Distributed TTL cache backed by Redis."""
 
-    def __init__(self, ttl: int = 300, url: Optional[str] = None) -> None:
+    def __init__(
+        self, ttl: int = 300, url: Optional[str] = None, namespace: Optional[str] = ""
+    ) -> None:
         self.ttl = ttl
+        self.namespace = _cache_namespace(namespace)
         try:
             import redis
         except ImportError as exc:
@@ -65,7 +76,8 @@ class RedisQueryCache:
         logger.info("Redis query cache connected")
 
     def _normalize(self, key: str) -> str:
-        return _CACHE_PREFIX + (key or "").lower().strip()
+        base = _CACHE_PREFIX + (key or "").lower().strip()
+        return f"{base}:{self.namespace}" if self.namespace else base
 
     def get(self, key: str) -> Optional[Any]:
         raw = self._client.get(self._normalize(key))
@@ -89,12 +101,13 @@ def create_query_cache(ttl: Optional[int] = None) -> QueryCache:
     """Build cache from CACHE_BACKEND env (memory | redis)."""
     cache_ttl = ttl if ttl is not None else int(os.getenv("CACHE_TTL_SECONDS", "300"))
     backend = os.getenv("CACHE_BACKEND", "memory").lower().strip()
+    namespace = os.getenv("BI_QUERY_CACHE_VERSION", QUERY_CACHE_VERSION)
 
     if backend == "redis":
         try:
-            return RedisQueryCache(ttl=cache_ttl)
+            return RedisQueryCache(ttl=cache_ttl, namespace=namespace)
         except Exception as exc:
             logger.warning("Redis cache unavailable (%s); using memory", exc)
-            return MemoryQueryCache(ttl=cache_ttl)
+            return MemoryQueryCache(ttl=cache_ttl, namespace=namespace)
 
-    return MemoryQueryCache(ttl=cache_ttl)
+    return MemoryQueryCache(ttl=cache_ttl, namespace=namespace)

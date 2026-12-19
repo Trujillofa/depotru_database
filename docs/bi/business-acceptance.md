@@ -51,7 +51,27 @@ python -m business_analyzer.bi_acceptance.cli resume --confirm-live --surface en
 python -m business_analyzer.bi_acceptance.cli compare ~/.cache/depotru-bi-acceptance/engine-latest.json
 ```
 
-Surfaces are independent. `engine` calls `ask_nl`. `vanna_http` calls standalone Vanna `/api/v0/generate_sql` and `run_sql`. `bff_http` calls `POST /v1/bi/ask`. `inbox_http` calls the authenticated Inbox `/api/bi/ask`. `full --surface all` prints every requested surface. A missing URL or cookie is `unexecuted`, not a pass and not evidence for another surface. Reference reads use `execute_readonly_query`.
+ Surfaces are independent. `engine` calls `ask_nl`. `vanna_http` calls standalone Vanna `/api/v0/generate_sql` and `run_sql`. `bff_http` calls `POST /v1/bi/ask`. `inbox_http` calls the authenticated Inbox `/api/bi/ask`. `full --surface all` prints every requested surface. A missing URL or cookie is `unexecuted`, not a pass and not evidence for another surface. Reference reads use `execute_readonly_query`.
+
+## Row limits and staging configuration
+
+Production defaults stay small for the interactive desk:
+
+| Component | Env var | Production default | Isolated staging |
+|---|---|---:|---:|
+| BFF `/v1/bi/ask` | `BI_ASK_MAX_ROW_LIMIT` | 500 | 5,000 |
+| Vanna `/api/v0/run_sql` | `MAX_DISPLAY_ROWS` | 100 | 5,000 |
+| Acceptance adapters | `BI_ACCEPTANCE_ROW_LIMIT` | 5,000 (only used by acceptance) | 5,000 |
+
+Before sending any live question, the acceptance CLI validates that the selected
+HTTP surfaces allow at least the acceptance row limit. Invalid, non-positive,
+or excessive values (over 50,000) are rejected. BFF requests above its maximum
+return a validation error; Vanna reports `row_limit`, `returned_row_count`,
+`total_row_count`, and `truncated`, and the acceptance adapters fail a
+truncated response instead of comparing a prefix. The anonymized customer-set
+question requires 5,000-row staging limits to return all rows. Production keeps
+the smaller limits; large production result sets should use pagination or
+controlled exports, not raised globals.
 
 Resume reuses a result only when the newest attempt for that surface, question, dataset fingerprint, code revision, reference version, and reporting cutoff succeeded. A newer failure in the same context is retried. Older attempts stay in the history and are not reused. A different context does not overwrite another context's history. Writes take an exclusive lock and replace the file atomically. An empty selection is not a success.
 

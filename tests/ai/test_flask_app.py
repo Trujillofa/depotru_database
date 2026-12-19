@@ -87,6 +87,23 @@ class TestSmartVannaFlaskApp:
         rows = json.loads(payload["df"])
         assert len(rows) == 15
 
+    def test_run_sql_reports_truncation_metadata(
+        self, many_row_flask_client, monkeypatch
+    ):
+        monkeypatch.setenv("MAX_DISPLAY_ROWS", "5")
+        client, app = many_row_flask_client
+        cache_id = app.cache.generate_id(question="productos euroceramica")
+        app.cache.set(id=cache_id, field="sql", value="SELECT TOP 15 1")
+
+        response = client.get(f"/api/v0/run_sql?id={cache_id}")
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["row_limit"] == 5
+        assert payload["returned_row_count"] == 5
+        assert payload["total_row_count"] == 15
+        assert payload["truncated"] is True
+        assert len(json.loads(payload["df_raw"])) == 5
+
     def test_run_sql_caches_df_raw(self, flask_client):
         client, app = flask_client
         cache_id = app.cache.generate_id(question="ventas cemex")

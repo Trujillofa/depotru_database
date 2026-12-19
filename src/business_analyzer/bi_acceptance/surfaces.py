@@ -10,9 +10,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from business_analyzer.ai.bi_deadline import remaining_seconds
+from business_analyzer.core.row_limits import acceptance_row_limit
 
 SURFACES = ("engine", "vanna_http", "bff_http", "inbox_http")
 AskFn = Callable[[str], dict[str, Any]]
@@ -136,10 +137,20 @@ def _json_request(
 
 
 def _acceptance_row_limit() -> int:
-    try:
-        return max(1, int(os.getenv("BI_ACCEPTANCE_ROW_LIMIT", "5000")))
-    except (TypeError, ValueError):
-        return 5000
+    return cast(int, acceptance_row_limit())
+
+
+def _reject_truncated(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("truncated") is True:
+        return {
+            "ok": False,
+            "failure_kind": "truncated",
+            "error": "La respuesta fue truncada; aumente los límites de filas "
+            "antes de ejecutar la aceptación.",
+            "row_count": payload.get("row_count"),
+            "total_row_count": payload.get("total_row_count"),
+        }
+    return payload
 
 
 def engine_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
@@ -147,7 +158,9 @@ def engine_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         from business_analyzer.ai.bi_api import ask_nl
 
         result = ask_nl(question, row_limit=_acceptance_row_limit())
-        return result if isinstance(result, dict) else unexecuted("engine")
+        if not isinstance(result, dict):
+            return unexecuted("engine")
+        return _reject_truncated(result)
 
     return _limit(_call, timeout_s)
 
@@ -196,6 +209,16 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         if executed.get("type") == "sql_error":
             return {"ok": False, "failure_kind": "invalid_sql", "sql": sql}
+        if executed.get("truncated") is True:
+            return {
+                "ok": False,
+                "failure_kind": "truncated",
+                "error": "La respuesta de Vanna fue truncada por MAX_DISPLAY_ROWS.",
+                "sql": sql,
+                "truncated": True,
+                "row_count": executed.get("returned_row_count"),
+                "total_row_count": executed.get("total_row_count"),
+            }
         frame = executed.get("df_raw") or executed.get("df")
         rows: list[Any] = []
         if isinstance(frame, str):
@@ -230,7 +253,9 @@ def bff_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
             body={"question": question, "row_limit": _acceptance_row_limit()},
         )
         result = payload.get("result") if isinstance(payload, dict) else None
-        return result if isinstance(result, dict) else payload
+        if isinstance(result, dict):
+            return _reject_truncated(result)
+        return payload
 
     return _limit(_call, timeout_s)
 
@@ -254,7 +279,9 @@ def inbox_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
             body={"question": question, "row_limit": _acceptance_row_limit()},
         )
         result = payload.get("result") if isinstance(payload, dict) else None
-        return result if isinstance(result, dict) else payload
+        if isinstance(result, dict):
+            return _reject_truncated(result)
+        return payload
 
     return _limit(_call, timeout_s)
 

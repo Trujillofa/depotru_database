@@ -31,7 +31,6 @@ from business_analyzer.ai.recommended_reports import (
     inject_recommended_reports_ui,
     recommended_reports_payload,
 )
-from business_analyzer.core.config import Config
 
 _MANAGER_REPORT_JS_SNIPPET = (
     'if(n.type==="manager_report"){'
@@ -393,14 +392,20 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                     classify_exception,
                     public_message,
                 )
+                from business_analyzer.ai.deterministic_sql import DeterministicRefusal
 
-                kind = classify_exception(exc)
+                if isinstance(exc, DeterministicRefusal):
+                    kind = exc.failure_kind
+                    error = exc.message
+                else:
+                    kind = classify_exception(exc)
+                    error = public_message(kind)
                 payload = {
                     "type": "error",
                     "id": cache_id,
                     "ok": False,
                     "failure_kind": kind,
-                    "error": public_message(kind),
+                    "error": error,
                 }
                 provider_failure = getattr(exc, "code", None)
                 if isinstance(provider_failure, str):
@@ -959,6 +964,13 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                 cache.set(id=id, field="df_raw", value=df_raw)
                 cache.set(id=id, field="plotly_code", value=None)
 
+                from business_analyzer.core.row_limits import vanna_display_row_limit
+
+                display_limit = vanna_display_row_limit()
+                total_source = (
+                    df_raw if df_raw is not None and not df_raw.empty else df_display
+                )
+                total_rows = len(total_source) if total_source is not None else 0
                 should_chart = chart_enabled and vn.should_generate_chart(
                     df_raw if df_raw is not None and not df_raw.empty else df_display
                 )
@@ -967,16 +979,20 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                     {
                         "type": "df",
                         "id": id,
-                        "df": df_display.head(Config.MAX_DISPLAY_ROWS).to_json(
+                        "df": df_display.head(display_limit).to_json(
                             orient="records", date_format="iso"
                         ),
                         "df_raw": (
-                            df_raw.head(Config.MAX_DISPLAY_ROWS).to_json(
+                            df_raw.head(display_limit).to_json(
                                 orient="records", date_format="iso"
                             )
                             if df_raw is not None and not df_raw.empty
                             else None
                         ),
+                        "row_limit": display_limit,
+                        "total_row_count": total_rows,
+                        "returned_row_count": min(total_rows, display_limit),
+                        "truncated": bool(total_rows > display_limit),
                         "should_generate_chart": should_chart,
                     }
                 )

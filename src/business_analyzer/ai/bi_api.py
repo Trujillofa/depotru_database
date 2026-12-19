@@ -1316,7 +1316,20 @@ def ask_nl(
             classify_exception,
             public_message,
         )
+        from business_analyzer.ai.deterministic_sql import DeterministicRefusal
 
+        if isinstance(exc, DeterministicRefusal):
+            return _finish_ask(
+                q,
+                {
+                    "type": "error",
+                    "id": ask_id,
+                    "error": exc.message,
+                    "ok": False,
+                    "failure_kind": exc.failure_kind,
+                    "sql": None,
+                },
+            )
         kind = classify_exception(exc)
         failure = {
             "type": "error",

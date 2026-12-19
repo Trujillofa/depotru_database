@@ -24,7 +24,7 @@ Authenticated callers can also `GET /v1/bi/health`. Sales and anonymous callers 
 
 ## Provider failover
 
-`GroqFailover` runs only when `AI_PROVIDER=groq` and `BI_GROQ_FAILOVER=1`. Cloud retries are disabled (`max_retries=0`). Each cloud call uses the smaller of 12 seconds and the time left on the generation deadline (default 46 seconds). A connection, timeout, billing, 401, or 5xx failure opens the circuit and falls through to local Ollama at `127.0.0.1:11434` without forwarding the cloud credential. Content-filter refusals do not fall through. The generator never executes SQL.
+`GroqFailover` runs only when `AI_PROVIDER=groq` and `BI_GROQ_FAILOVER=1`. Cloud retries are disabled (`max_retries=0`). Each cloud call uses the smaller of 12 seconds and the time left on the generation deadline (default 46 seconds). A connection, timeout, billing, 401, or 5xx failure opens the circuit and fails safely with a sanitized `GenerationUnavailable` code; there is no local-model fallback for financial generation. Content-filter refusals do not fall through. The generator never executes SQL.
 
 Narrative generation uses the same Groq failover path when the flag is on, then the existing `REPORT_AI_FALLBACK_PROVIDERS` chain. Failures log the provider name and exception type, not the response body.
 

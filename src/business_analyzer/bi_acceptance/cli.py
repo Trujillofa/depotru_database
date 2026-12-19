@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,22 @@ _CACHE = Path(
 
 def _cache_root() -> Path:
     return Path(os.getenv("BI_ACCEPTANCE_CACHE", str(_CACHE))).expanduser()
+
+
+def _git_head() -> str | None:
+    repo = Path(__file__).resolve().parents[3]
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.strip()
+    return value or None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -168,6 +185,16 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
     from business_analyzer.bi_acceptance.surfaces import SURFACES, ask_for
 
     selected = list(SURFACES) if args.surface == "all" else [args.surface]
+    from business_analyzer.core.row_limits import (
+        RowLimitConfigurationError,
+        validate_live_limits,
+    )
+
+    try:
+        live_limits = validate_live_limits(selected)
+    except RowLimitConfigurationError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
     resume = args.resume or args.command == "resume"
     cache_root = _cache_root()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + f"-{os.getpid()}"
@@ -183,6 +210,9 @@ def _live(args: argparse.Namespace, items: list[dict]) -> int:
         "resume": bool(resume),
         "interval_s": float(args.interval),
         "continue_on_quota": bool(args.continue_on_quota),
+        "limits": live_limits,
+        "database_commit": _git_head(),
+        "inbox_commit": os.getenv("BI_ACCEPTANCE_INBOX_COMMIT") or None,
         "started_at": datetime.now(timezone.utc).isoformat(),
         "contexts": {surface: _context(surface).__dict__ for surface in selected},
     }

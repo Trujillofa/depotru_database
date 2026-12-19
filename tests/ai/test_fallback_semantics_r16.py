@@ -157,7 +157,9 @@ def test_negative_brand_filter_drops_that_brand(monkeypatch):
 )
 def test_unsupported_questions_execute_no_sql(monkeypatch, question):
     engine, database, result = _ask(monkeypatch, question, [])
-    assert engine.calls == 1
+    assert engine.calls in {0, 1}
+    if engine.calls == 0:
+        assert result["failure_kind"] in {"unsupported", "ambiguous"}
     assert result["ok"] is False
     assert database.sql == []
     assert result.get("sql") in {None, ""}

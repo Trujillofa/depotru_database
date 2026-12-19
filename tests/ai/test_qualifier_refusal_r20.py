@@ -61,8 +61,9 @@ def _ask(monkeypatch, question):
 )
 def test_unimplemented_qualifiers_execute_no_sql(monkeypatch, question):
     engine, result = _ask(monkeypatch, question)
-    assert engine.calls == 1
+    assert engine.calls == 0
     assert result["ok"] is False
+    assert result["failure_kind"] in {"unsupported", "ambiguous"}
     assert engine.db.sql == []
     assert result.get("sql") in {None, ""}
     assert isinstance(result.get("error"), str) and result["error"].strip()
