@@ -241,6 +241,25 @@ def list_recommended_reports() -> Dict[str, Any]:
     return payload
 
 
+def _manager_observation(
+    payload: Dict[str, Any],
+    *,
+    request_id: str,
+    started: float,
+    cache_hit: bool,
+    failure_kind: Optional[str] = None,
+) -> Dict[str, Any]:
+    payload["request_id"] = request_id
+    payload["duration_ms"] = int((time.perf_counter() - started) * 1000)
+    payload["cache"] = {
+        "hit": bool(cache_hit),
+        "ttl_seconds": _report_cache_ttl(),
+    }
+    if failure_kind:
+        payload["failure_kind"] = failure_kind
+    return payload
+
+
 def run_manager_report(
     *,
     year: Optional[int] = None,
@@ -252,12 +271,30 @@ def run_manager_report(
 ) -> Dict[str, Any]:
     fmt = str(fmt or "html").strip().lower()
     cache_id = _new_cache_id(year=year, month=month, format=fmt)
+    started = time.perf_counter()
 
     if year and month:
         try:
             from business_analyzer.ai.manager_report_routing import ManagerReportMixin
             from business_analyzer.analysis.manager_report.helpers import BRANCH_SLUGS
 
+            if not 1 <= int(month) <= 12 or not 2000 <= int(year) <= 2100:
+                payload = _manager_content_payload(
+                    {
+                        "status": "error",
+                        "message": (
+                            "Periodo inválido. Indique un mes entre 1 y 12 y un año válido."
+                        ),
+                    },
+                    cache_id,
+                )
+                return _manager_observation(
+                    payload,
+                    request_id=cache_id,
+                    started=started,
+                    cache_hit=False,
+                    failure_kind="invalid_request",
+                )
             branch_code = None
             if branch:
                 branch_key = str(branch).strip().lower().replace("-", "_")
@@ -281,8 +318,12 @@ def run_manager_report(
                 increment("report_manager_cache_hit")
                 base, content_path = cached
                 payload = _with_fresh_artifact(base, content_path, cache_id)
-                payload["cache"] = {"hit": True, "ttl_seconds": _report_cache_ttl()}
-                return payload
+                return _manager_observation(
+                    payload,
+                    request_id=cache_id,
+                    started=started,
+                    cache_hit=True,
+                )
 
             result = _Runner()._build_manager_report(
                 int(year),
@@ -290,14 +331,28 @@ def run_manager_report(
                 fmt,
                 branch_document_code=branch_code,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.exception("bi manager report failed")
+            kind = (
+                "timeout"
+                if isinstance(exc, TimeoutError)
+                or "timeout" in type(exc).__name__.lower()
+                else "generation"
+            )
             result = {
                 "status": "error",
                 "message": "Error generando el informe gerencial.",
+                "failure_kind": kind,
             }
             cache_key = None
         payload = _manager_content_payload(result, cache_id)
+        failure_kind = (
+            result.get("failure_kind")
+            if isinstance(result, dict) and result.get("status") != "success"
+            else None
+        )
+        if isinstance(failure_kind, str):
+            payload["failure_kind"] = failure_kind
         phase = result.get("phase_ms") if isinstance(result, dict) else None
         if isinstance(phase, dict):
             payload["phase_ms"] = phase
@@ -314,8 +369,14 @@ def run_manager_report(
         ):
             _report_cache_put(cache_key, payload, content_path)
         if result.get("status") == "success" and content_path:
-            return _with_fresh_artifact(payload, content_path, cache_id)
-        return payload
+            payload = _with_fresh_artifact(payload, content_path, cache_id)
+        return _manager_observation(
+            payload,
+            request_id=cache_id,
+            started=started,
+            cache_hit=False,
+            failure_kind=failure_kind if isinstance(failure_kind, str) else None,
+        )
 
     if question:
         try:

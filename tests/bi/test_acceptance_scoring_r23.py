@@ -54,13 +54,13 @@ def test_catalog_refusals_are_excluded_from_answer_denominator():
         else:
             results.append(_result(item["id"], item["comparison"], "supported", True))
     summary = summarize(results, surface="engine")
-    assert summary["total"] == 517
-    assert summary["expected_answers"] == 448
-    assert summary["expected_refusals"] == 69
+    assert summary["total"] == 677
+    assert summary["expected_answers"] == 561
+    assert summary["expected_refusals"] == 116
     assert summary["answer_accuracy"] == 1.0
     assert summary["refusal_accuracy"] == 1.0
     assert summary["overall_accuracy"] == 1.0
-    assert summary["accuracy_denominator"] == 448
+    assert summary["accuracy_denominator"] == 561
 
 
 def test_null_scalar_and_blank_ranking_key_match_the_same_reference():

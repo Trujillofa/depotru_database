@@ -11,7 +11,7 @@ def test_offline_catalog_is_complete():
     report = offline_report()
     assert report["errors"] == []
     assert report["ok"] is True
-    assert report["questions"] == 517
+    assert report["questions"] == 677
     for name, minimum in DISTRIBUTION.items():
         assert report["distribution"][name] >= minimum
     assert report["live_accuracy"] is None
@@ -27,7 +27,7 @@ def test_independent_300_questions_are_disjoint_and_unique():
     independent = independent_questions()
     permanent = [item for item in questions() if not item["id"].startswith("ind-")]
     assert len(independent) == 300
-    assert len(permanent) == 217
+    assert len(permanent) == 377
     independent_ids = {item["id"] for item in independent}
     independent_text = {
         " ".join(item["question"].lower().split()) for item in independent

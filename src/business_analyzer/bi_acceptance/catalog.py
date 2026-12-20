@@ -50,6 +50,7 @@ _EXECUTED = {
     "percentage",
     "pair",
     "grouped",
+    "grouped_pair",
     "ranking",
     "member_set",
     "zero",
@@ -1069,10 +1070,12 @@ WHERE Fecha >= '2025-11-01' AND Fecha < '2026-12-01'
     from business_analyzer.bi_acceptance.independent_catalog import (
         independent_questions,
     )
+    from business_analyzer.bi_acceptance.r31_1_catalog import r31_1_questions
     from business_analyzer.bi_acceptance.r31_catalog import r31_questions
 
     remapped.extend(independent_questions())
     remapped.extend(r31_questions())
+    remapped.extend(r31_1_questions())
     return remapped
 
 

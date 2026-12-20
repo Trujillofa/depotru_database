@@ -274,6 +274,18 @@ class ParseResult:
     message: str | None = None
 
 
+@dataclass(frozen=True)
+class RenderedQuery:
+    """SQL plus an explicit record of the plan features consumed to write it."""
+
+    sql: str
+    renderer: str
+    consumed_features: frozenset[str]
+    result_schema: tuple[str, ...] = ()
+    grouping_keys: tuple[str, ...] = ()
+    comparison_labels: tuple[str, ...] = ()
+
+
 class DeterministicRoute:
     """One of supported SQL, explicit refusal, or unrecognized for model flow."""
 
@@ -2086,6 +2098,39 @@ def _parse_question(question: str) -> ParseResult:
                 "unsupported",
                 "El promedio diario no está soportado para ese cálculo.",
             )
+    if comparison is not None and state.get("daily_average"):
+        return ParseResult(
+            None,
+            "unsupported",
+            "El promedio diario no se puede combinar con una comparación.",
+        )
+    if comparison == "period" and grouping == "day":
+        return ParseResult(
+            None,
+            "ambiguous",
+            "La comparación por día requiere una alineación explícita entre "
+            "periodos. Indique si desea comparar por número de día del mes o "
+            "consultar cada periodo por separado.",
+        )
+    if comparison == "period" and grouping == "month":
+        return ParseResult(
+            None,
+            "ambiguous",
+            "Agrupar una comparación de periodos por mes no define una "
+            "comparación homogénea. Indique los meses o compare cada periodo por separado.",
+        )
+    if comparison is not None and grouping == "document_type":
+        return ParseResult(
+            None,
+            "unsupported",
+            "El tipo de documento no se puede combinar con una comparación.",
+        )
+    if comparison == "branches" and grouping == "branch":
+        return ParseResult(
+            None,
+            "unsupported",
+            "La agrupación por sucursal es redundante en una comparación de sucursales.",
+        )
     rank_n = state.get("rank_n")
     if rank_n is not None:
         if state.get("grouping") not in _RANK_DIMS:
@@ -2104,12 +2149,22 @@ def _parse_question(question: str) -> ParseResult:
         )
 
     if comparison == "period":
+        if periods[0].kind != periods[1].kind:
+            return ParseResult(
+                None,
+                "ambiguous",
+                "Los periodos comparados deben tener la misma granularidad "
+                "(por ejemplo, mes contra mes o año contra año).",
+            )
         if metric not in {
             "sales",
             "cost",
             "profit",
             "tax",
             "quantity",
+            "margin",
+            "ticket",
+            "returns",
             "count_documents",
             "count_invoices",
             "count_sales",
@@ -2131,6 +2186,9 @@ def _parse_question(question: str) -> ParseResult:
             "profit",
             "tax",
             "quantity",
+            "margin",
+            "ticket",
+            "returns",
             "count_documents",
             "count_invoices",
             "count_sales",
@@ -2186,23 +2244,90 @@ def build_query_plan(question: str) -> QueryPlan | None:
     return _parse_question(question).plan
 
 
-def _where(
+def _required_features(plan: QueryPlan) -> frozenset[str]:
+    """Every populated plan field must be consumed by the chosen renderer."""
+    required: set[str] = {f"metric:{plan.metric}"}
+    if plan.tax_mode and plan.tax_mode != "none":
+        required.add(f"tax:{plan.tax_mode}")
+    for index, _period in enumerate(plan.periods):
+        required.add(f"period:{index}")
+    if plan.comparison:
+        required.add(f"comparison:{plan.comparison}")
+    if plan.grouping:
+        required.add(f"grouping:{plan.grouping}")
+    for index, item in enumerate(plan.filters):
+        required.add(f"filter:{index}:{item.kind}")
+    if plan.rank_n is not None:
+        required.add("rank:size")
+        required.add("rank:direction")
+    if plan.branch_comparison is not None:
+        required.add("branches:a")
+        required.add("branches:b")
+    if plan.daily_average:
+        required.add("daily_average")
+    if plan.monthly:
+        required.add("monthly")
+    if plan.special:
+        required.add(f"special:{plan.special}")
+    if plan.minimum_documents is not None:
+        required.add("minimum_documents")
+    if plan.sql_override:
+        required.add("sql_override")
+    return frozenset(required)
+
+
+def _finalize_rendered(
     plan: QueryPlan,
+    renderer: str,
+    sql: str,
+    consumed: set[str],
+    *,
+    result_schema: tuple[str, ...] = (),
+    grouping_keys: tuple[str, ...] = (),
+    comparison_labels: tuple[str, ...] = (),
+) -> RenderedQuery | None:
+    missing = _required_features(plan) - consumed
+    if missing:
+        return None
+    return RenderedQuery(
+        sql=sql,
+        renderer=renderer,
+        consumed_features=frozenset(consumed),
+        result_schema=result_schema,
+        grouping_keys=grouping_keys,
+        comparison_labels=comparison_labels,
+    )
+
+
+def _where_checked(
+    plan: QueryPlan,
+    consumed: set[str],
     *,
     columns_extra: list[str] | None = None,
     periods: tuple[PeriodWindow, ...] | None = None,
     branch_comparison: tuple[str, str] | None = None,
-) -> str:
+) -> str | None:
     use_periods = periods if periods is not None else plan.periods
+    if not use_periods:
+        return None
     date_parts = [
         f"(Fecha >= '{period.start}' AND Fecha < '{period.end}')"
         for period in use_periods
     ]
+    for index, period in enumerate(plan.periods):
+        if period in use_periods:
+            consumed.add(f"period:{index}")
     parts = ["(" + " OR ".join(date_parts) + ")"]
     if branch_comparison is not None:
+        if len(branch_comparison) != 2 or branch_comparison[0] == branch_comparison[1]:
+            return None
         codes = ", ".join(f"'{code}'" for code in branch_comparison)
         parts.append(f"DocumentosCodigo IN ({codes})")
-    for item in plan.filters:
+        consumed.add("branches:a")
+        consumed.add("branches:b")
+    for index, item in enumerate(plan.filters):
+        if branch_comparison is not None and item.kind in {"branch", "branch_in"}:
+            return None
         if item.kind == "branch":
             operator = "<>" if item.negative else "="
             parts.append(f"DocumentosCodigo {operator} '{item.value}'")
@@ -2229,8 +2354,7 @@ def _where(
             parts.append(f"vendedor_codigo = '{item.value}'")
         elif item.kind == "vendor_name":
             parts.append(
-                "UPPER(LTRIM(RTRIM(COALESCE(VendedorFactura, '')))) = "
-                f"'{item.value}'"
+                f"UPPER(LTRIM(RTRIM(COALESCE(VendedorFactura, '')))) = '{item.value}'"
             )
         elif item.kind == "warehouse":
             operator = "<>" if item.negative else "="
@@ -2241,7 +2365,12 @@ def _where(
             operator = "IS NULL" if item.negative else "IS NOT NULL"
             parts.append(f"NULLIF(LTRIM(RTRIM(categoria)), '') {operator}")
         elif item.kind == "sql":
+            if not item.value:
+                return None
             parts.append(item.value)
+        else:
+            return None
+        consumed.add(f"filter:{index}:{item.kind}")
     if plan.metric == "count_documents":
         parts.append("NumeroDocumento IS NOT NULL")
     if plan.metric in {"count_invoices", "count_sales", "ticket"}:
@@ -2266,99 +2395,223 @@ def _where(
         column = "TotalSinIva" if plan.tax_mode == "sin_iva" else "TotalMasIva"
         parts.append(f"{column} IS NOT NULL")
     if plan.metric == "count_documents" and plan.tax_mode in {"sin_iva", "con_iva"}:
-        # rejected during parsing, kept as defensive writer rule
-        parts.append("1 = 0")
+        return None
     if plan.metric in {"returns", "returns_value"}:
         parts.append("Cantidad < 0")
-    if (
-        plan.metric == "count_negative_lines"
-        or plan.metric == "count_negative_documents"
-    ):
+    if plan.metric in {"count_negative_lines", "count_negative_documents"}:
         parts.append("Cantidad < 0")
     if plan.metric == "quantity_negative":
         parts.append("Cantidad < 0")
     if plan.metric == "special" and plan.special == "frequent_customers":
         parts.append("NumeroDocumento IS NOT NULL")
-    if plan.filters and any(f.kind == "branch_in" for f in plan.filters):
-        pass
     extra = list(columns_extra or [])
     parts.extend(extra)
     parts.append(f"DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})")
     return " AND ".join(parts)
 
 
-def _metric_expression(plan: QueryPlan) -> str | None:
+def _where(
+    plan: QueryPlan,
+    *,
+    columns_extra: list[str] | None = None,
+    periods: tuple[PeriodWindow, ...] | None = None,
+    branch_comparison: tuple[str, str] | None = None,
+) -> str | None:
+    """Compatibility wrapper: builds WHERE only if all fields are supported."""
+    return _where_checked(
+        plan,
+        set(),
+        columns_extra=columns_extra,
+        periods=periods,
+        branch_comparison=branch_comparison,
+    )
+
+
+def _mark_metric(plan: QueryPlan, consumed: set[str]) -> None:
+    consumed.add(f"metric:{plan.metric}")
+    if plan.tax_mode != "none":
+        consumed.add(f"tax:{plan.tax_mode}")
+
+
+def _consume_metric_expression(plan: QueryPlan, consumed: set[str]) -> str | None:
     metric = plan.metric
     tax = plan.tax_mode
     if metric == "sales":
+        if tax not in {"sin_iva", "con_iva"}:
+            return None
         column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+        _mark_metric(plan, consumed)
         return f"CAST(SUM({column}) AS decimal(18, 2))"
     if metric == "cost":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "CAST(SUM(ValorCosto) AS decimal(18, 2))"
     if metric == "profit":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        _mark_metric(plan, consumed)
         return "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
     if metric == "tax":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "CAST(SUM((TotalMasIva - TotalSinIva)) AS decimal(18, 2))"
     if metric == "quantity":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        _mark_metric(plan, consumed)
         return "CAST(SUM(Cantidad) AS decimal(18, 2))"
     if metric == "quantity_negative":
-        return "CAST(SUM(CASE WHEN Cantidad < 0 THEN Cantidad ELSE 0 END) AS decimal(18, 2))"
+        if tax not in {"none", "sin_iva"}:
+            return None
+        _mark_metric(plan, consumed)
+        return (
+            "CAST(SUM(CASE WHEN Cantidad < 0 THEN Cantidad ELSE 0 END) "
+            "AS decimal(18, 2))"
+        )
     if metric == "margin":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        _mark_metric(plan, consumed)
         return (
             "CAST(SUM(TotalSinIva - ValorCosto) / NULLIF(SUM(TotalSinIva), 0) "
             "AS decimal(18, 6))"
         )
     if metric == "ticket":
+        if tax not in {"sin_iva", "con_iva"}:
+            return None
         column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+        _mark_metric(plan, consumed)
         return f"CAST(SUM({column}) / NULLIF({_DOCS}, 0) AS decimal(18, 2))"
     if metric == "returns":
+        if tax not in {"none", "sin_iva", "con_iva"}:
+            return None
         column = "TotalSinIva" if tax != "con_iva" else "TotalMasIva"
+        _mark_metric(plan, consumed)
         return (
             f"CAST(SUM(CASE WHEN Cantidad < 0 THEN {column} ELSE 0 END) "
             "AS decimal(18, 2))"
         )
     if metric == "count_documents":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return _DOCS
     if metric in {"count_invoices", "count_sales"}:
+        if tax not in {"none", "sin_iva", "con_iva"}:
+            return None
+        _mark_metric(plan, consumed)
         return _DOCS
     if metric == "customers":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(DISTINCT TercerosID)"
     if metric == "vendors_distinct":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(DISTINCT vendedor_codigo)"
     if metric == "brands_distinct":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(DISTINCT UPPER(LTRIM(RTRIM(marca))))"
     if metric == "categories_distinct":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(DISTINCT UPPER(LTRIM(RTRIM(categoria))))"
     if metric == "subcategories_distinct":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(DISTINCT UPPER(LTRIM(RTRIM(subcategoria))))"
     if metric == "count_negative_documents":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return _DOCS_PLAIN
     if metric == "count_negative_lines":
+        if tax != "none":
+            return None
+        _mark_metric(plan, consumed)
         return "COUNT(*)"
-    if metric == "special":
-        if plan.special == "negative_profit_products":
-            return "COUNT(*)"
-        if plan.special == "frequent_customers":
-            return "COUNT(*)"
     return None
+
+
+def _consume_metric_column(plan: QueryPlan, consumed: set[str]) -> str | None:
+    metric = plan.metric
+    tax = plan.tax_mode
+    if metric == "sales":
+        if tax not in {"sin_iva", "con_iva"}:
+            return None
+        column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+    elif metric == "cost":
+        if tax != "none":
+            return None
+        column = "ValorCosto"
+    elif metric == "profit":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        column = "(TotalSinIva - ValorCosto)"
+    elif metric == "tax":
+        if tax != "none":
+            return None
+        column = "(TotalMasIva - TotalSinIva)"
+    elif metric == "quantity":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        column = "Cantidad"
+    elif metric == "quantity_negative":
+        if tax not in {"none", "sin_iva"}:
+            return None
+        column = "CASE WHEN Cantidad < 0 THEN Cantidad ELSE 0 END"
+    elif metric == "returns":
+        if tax not in {"none", "sin_iva", "con_iva"}:
+            return None
+        column = "TotalSinIva" if tax != "con_iva" else "TotalMasIva"
+    else:
+        return None
+    _mark_metric(plan, consumed)
+    return column
+
+
+def _metric_expression(plan: QueryPlan) -> str | None:
+    return _consume_metric_expression(plan, set())
 
 
 def _metric_column(plan: QueryPlan) -> str | None:
-    if plan.metric == "sales":
-        return "TotalSinIva" if plan.tax_mode == "sin_iva" else "TotalMasIva"
-    if plan.metric == "cost":
-        return "ValorCosto"
-    if plan.metric == "profit":
-        return "(TotalSinIva - ValorCosto)"
-    if plan.metric == "tax":
-        return "(TotalMasIva - TotalSinIva)"
-    if plan.metric == "quantity":
-        return "Cantidad"
-    return None
+    return _consume_metric_column(plan, set())
 
 
-def _render_document_type(plan: QueryPlan) -> str:
+def _render_document_type(plan: QueryPlan, consumed: set[str]) -> RenderedQuery | None:
+    if (
+        plan.grouping != "document_type"
+        or plan.comparison is not None
+        or len(plan.periods) != 1
+        or plan.rank_n is not None
+        or plan.daily_average
+        or plan.monthly
+        or plan.special is not None
+        or plan.sql_override
+        or plan.branch_comparison is not None
+        or plan.minimum_documents is not None
+        or plan.filters
+        or plan.metric != "sales"
+        or plan.tax_mode not in {"sin_iva", "con_iva"}
+    ):
+        return None
     period = plan.periods[0]
+    consumed.update(
+        {
+            f"metric:{plan.metric}",
+            f"tax:{plan.tax_mode}",
+            "grouping:document_type",
+            "period:0",
+        }
+    )
     where = (
         "DocumentosCodigo IN ('FED', 'FEF', 'FET') "
         f"AND Fecha >= '{period.start}' AND Fecha < '{period.end}' "
@@ -2370,7 +2623,7 @@ def _render_document_type(plan: QueryPlan) -> str:
         "WHEN DocumentosCodigo = 'FET' THEN 'Factura Calle 5' "
         "ELSE DocumentosCodigo END"
     )
-    return (
+    sql = (
         "SELECT DocumentosCodigo AS Tipo_Documento, "
         f"{description} AS Descripcion, "
         "COUNT(*) AS Numero_Documentos, "
@@ -2384,128 +2637,314 @@ def _render_document_type(plan: QueryPlan) -> str:
         "GROUP BY DocumentosCodigo, NumeroDocumento) AS Facturas "
         "GROUP BY DocumentosCodigo ORDER BY Ventas_Total DESC"
     )
+    return _finalize_rendered(
+        plan,
+        "document_type",
+        sql,
+        consumed,
+        result_schema=(
+            "Tipo_Documento",
+            "Descripcion",
+            "Numero_Documentos",
+            "Ventas_Total",
+            "Ganancia_Total",
+            "Promedio_Por_Documento",
+        ),
+        grouping_keys=("document_type",),
+    )
 
 
-def _render_special(plan: QueryPlan) -> str | None:
-    where = _where(plan)
-    if plan.metric == "special":
-        if plan.special == "branch_members":
-            base = _where(plan)
-            return (
-                "SELECT DISTINCT DocumentosCodigo AS clave FROM banco_datos "
-                f"WHERE {base}"
-            )
-        if plan.special == "anonymous_customers":
-            return (
-                "SELECT DISTINCT CONVERT(varchar(64), "
-                "HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave "
-                f"FROM banco_datos WHERE {where}"
-            )
-        if plan.special == "negative_profit_products":
-            base = _where(plan)
-            return (
-                "SELECT COUNT(*) AS valor FROM (SELECT ArticulosCodigo "
-                f"FROM banco_datos WHERE {base} GROUP BY ArticulosCodigo "
-                "HAVING SUM(TotalSinIva - ValorCosto) < 0) negativos"
-            )
-        if plan.special == "frequent_customers":
-            minimum = plan.minimum_documents or 1
-            base = _where(plan)
-            return (
-                "SELECT COUNT(*) AS valor FROM (SELECT TercerosID "
-                f"FROM banco_datos WHERE {base} GROUP BY TercerosID "
-                "HAVING COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', "
-                f"NumeroDocumento)) >= {minimum}) frecuentes"
-            )
+def _render_special(plan: QueryPlan, consumed: set[str]) -> RenderedQuery | None:
+    allowed_specials = {
+        "branch_members",
+        "anonymous_customers",
+        "negative_profit_products",
+        "frequent_customers",
+    }
+    if (
+        plan.metric != "special"
+        or plan.special not in allowed_specials
+        or plan.tax_mode != "none"
+        or plan.comparison is not None
+        or plan.grouping is not None
+        or plan.rank_n is not None
+        or plan.daily_average
+        or plan.monthly
+        or plan.branch_comparison is not None
+        or plan.sql_override
+    ):
+        return None
+    if plan.special == "frequent_customers":
+        if plan.minimum_documents is None or not 1 <= plan.minimum_documents <= 20:
+            return None
+    elif plan.minimum_documents is not None:
+        return None
+    where = _where_checked(plan, consumed)
+    if where is None:
+        return None
+    consumed.add("metric:special")
+    consumed.add(f"special:{plan.special}")
+    schema: tuple[str, ...] = ("valor",)
+    if plan.special == "branch_members":
+        sql = (
+            f"SELECT DISTINCT DocumentosCodigo AS clave FROM banco_datos WHERE {where}"
+        )
+        schema = ("clave",)
+    elif plan.special == "anonymous_customers":
+        sql = (
+            "SELECT DISTINCT CONVERT(varchar(64), "
+            "HASHBYTES('SHA2_256', CAST(TercerosID AS varchar(64))), 2) AS clave "
+            f"FROM banco_datos WHERE {where}"
+        )
+        schema = ("clave",)
+    elif plan.special == "negative_profit_products":
+        sql = (
+            "SELECT COUNT(*) AS valor FROM (SELECT ArticulosCodigo "
+            f"FROM banco_datos WHERE {where} GROUP BY ArticulosCodigo "
+            "HAVING SUM(TotalSinIva - ValorCosto) < 0) negativos"
+        )
+    else:
+        minimum = int(plan.minimum_documents or 0)
+        consumed.add("minimum_documents")
+        sql = (
+            "SELECT COUNT(*) AS valor FROM (SELECT TercerosID "
+            f"FROM banco_datos WHERE {where} GROUP BY TercerosID "
+            "HAVING COUNT(DISTINCT CONCAT(DocumentosCodigo, ':', "
+            f"NumeroDocumento)) >= {minimum}) frecuentes"
+        )
+    return _finalize_rendered(
+        plan,
+        "special",
+        sql,
+        consumed,
+        result_schema=schema,
+    )
+
+
+def _consume_comparison_count(
+    plan: QueryPlan, consumed: set[str], condition: str
+) -> str | None:
+    metric = plan.metric
+    tax = plan.tax_mode
+    if metric == "customers":
+        if tax != "none":
+            return None
+        consumed.add("metric:customers")
+        return f"COUNT(DISTINCT CASE WHEN {condition} THEN TercerosID END)"
+    if metric in {"count_documents", "count_invoices", "count_sales"}:
+        if metric == "count_documents" and tax != "none":
+            return None
+        if metric != "count_documents" and tax not in {
+            "none",
+            "sin_iva",
+            "con_iva",
+        }:
+            return None
+        consumed.add(f"metric:{metric}")
+        if tax != "none":
+            consumed.add(f"tax:{tax}")
+        return (
+            "COUNT(DISTINCT CASE WHEN ("
+            f"{condition}) AND NumeroDocumento IS NOT NULL "
+            "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
+        )
     return None
 
 
-def _render_comparison(plan: QueryPlan) -> str | None:
-    if plan.comparison == "period":
-        left, right = plan.periods
-        where = _where(plan)
-        if plan.metric in {
-            "count_documents",
-            "count_invoices",
-            "count_sales",
-            "customers",
-        }:
-            if plan.metric == "customers":
-                expr = "COUNT(DISTINCT CASE WHEN {period} THEN TercerosID END)"
-            elif plan.metric == "count_sales":
-                expr = (
-                    "COUNT(DISTINCT CASE WHEN {period} AND NumeroDocumento IS NOT NULL "
-                    "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
-                )
-            else:
-                expr = (
-                    "COUNT(DISTINCT CASE WHEN {period} AND NumeroDocumento IS NOT NULL "
-                    "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
-                )
-            left_expr = expr.format(
-                period=f"Fecha >= '{left.start}' AND Fecha < '{left.end}'"
-            )
-            right_expr = expr.format(
-                period=f"Fecha >= '{right.start}' AND Fecha < '{right.end}'"
-            )
-            return (
-                f"SELECT {left_expr} AS valor_a, {right_expr} AS valor_b "
-                f"FROM banco_datos WHERE {where}"
-            )
-        column = _metric_column(plan)
-        if column is None:
+def _consume_ratio_comparison_side(
+    plan: QueryPlan, consumed: set[str], condition: str
+) -> str | None:
+    metric = plan.metric
+    tax = plan.tax_mode
+    if metric == "margin":
+        if tax not in {"none", "sin_iva"}:
             return None
+        _mark_metric(plan, consumed)
+        return (
+            "CAST(SUM(CASE WHEN "
+            f"{condition} THEN TotalSinIva - ValorCosto ELSE 0 END) / "
+            "NULLIF(SUM(CASE WHEN "
+            f"{condition} THEN TotalSinIva ELSE 0 END), 0) AS decimal(18, 6))"
+        )
+    if metric == "ticket":
+        if tax not in {"sin_iva", "con_iva"}:
+            return None
+        column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+        _mark_metric(plan, consumed)
+        return (
+            "CAST(SUM(CASE WHEN "
+            f"{condition} THEN {column} ELSE 0 END) / "
+            "NULLIF(COUNT(DISTINCT CASE WHEN ("
+            f"{condition}) AND NumeroDocumento IS NOT NULL "
+            "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END), 0) "
+            "AS decimal(18, 2))"
+        )
+    return None
+
+
+def _consume_comparison_side(
+    plan: QueryPlan, consumed: set[str], condition: str, *, else_zero: bool
+) -> str | None:
+    ratio = _consume_ratio_comparison_side(plan, consumed, condition)
+    if ratio is not None:
+        return ratio
+    count_expr = _consume_comparison_count(plan, consumed, condition)
+    if count_expr is not None:
+        return count_expr
+    column = _consume_metric_column(plan, consumed)
+    if column is None:
+        return None
+    if else_zero:
+        return (
+            f"CAST(SUM(CASE WHEN {condition} THEN {column} ELSE 0 END) "
+            "AS decimal(18, 2))"
+        )
+    return f"CAST(SUM(CASE WHEN {condition} THEN {column} END) AS decimal(18, 2))"
+
+
+def _render_grouped_comparison(
+    plan: QueryPlan, consumed: set[str], where: str, *, mode: str
+) -> RenderedQuery | None:
+    dim = plan.grouping
+    if dim is None:
+        return None
+    if mode == "period" and dim in {"day", "month", "document_type"}:
+        return None
+    if mode == "branches" and dim in {"branch", "document_type"}:
+        return None
+    dimension = _dimension_sql(plan, ranking=False)
+    if dimension is None:
+        return None
+    consumed.add(f"grouping:{dim}")
+    if dim == "month" and plan.monthly:
+        consumed.add("monthly")
+    key_sql, group_sql, _not_null = dimension
+    if mode == "period":
+        left, right = plan.periods
+        left_condition = f"(Fecha >= '{left.start}' AND Fecha < '{left.end}')"
+        right_condition = f"(Fecha >= '{right.start}' AND Fecha < '{right.end}')"
+        labels = (left.label, right.label)
+        renderer = "grouped_period_comparison"
+    else:
+        if plan.branch_comparison is None:
+            return None
+        first, second = plan.branch_comparison
+        if first == second:
+            return None
+        left_condition = f"DocumentosCodigo = '{first}'"
+        right_condition = f"DocumentosCodigo = '{second}'"
+        labels = (first, second)
+        renderer = "grouped_branch_comparison"
+        consumed.add("branches:a")
+        consumed.add("branches:b")
+    left_expr = _consume_comparison_side(plan, consumed, left_condition, else_zero=True)
+    right_expr = _consume_comparison_side(
+        plan, consumed, right_condition, else_zero=True
+    )
+    if left_expr is None or right_expr is None:
+        return None
+    columns = [key_sql]
+    schema = ["clave"]
+    name_sql = _name_column(dim)
+    if name_sql:
+        columns.append(name_sql)
+        schema.append("nombre")
+    columns.extend([f"{left_expr} AS valor_a", f"{right_expr} AS valor_b"])
+    schema.extend(["valor_a", "valor_b"])
+    order_sql = group_sql
+    if dim == "month":
+        order_sql = "MONTH(Fecha)"
+    sql = (
+        f"SELECT {', '.join(columns)} FROM banco_datos WHERE {where} "
+        f"GROUP BY {group_sql} ORDER BY {order_sql} ASC"
+    )
+    return _finalize_rendered(
+        plan,
+        renderer,
+        sql,
+        consumed,
+        result_schema=tuple(schema),
+        grouping_keys=(dim,),
+        comparison_labels=labels,
+    )
+
+
+def _render_comparison(plan: QueryPlan, consumed: set[str]) -> RenderedQuery | None:
+    if plan.comparison == "period":
+        if (
+            len(plan.periods) != 2
+            or plan.branch_comparison is not None
+            or plan.rank_n is not None
+            or plan.daily_average
+        ):
+            return None
+        if plan.grouping in {"day", "month", "document_type"}:
+            return None
+        where = _where_checked(plan, consumed)
+        if where is None:
+            return None
+        consumed.add("comparison:period")
+        if plan.grouping is not None:
+            return _render_grouped_comparison(plan, consumed, where, mode="period")
+        left, right = plan.periods
         left_pred = f"Fecha >= '{left.start}' AND Fecha < '{left.end}'"
         right_pred = f"Fecha >= '{right.start}' AND Fecha < '{right.end}'"
-        return (
-            "SELECT "
-            f"CAST(SUM(CASE WHEN {left_pred} THEN {column} ELSE 0 END) "
-            "AS decimal(18, 2)) AS valor_a, "
-            f"CAST(SUM(CASE WHEN {right_pred} THEN {column} ELSE 0 END) "
-            "AS decimal(18, 2)) AS valor_b "
+        left_expr = _consume_comparison_side(plan, consumed, left_pred, else_zero=True)
+        right_expr = _consume_comparison_side(
+            plan, consumed, right_pred, else_zero=True
+        )
+        if left_expr is None or right_expr is None:
+            return None
+        sql = (
+            f"SELECT {left_expr} AS valor_a, {right_expr} AS valor_b "
             f"FROM banco_datos WHERE {where}"
         )
-    if plan.comparison == "branches" and plan.branch_comparison:
-        first, second = plan.branch_comparison
-        where = _where(plan, branch_comparison=plan.branch_comparison)
-        if plan.metric in {
-            "count_documents",
-            "count_invoices",
-            "count_sales",
-            "customers",
-        }:
-            if plan.metric == "customers":
-                left_expr = (
-                    f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{first}' "
-                    "THEN TercerosID END)"
-                )
-                right_expr = (
-                    f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{second}' "
-                    "THEN TercerosID END)"
-                )
-            else:
-                left_expr = (
-                    f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{first}' "
-                    "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
-                )
-                right_expr = (
-                    f"COUNT(DISTINCT CASE WHEN DocumentosCodigo = '{second}' "
-                    "THEN CONCAT(DocumentosCodigo, ':', NumeroDocumento) END)"
-                )
-            return (
-                f"SELECT {left_expr} AS valor_a, {right_expr} AS valor_b "
-                f"FROM banco_datos WHERE {where}"
-            )
-        column = _metric_column(plan)
-        if column is None:
+        return _finalize_rendered(
+            plan,
+            "period_comparison",
+            sql,
+            consumed,
+            result_schema=("valor_a", "valor_b"),
+            comparison_labels=(left.label, right.label),
+        )
+    if plan.comparison == "branches":
+        if (
+            plan.branch_comparison is None
+            or len(plan.branch_comparison) != 2
+            or plan.branch_comparison[0] == plan.branch_comparison[1]
+            or len(plan.periods) != 1
+            or plan.rank_n is not None
+            or plan.daily_average
+        ):
             return None
-        return (
-            "SELECT "
-            f"CAST(SUM(CASE WHEN DocumentosCodigo = '{first}' THEN {column} END) "
-            "AS decimal(18, 2)) AS valor_a, "
-            f"CAST(SUM(CASE WHEN DocumentosCodigo = '{second}' THEN {column} END) "
-            "AS decimal(18, 2)) AS valor_b "
+        if plan.grouping in {"branch", "document_type"}:
+            return None
+        where = _where_checked(plan, consumed, branch_comparison=plan.branch_comparison)
+        if where is None:
+            return None
+        consumed.add("comparison:branches")
+        if plan.grouping is not None:
+            return _render_grouped_comparison(plan, consumed, where, mode="branches")
+        first, second = plan.branch_comparison
+        left_cond = f"DocumentosCodigo = '{first}'"
+        right_cond = f"DocumentosCodigo = '{second}'"
+        left_expr = _consume_comparison_side(plan, consumed, left_cond, else_zero=False)
+        right_expr = _consume_comparison_side(
+            plan, consumed, right_cond, else_zero=False
+        )
+        if left_expr is None or right_expr is None:
+            return None
+        sql = (
+            f"SELECT {left_expr} AS valor_a, {right_expr} AS valor_b "
             f"FROM banco_datos WHERE {where}"
+        )
+        return _finalize_rendered(
+            plan,
+            "branch_comparison",
+            sql,
+            consumed,
+            result_schema=("valor_a", "valor_b"),
+            comparison_labels=(first, second),
         )
     return None
 
@@ -2592,12 +3031,25 @@ def _name_column(dim: str | None) -> str | None:
     return None
 
 
-def _render_daily_average(plan: QueryPlan) -> str:
-    column = _metric_column(plan)
+def _render_daily_average(plan: QueryPlan, consumed: set[str]) -> RenderedQuery | None:
+    if (
+        not plan.daily_average
+        or plan.comparison is not None
+        or plan.rank_n is not None
+        or plan.sql_override
+        or plan.grouping != "month"
+        or not plan.monthly
+        or len(plan.periods) != 1
+    ):
+        return None
+    column = _consume_metric_column(plan, consumed)
     if column is None:
-        raise ValueError("daily average requires a summable metric")
-    where = _where(plan, columns_extra=["MONTH(Fecha) IS NOT NULL"])
-    return (
+        return None
+    where = _where_checked(plan, consumed, columns_extra=["MONTH(Fecha) IS NOT NULL"])
+    if where is None:
+        return None
+    consumed.update({"grouping:month", "monthly", "daily_average"})
+    sql = (
         "SELECT CAST(dias.mes AS varchar(2)) AS clave, "
         "CAST(AVG(dias.total_dia) AS decimal(18, 2)) AS valor FROM ("
         "SELECT MONTH(Fecha) AS mes, Fecha AS dia, "
@@ -2605,66 +3057,159 @@ def _render_daily_average(plan: QueryPlan) -> str:
         "GROUP BY MONTH(Fecha), Fecha) AS dias "
         "GROUP BY dias.mes ORDER BY dias.mes"
     )
+    return _finalize_rendered(
+        plan,
+        "daily_average",
+        sql,
+        consumed,
+        result_schema=("clave", "valor"),
+        grouping_keys=("month",),
+    )
 
 
-def render_plan(plan: QueryPlan) -> str | None:
+def _render_override(plan: QueryPlan, consumed: set[str]) -> RenderedQuery | None:
+    if (
+        plan.sql_override is None
+        or plan.metric != "j3"
+        or plan.special != "j3_warehouse"
+        or plan.tax_mode != "none"
+        or plan.comparison is not None
+        or plan.grouping is not None
+        or plan.filters
+        or plan.rank_n is not None
+        or plan.daily_average
+        or plan.monthly
+        or plan.branch_comparison is not None
+        or plan.minimum_documents is not None
+        or not plan.periods
+    ):
+        return None
+    consumed.update({"metric:j3", "special:j3_warehouse", "sql_override"})
+    for index in range(len(plan.periods)):
+        consumed.add(f"period:{index}")
+    return _finalize_rendered(
+        plan,
+        "j3_override",
+        plan.sql_override,
+        consumed,
+    )
+
+
+def render_plan_detailed(plan: QueryPlan) -> RenderedQuery | None:
+    consumed: set[str] = set()
     if plan.sql_override:
-        return plan.sql_override
+        return _render_override(plan, consumed)
     if plan.grouping == "document_type":
-        if plan.comparison or len(plan.periods) != 1:
-            return None
-        return _render_document_type(plan)
+        return _render_document_type(plan, consumed)
     if plan.metric == "special":
-        return _render_special(plan)
+        return _render_special(plan, consumed)
     if plan.comparison:
-        return _render_comparison(plan)
+        return _render_comparison(plan, consumed)
     if plan.daily_average:
-        return _render_daily_average(plan)
-    value = _metric_expression(plan)
+        return _render_daily_average(plan, consumed)
+    value = _consume_metric_expression(plan, consumed)
     if value is None:
         return None
     if plan.grouping is None:
-        where = _where(plan)
-        return f"SELECT {value} AS valor FROM banco_datos WHERE {where}"
+        where = _where_checked(plan, consumed)
+        if where is None:
+            return None
+        sql = f"SELECT {value} AS valor FROM banco_datos WHERE {where}"
+        return _finalize_rendered(
+            plan,
+            "scalar",
+            sql,
+            consumed,
+            result_schema=("valor",),
+        )
     if plan.grouping == "month" and plan.monthly and len(plan.periods) == 1:
-        # Month grouping is a trend, not a ranked result.
         extra_filters: list[str] = []
         if plan.metric in {"ticket", "count_invoices", "count_sales"}:
             extra_filters.append("NumeroDocumento IS NOT NULL")
-        where = _where(plan, columns_extra=["MONTH(Fecha) IS NOT NULL"] + extra_filters)
-        return (
+        where = _where_checked(
+            plan,
+            consumed,
+            columns_extra=["MONTH(Fecha) IS NOT NULL"] + extra_filters,
+        )
+        if where is None:
+            return None
+        consumed.update({"grouping:month", "monthly"})
+        sql = (
             "SELECT CAST(MONTH(Fecha) AS varchar(2)) AS clave, "
             f"{value} AS valor FROM banco_datos WHERE {where} "
             "GROUP BY MONTH(Fecha) ORDER BY MONTH(Fecha)"
         )
+        return _finalize_rendered(
+            plan,
+            "monthly_trend",
+            sql,
+            consumed,
+            result_schema=("clave", "valor"),
+            grouping_keys=("month",),
+        )
     ranking = plan.rank_n is not None
+    if ranking:
+        if (
+            plan.rank_n is None
+            or not 1 <= plan.rank_n <= 20
+            or plan.grouping not in _RANK_DIMS
+            or plan.rank_direction not in {"ASC", "DESC"}
+        ):
+            return None
     dimension = _dimension_sql(plan, ranking=ranking)
-    if dimension is None:
+    if dimension is None or plan.grouping is None:
         return None
+    consumed.add(f"grouping:{plan.grouping}")
+    if ranking:
+        consumed.add("rank:size")
+        consumed.add("rank:direction")
+    if plan.grouping == "month" and plan.monthly:
+        consumed.add("monthly")
     key_sql, group_sql, not_null_filter = dimension
     name_sql = _name_column(plan.grouping)
     extra: list[str] = []
     if not_null_filter:
         extra.append(not_null_filter)
-    where = _where(plan, columns_extra=extra)
+    where = _where_checked(plan, consumed, columns_extra=extra)
+    if where is None:
+        return None
     columns = [key_sql]
+    schema = ["clave"]
     if name_sql:
         columns.append(name_sql)
+        schema.append("nombre")
     columns.append(f"{value} AS valor")
+    schema.append("valor")
     select_list = ", ".join(columns)
     if ranking:
-        return (
+        sql = (
             f"SELECT TOP {plan.rank_n} {select_list} FROM banco_datos "
             f"WHERE {where} GROUP BY {group_sql} "
             f"ORDER BY valor {plan.rank_direction}, clave ASC"
         )
-    order_sql = group_sql
-    if plan.grouping == "month":
-        order_sql = "MONTH(Fecha)"
-    return (
-        f"SELECT {select_list} FROM banco_datos WHERE {where} "
-        f"GROUP BY {group_sql} ORDER BY {order_sql} ASC"
+        renderer = "ranking"
+    else:
+        order_sql = group_sql
+        if plan.grouping == "month":
+            order_sql = "MONTH(Fecha)"
+        sql = (
+            f"SELECT {select_list} FROM banco_datos WHERE {where} "
+            f"GROUP BY {group_sql} ORDER BY {order_sql} ASC"
+        )
+        renderer = "grouped"
+    return _finalize_rendered(
+        plan,
+        renderer,
+        sql,
+        consumed,
+        result_schema=tuple(schema),
+        grouping_keys=(plan.grouping,),
     )
+
+
+def render_plan(plan: QueryPlan) -> str | None:
+    rendered = render_plan_detailed(plan)
+    return rendered.sql if rendered is not None else None
 
 
 def deterministic_sql(question: str) -> str | None:
@@ -2743,10 +3288,18 @@ _BUSINESS_HINT_RE = re.compile(
 )
 
 
+_UNRENDERABLE_MESSAGE = (
+    "La combinación solicitada no está soportada por el generador "
+    "determinístico. Reformule con una métrica, un periodo y una agrupación soportadas."
+)
+
+
 def deterministic_refusal(question: str) -> tuple[str, str] | None:
     result = _parse_question(question)
     if result.plan is not None:
-        return None
+        if render_plan(result.plan) is not None:
+            return None
+        return ("unsupported", _UNRENDERABLE_MESSAGE)
     raw = _fold(question)
     if not raw:
         return ("ambiguous", "Escribe una pregunta de negocio.")
@@ -2762,7 +3315,9 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
 def clarification(question: str) -> str | None:
     result = _parse_question(question)
     if result.plan is not None:
-        return None
+        if render_plan(result.plan) is not None:
+            return None
+        return _UNRENDERABLE_MESSAGE
     kind, message = _classify_failure(question, result)
     if kind == "ambiguous":
         return message
@@ -2779,9 +3334,14 @@ def route_deterministic(question: str) -> DeterministicRoute:
     """Classify before cache lookup/model: sql, refusal, or unrecognized."""
     result = _parse_question(question)
     if result.plan is not None:
-        sql = render_plan(result.plan)
-        if sql:
-            return DeterministicRoute("sql", sql=sql)
+        rendered = render_plan_detailed(result.plan)
+        if rendered is not None:
+            return DeterministicRoute("sql", sql=rendered.sql)
+        return DeterministicRoute(
+            "refusal",
+            failure_kind="unsupported",
+            message=_UNRENDERABLE_MESSAGE,
+        )
     refusal = deterministic_refusal(question)
     if refusal is None:
         return DeterministicRoute("unrecognized")

@@ -1,5 +1,6 @@
 """Invoice totals use document type + number, not line averages."""
 
+from datetime import date
 from unittest.mock import MagicMock
 
 import pytest
@@ -79,7 +80,11 @@ def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
 @pytest.mark.parametrize(
     "branch", ["Almacén principal", "Almacen principal", "sede Almacén"]
 )
-def test_named_store_routes_to_fed_unless_j3_explicit(branch):
+def test_named_store_routes_to_fed_unless_j3_explicit(monkeypatch, branch):
+    monkeypatch.setattr(
+        "business_analyzer.ai.deterministic_sql._business_today",
+        lambda: date(2026, 12, 19),
+    )
     question = f"Ventas por mes de {branch} en 2026"
     vn = _bare_vanna()
     vn._query_cache = MagicMock()

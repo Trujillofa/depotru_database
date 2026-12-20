@@ -197,7 +197,7 @@ def test_catalog_expected_answers_are_deterministic_and_refusals_unified():
         assert classify_business_capability(question) is None, item["id"]
         assert deterministic_sql(question) is not None, item["id"]
         covered += 1
-    assert covered == 448
+    assert covered == 561
 
 
 def test_extended_sql_parses_as_tsql():
@@ -230,8 +230,7 @@ def test_extended_sql_parses_as_tsql():
             2,
         ),
         (
-            "¿Cuál fue la venta sin IVA sin categoría informada en "
-            "noviembre de 2026?",
+            "¿Cuál fue la venta sin IVA sin categoría informada en noviembre de 2026?",
             -20,
         ),
         (

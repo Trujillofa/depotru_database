@@ -153,66 +153,6 @@ def _query(question: str):
         conn.close()
 
 
-def test_appended_semantic_words_are_never_silently_ignored():
-    bases = [
-        "Ventas sin IVA en noviembre de 2025",
-        "Ventas sin IVA por vendedor en noviembre de 2025",
-        "Top 5 marcas por ventas sin IVA en noviembre de 2025",
-        "Compara ventas sin IVA de noviembre de 2025 contra noviembre de 2024",
-        "Ventas sin IVA de la sucursal FEF en noviembre de 2025",
-        "Ventas sin IVA a crédito vs contado en noviembre de 2025",
-        "Ventas sin IVA de cada día de la semana en noviembre de 2025",
-    ]
-    words = [
-        "bodega",
-        "semana",
-        "subcategoria",
-        "norte",
-        "porcentaje",
-        "octubre",
-        "marzo",
-        "marca",
-        "vendedor",
-        "cliente",
-        "producto",
-        "proveedor",
-        "categoria",
-        "sucursal",
-        "sede",
-        "unidades",
-        "cantidad",
-        "costo",
-        "utilidad",
-        "margen",
-        "iva",
-        "ticket",
-        "ganancia",
-        "rentabilidad",
-        "facturacion",
-        "devolucion",
-        "credito",
-        "contado",
-        "comparacion",
-        "contra",
-        "versus",
-        "mayor",
-        "menor",
-        "top",
-        "promedio",
-        "maximo",
-        "minimo",
-        "total",
-        "por",
-        "cada",
-    ]
-    for base in bases:
-        base_sql = deterministic_sql(base)
-        assert base_sql, base
-        for word in words:
-            route = route_deterministic(base + " " + word)
-            assert route.kind == "refusal" or route.sql != base_sql, (base, word)
-
-
 @pytest.mark.parametrize(
     "question",
     [

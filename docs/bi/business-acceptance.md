@@ -17,7 +17,7 @@ On 2026-12-15 a read-only `INFORMATION_SCHEMA` query reported `banco_datos.Fecha
 
 ## Catalog
 
-`business_analyzer.bi_acceptance` holds 517 distinct Spanish questions: 217 permanent questions (144 original plus 73 R31 questions) and an independent 300-question set using closed 2023/2024 windows, authored from the metric definitions rather than from the SQL generator. The R31 set adds relative periods, VAT variants, filtered groups/rankings with names, default-VAT comparisons, and near-miss refusals. Counts below are the minimum and the current catalog:
+`business_analyzer.bi_acceptance` holds 677 distinct Spanish questions: 377 permanent questions (144 original plus 73 R31 and 160 R31.1 questions) and an independent 300-question set using closed 2023/2024 windows, authored from the metric definitions rather than from the SQL generator. The R31 set adds relative periods, VAT variants, filtered groups/rankings with names, default-VAT comparisons, and near-miss refusals. R31.1 adds grouped period/branch comparisons (brand, vendor, category, customer, product, supplier, branch/day where supported), ratio comparisons, renderer-completeness cases, and near-miss refusals. Counts below are the minimum and the current catalog:
 
 | Category | Minimum | Current |
 |---|---|---|
@@ -81,7 +81,7 @@ Live commands require `--confirm-live`. Raw rows stay under `BI_ACCEPTANCE_CACHE
 
 ## What was executed on 2026-12-16
 
-- Offline catalog on 2026-12-19: 517 questions (217 permanent + 300 independent, including the 73 R31 questions), every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
+- Offline catalog on 2026-12-20: 677 questions (377 permanent + 300 independent, including the 73 R31 and 160 R31.1 questions), every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
 - CI-safe pytest on 2026-12-17: 2104 passed, 4 skipped, 36 deselected. The four skips remain the pre-existing formatting tests.
 - One application failover probe on 2026-12-17 calls `ask_nl` with the primary forced down. It does not choose the SQL itself. The supported total, Calle 5 filter, invoice count, and explicit comparison matched independent read-only references. An untaxed comparison and an unsupported question executed no SQL. `local_model=not_invoked`. No amounts were printed.
 - One manager data profile for November 2026, measured on 2026-12-15. Only phase durations were printed. See the operations runbook.

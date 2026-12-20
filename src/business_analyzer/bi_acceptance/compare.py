@@ -125,6 +125,15 @@ _REFERENCE_COLUMNS = {
     "pair": ("valor_a", "valor_b"),
 }
 
+_ENGINE_SCALAR_COLUMNS = {
+    "decimal_sum": ("valor",),
+    "integer": ("valor",),
+    "zero": ("valor",),
+    "ratio": ("valor",),
+    "percentage": ("valor",),
+    "pair": ("valor_a", "valor_b"),
+}
+
 
 def _validated_reference_parts(
     comparison: str, rows: list[Any] | None
@@ -163,18 +172,43 @@ def _validated_reference_parts(
     return parts, None
 
 
-def _engine_numbers(payload: dict[str, Any]) -> list[Decimal]:
+def _validated_engine_parts(
+    comparison: str, payload: dict[str, Any]
+) -> tuple[dict[str, Decimal | None] | None, str | None]:
+    columns = _ENGINE_SCALAR_COLUMNS.get(comparison)
+    if columns is None:
+        return None, "mismatch"
     raw_rows = payload.get("rows")
-    rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
-    found: list[Decimal] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        for value in row.values():
-            parsed = _decimal(value)
-            if parsed is not None:
-                found.append(parsed)
-    return found
+    if not isinstance(raw_rows, list):
+        return None, "malformed"
+    if not raw_rows:
+        return None, "missing_row"
+    if len(raw_rows) != 1:
+        return None, "cardinality"
+    row = raw_rows[0]
+    if not isinstance(row, dict):
+        return None, "malformed"
+    folded = {str(key).lower(): key for key in row}
+    if len(folded) != len(row):
+        return None, "malformed"
+    expected = set(columns)
+    if not expected.issubset(folded):
+        return None, "missing_column"
+    if set(folded) != expected:
+        return None, "unexpected_column"
+    parts: dict[str, Decimal | None] = {}
+    for column in columns:
+        raw = row[folded[column]]
+        if raw is None:
+            if comparison in {"decimal_sum", "zero"} and column == "valor":
+                parts[column] = None
+                continue
+            return None, "null_value"
+        parsed = _decimal(raw)
+        if parsed is None:
+            return None, "malformed"
+        parts[column] = parsed
+    return parts, None
 
 
 def same(left: Decimal | None, right: Decimal | None, *, integer: bool = False) -> bool:
@@ -206,11 +240,19 @@ def _labeled_rows(
     for row in rows:
         if not isinstance(row, dict):
             return [], "malformed"
-        key = row.get("clave", row.get("Clave"))
-        if key is None:
-            return [], "missing_column"
         folded = {str(name).lower(): name for name in row}
-        if "valor" not in folded:
+        if len(folded) != len(row):
+            return [], "malformed"
+        if "clave" not in folded or "valor" not in folded:
+            return [], "missing_column"
+        if set(folded) - {"clave", "valor", "nombre"}:
+            return [], "unexpected_column"
+        if "nombre" in folded:
+            display = row[folded["nombre"]]
+            if display is not None and not isinstance(display, str):
+                return [], "malformed"
+        key = row[folded["clave"]]
+        if key is None:
             return [], "missing_column"
         raw_value = row[folded["valor"]]
         if raw_value is None:
@@ -218,16 +260,50 @@ def _labeled_rows(
         parsed = _decimal(raw_value)
         if parsed is None:
             return [], "malformed"
-        for name, original in folded.items():
-            if name in {"clave", "valor"}:
-                continue
-            if _decimal(row[original]) is not None:
-                return [], "unexpected_value"
         label = str(key).strip().upper()
         if label in seen:
             return [], "duplicate"
         seen.add(label)
         labeled.append((label, parsed))
+    return labeled, None
+
+
+def _labeled_pair_rows(
+    rows: list[Any],
+) -> tuple[list[tuple[str, Decimal, Decimal]], str | None]:
+    labeled: list[tuple[str, Decimal, Decimal]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return [], "malformed"
+        folded = {str(name).lower(): name for name in row}
+        if len(folded) != len(row):
+            return [], "malformed"
+        expected = {"clave", "valor_a", "valor_b"}
+        if not expected.issubset(folded):
+            return [], "missing_column"
+        if set(folded) - expected - {"nombre"}:
+            return [], "unexpected_column"
+        if "nombre" in folded:
+            display = row[folded["nombre"]]
+            if display is not None and not isinstance(display, str):
+                return [], "malformed"
+        key = row[folded["clave"]]
+        if key is None:
+            return [], "missing_column"
+        raw_a = row[folded["valor_a"]]
+        raw_b = row[folded["valor_b"]]
+        if raw_a is None or raw_b is None:
+            return [], "null_value"
+        parsed_a = _decimal(raw_a)
+        parsed_b = _decimal(raw_b)
+        if parsed_a is None or parsed_b is None:
+            return [], "malformed"
+        label = str(key).strip().upper()
+        if label in seen:
+            return [], "duplicate"
+        seen.add(label)
+        labeled.append((label, parsed_a, parsed_b))
     return labeled, None
 
 
@@ -269,6 +345,8 @@ def judge(
         return _judge_ranking(rows, _engine_rows(payload))
     if comparison == "member_set":
         return _judge_members(rows, _engine_rows(payload))
+    if comparison == "grouped_pair":
+        return _judge_grouped_pair(reference_rows, _engine_rows(payload))
     if comparison == "zero":
         return _judge_zero(reference_rows, payload)
     if comparison == "empty":
@@ -279,44 +357,37 @@ def judge(
     if reference_error is not None:
         return _public(False, comparison, reference_error)
     assert parts is not None
-    numbers = _engine_numbers(payload)
+    engine_parts, engine_error = _validated_engine_parts(comparison, payload)
+    if engine_error is not None:
+        return _public(False, comparison, engine_error)
+    assert engine_parts is not None
     if comparison in {"decimal_sum", "integer"}:
         ref = parts.get("valor")
-        got = numbers[0] if len(numbers) == 1 else None
+        got = engine_parts.get("valor")
         # SQL SUM over no matching rows is NULL; only a present `valor` cell
-        # with NULL is normalized, never a missing or malformed reference row.
+        # with NULL is normalized, never a missing or malformed response row.
         if ref is None and comparison == "decimal_sum":
             ref = Decimal(0)
-        if got is None and _single_null_scalar(payload):
+        if got is None and comparison == "decimal_sum":
             got = Decimal(0)
         passed = same(ref, got, integer=comparison == "integer")
         return _public(passed, comparison, "within_tolerance" if passed else "mismatch")
     if comparison in {"ratio", "percentage"}:
-        return _judge_ratio(comparison, parts, numbers)
-    if comparison == "pair":
-        if len(numbers) != 2:
+        got = engine_parts.get("valor")
+        if got is None:
             return _public(False, comparison, "mismatch")
-        passed = same(parts.get("valor_a"), numbers[0]) and same(
-            parts.get("valor_b"), numbers[1]
+        return _judge_ratio(comparison, parts, [got])
+    if comparison == "pair":
+        passed = same(parts.get("valor_a"), engine_parts.get("valor_a")) and same(
+            parts.get("valor_b"), engine_parts.get("valor_b")
         )
         return _public(passed, comparison, "within_tolerance" if passed else "mismatch")
     return _public(False, comparison, "mismatch")
 
 
-def _engine_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _engine_rows(payload: dict[str, Any]) -> list[Any]:
     raw = payload.get("rows")
-    if not isinstance(raw, list):
-        return []
-    return [row for row in raw if isinstance(row, dict)]
-
-
-def _single_null_scalar(payload: dict[str, Any]) -> bool:
-    """SQL SUM over an empty filter can legitimately return one NULL cell."""
-    rows = _engine_rows(payload)
-    if len(rows) != 1:
-        return False
-    folded = {str(key).lower(): value for key, value in rows[0].items()}
-    return "valor" in folded and folded["valor"] is None
+    return raw if isinstance(raw, list) else []
 
 
 def _judge_exclusion(payload: dict[str, Any]) -> dict[str, Any]:
@@ -356,8 +427,34 @@ def _judge_grouped(
     return _public(passed, "grouped", "within_tolerance" if passed else "mismatch")
 
 
+def _judge_grouped_pair(
+    reference_rows: list[dict[str, Any]] | None,
+    engine_rows: list[Any],
+) -> dict[str, Any]:
+    if reference_rows is None:
+        return _public(False, "grouped_pair", "not_run")
+    reference, reference_error = _labeled_pair_rows(reference_rows)
+    produced, produced_error = _labeled_pair_rows(engine_rows)
+    if reference_error or produced_error:
+        return _public(
+            False, "grouped_pair", produced_error or reference_error or "mismatch"
+        )
+    if len(reference) != len(produced):
+        return _public(False, "grouped_pair", "cardinality")
+    reference_map = {key: (a, b) for key, a, b in reference}
+    produced_map = {key: (a, b) for key, a, b in produced}
+    if set(reference_map) != set(produced_map):
+        return _public(False, "grouped_pair", "mismatch")
+    passed = all(
+        same(reference_map[key][0], produced_map[key][0])
+        and same(reference_map[key][1], produced_map[key][1])
+        for key in reference_map
+    )
+    return _public(passed, "grouped_pair", "within_tolerance" if passed else "mismatch")
+
+
 def _judge_ranking(
-    reference_rows: list[dict[str, Any]], engine_rows: list[dict[str, Any]]
+    reference_rows: list[dict[str, Any]], engine_rows: list[Any]
 ) -> dict[str, Any]:
     """Order is significant. Equal values tie-break by clave ascending."""
     reference, reference_error = _labeled_rows(reference_rows)
@@ -398,14 +495,16 @@ def _member_keys(rows: list[Any]) -> tuple[list[str], str | None]:
     for row in rows:
         if not isinstance(row, dict):
             return [], "malformed"
-        key = row.get("clave", row.get("Clave"))
+        folded = {str(name).lower(): name for name in row}
+        if len(folded) != len(row):
+            return [], "malformed"
+        if "clave" not in folded:
+            return [], "missing_column"
+        if set(folded) != {"clave"}:
+            return [], "unexpected_column"
+        key = row[folded["clave"]]
         if key is None:
             return [], "missing_column"
-        for name, value in row.items():
-            if str(name).lower() == "clave":
-                continue
-            if isinstance(value, str) and not str(name).lower().startswith("id"):
-                return [], "unexpected_value"
         label = str(key).strip().upper()
         if label in seen:
             return [], "duplicate"
@@ -421,13 +520,16 @@ def _judge_zero(
     if reference_error is not None:
         return _public(False, "zero", reference_error)
     assert parts is not None
-    numbers = _engine_numbers(payload)
+    engine_parts, engine_error = _validated_engine_parts("zero", payload)
+    if engine_error is not None:
+        return _public(False, "zero", engine_error)
+    assert engine_parts is not None
     ref = parts.get("valor")
     # A present NULL `valor` cell from SQL SUM can represent an empty sum.
     if ref is None:
         ref = Decimal(0)
-    got = numbers[0] if len(numbers) == 1 else None
-    if got is None and _single_null_scalar(payload):
+    got = engine_parts.get("valor")
+    if got is None:
         got = Decimal(0)
     passed = ref == Decimal(0) and got == Decimal(0)
     return _public(passed, "zero", "within_tolerance" if passed else "mismatch")

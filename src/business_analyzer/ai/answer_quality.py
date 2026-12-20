@@ -209,6 +209,95 @@ def _branch_presentation(plan) -> dict[str, Any] | None:
     return None
 
 
+_GROUPING_LABELS = {
+    "branch": "sucursal",
+    "brand": "marca",
+    "supplier": "proveedor",
+    "vendor": "vendedor",
+    "product": "producto",
+    "category": "categoría",
+    "customer": "cliente",
+    "day": "día",
+    "month": "mes",
+    "weekday": "día de la semana",
+    "credit_cash": "crédito/contado",
+    "document_type": "tipo de documento",
+}
+
+_METRIC_LABELS = {
+    "sales": "ventas",
+    "cost": "costo",
+    "profit": "utilidad bruta",
+    "tax": "IVA",
+    "quantity": "cantidad",
+    "quantity_negative": "cantidad negativa",
+    "margin": "margen bruto",
+    "ticket": "ticket promedio",
+    "returns": "devoluciones",
+    "count_documents": "documentos",
+    "count_invoices": "facturas",
+    "count_sales": "ventas (conteo)",
+    "customers": "clientes distintos",
+    "vendors_distinct": "vendedores distintos",
+    "brands_distinct": "marcas distintas",
+    "categories_distinct": "categorías distintas",
+    "subcategories_distinct": "subcategorías distintas",
+    "special": "consulta especial",
+}
+
+_VAT_LABELS = {
+    "sin_iva": "sin IVA",
+    "con_iva": "con IVA",
+    "iva": "IVA",
+    "no_indicado": "sin base de IVA indicada",
+}
+
+
+def _comparison_presentation(plan) -> dict[str, Any] | None:
+    if plan is None or not plan.comparison:
+        return None
+    if plan.comparison == "period":
+        labels = [period.label for period in plan.periods]
+    elif plan.comparison == "branches" and plan.branch_comparison:
+        labels = [_BRANCH_LABELS.get(code, code) for code in plan.branch_comparison]
+    else:
+        labels = []
+    return {"kind": plan.comparison, "labels": labels}
+
+
+def _applied_filters(plan) -> list[dict[str, Any]]:
+    if plan is None:
+        return []
+    result: list[dict[str, Any]] = []
+    for item in plan.filters:
+        if item.kind == "sql":
+            result.append({"kind": "sql", "expression": item.value})
+            continue
+        if item.kind in {"branch", "branch_in"}:
+            values = [
+                _BRANCH_LABELS.get(code, code)
+                for code in (
+                    item.value.split(",") if item.kind == "branch_in" else [item.value]
+                )
+            ]
+            result.append(
+                {
+                    "kind": item.kind,
+                    "value": ", ".join(values),
+                    "negative": bool(item.negative),
+                }
+            )
+            continue
+        result.append(
+            {
+                "kind": item.kind,
+                "value": item.value,
+                "negative": bool(item.negative),
+            }
+        )
+    return result
+
+
 def _limitations(plan, kind: str | None) -> list[str]:
     notes = [
         "Zona horaria de negocio: America/Bogota.",
@@ -228,8 +317,14 @@ def _limitations(plan, kind: str | None) -> list[str]:
                     date.fromisoformat(period.end) - timedelta(days=1)
                 ).isoformat()
                 notes.append(f"Periodo en curso: datos hasta {end_date}.")
+        if plan.grouping:
+            label = _GROUPING_LABELS.get(plan.grouping, plan.grouping)
+            notes.append(f"Agrupación: {label}.")
         if plan.rank_n is not None:
             notes.append(f"Límite de resultados: {plan.rank_n}.")
+            metric = _METRIC_LABELS.get(plan.metric, plan.metric)
+            vat = _VAT_LABELS.get(plan.vat_basis, plan.vat_basis)
+            notes.append(f"Criterio: primeros {plan.rank_n} por {metric} ({vat}).")
             if plan.rank_default_size:
                 notes.append(
                     f"Se muestran los primeros {plan.rank_n} resultados por defecto."
@@ -313,16 +408,46 @@ def present_answer(
         out["failure_kind"] = kind
     if plan is None and question:
         plan = _plan_for_question(question)
+    truncated = bool(out.get("truncated"))
+    response_limit = out.get("row_limit")
+    if not isinstance(response_limit, int):
+        response_limit = plan.rank_n if plan is not None else None
+    limitations = _limitations(plan, kind)
+    if truncated:
+        limitations.append(
+            "La respuesta está truncada y no representa el conjunto completo de filas."
+        )
     out["presentation"] = {
         "answer": answer,
         "period": _period_presentation(plan),
         "currency": "COP",
+        "metric": plan.metric if plan is not None else None,
+        "metric_label": (
+            _METRIC_LABELS.get(plan.metric, plan.metric) if plan is not None else None
+        ),
+        "grouping": (
+            {
+                "key": plan.grouping,
+                "label": _GROUPING_LABELS.get(plan.grouping, plan.grouping),
+            }
+            if plan is not None and plan.grouping
+            else None
+        ),
+        "comparison": _comparison_presentation(plan),
         "vat_basis": plan.vat_basis if plan is not None else "no_indicado",
+        "vat_basis_label": _VAT_LABELS.get(
+            plan.vat_basis if plan is not None else "no_indicado",
+            "no_indicado",
+        ),
         "branch": _branch_presentation(plan),
-        "row_limit": plan.rank_n if plan is not None else None,
+        "row_limit": response_limit,
+        "row_count": out.get("row_count"),
+        "total_row_count": out.get("total_row_count"),
+        "truncated": truncated,
         "filters": {
             "document_exclusions": ["XY", "AS", "TS", "YX", "ISC"],
             "timezone": BUSINESS_TIMEZONE,
+            "applied": _applied_filters(plan),
         },
         "baseline": None,
         "interpretation": (
@@ -331,7 +456,7 @@ def present_answer(
             in {"ai", "database", "auth", "invalid_sql", "timeout", "unsupported"}
             else "La cifra proviene de las filas ejecutadas, no de una estimación."
         ),
-        "limitations": _limitations(plan, kind),
+        "limitations": limitations,
     }
     return out
 
