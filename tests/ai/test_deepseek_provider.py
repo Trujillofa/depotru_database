@@ -99,7 +99,6 @@ def test_groq_retrieval_budget_is_provider_specific():
     for provider, expected in (("groq", {"n_results_sql": 2}), ("grok", {})):
         with (
             patch.object(llm.Config, "AI_PROVIDER", provider),
-            patch.object(llm, "create_query_cache"),
             patch.object(llm, "_resolve_create_ai_client") as factory,
             patch.object(
                 llm.ChromaDB_VectorStore, "__init__", return_value=None

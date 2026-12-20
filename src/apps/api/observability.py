@@ -9,10 +9,13 @@ recorded labels cannot carry PII.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict
 
 from depotru_tools.latency import get_latency_recorder
+
+logger = logging.getLogger("apps.api.bff")
 
 # Fixed label map: any other path collapses into ``http.other`` so metric
 # cardinality is bounded by this repository, not by caller input.
@@ -21,6 +24,7 @@ PATH_LABELS = {
     "/v1/assistant/chat": "http.assistant_chat",
     "/v1/health": "http.v1_health",
     "/v1/metrics/latency": "http.metrics_latency",
+    "/v1/bi/reports/manager": "http.bi_manager",
     "/healthz": "http.healthz",
 }
 
@@ -54,10 +58,30 @@ class LatencyMiddleware:
                 status_code = int(message.get("status") or 0)
             await send(message)
 
+        error_name = ""
         try:
             await self.app(scope, receive, send_wrapper)
+        except BaseException as exc:
+            error_name = type(exc).__name__
+            raise
         finally:
+            duration_ms = (time.perf_counter() - started) * 1000.0
             recorder.gauge_dec("http.active")
-            recorder.observe(label, (time.perf_counter() - started) * 1000.0)
+            recorder.observe(label, duration_ms)
             if status_code:
                 recorder.count(f"{label}.{status_code // 100}xx")
+            # Fixed labels only: no path, query, actor, body or credential data.
+            # Slow/failed manager requests become diagnosable without PII.
+            if (
+                label == "http.bi_manager"
+                or status_code >= 500
+                or duration_ms >= 10_000
+                or error_name
+            ):
+                logger.warning(
+                    "bff_request label=%s status=%s duration_ms=%.0f error=%s",
+                    label,
+                    status_code,
+                    round(duration_ms),
+                    error_name or "none",
+                )

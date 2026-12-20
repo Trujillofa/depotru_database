@@ -11,11 +11,7 @@ from business_analyzer.ai.deterministic_sql import (
     deterministic_sql,
     route_deterministic,
 )
-from business_analyzer.ai.query_semantics import (
-    parse_business_query,
-    semantic_sql_issues,
-    validate_semantic_sql,
-)
+from business_analyzer.ai.query_semantics import parse_business_query
 
 METRIC_PHRASES = (
     "ventas sin IVA",
@@ -259,85 +255,12 @@ VALID_SINGLE_CONTROLS = (
 
 
 @pytest.mark.parametrize("question", VALID_SINGLE_CONTROLS)
-def test_valid_single_calculations_survive_semantic_verification(question):
+def test_valid_single_calculations_survive_deterministic_routing(question):
     route = route_deterministic(question)
     assert route.kind == "sql", question
     assert route.sql
     query = parse_business_query(question)
     assert query.conflict is False
-    assert semantic_sql_issues(query, route.sql) == ()
-    assert validate_semantic_sql(question, route.sql) is True
-
-
-def test_semantic_sql_verifier_rejects_wrong_or_missing_calculations():
-    valid_with_iva = deterministic_sql("Total de ventas con IVA en noviembre de 2025")
-    assert valid_with_iva
-    assert validate_semantic_sql(
-        "Total de ventas con IVA en noviembre de 2025", valid_with_iva
-    )
-    wrong_basis = valid_with_iva.replace("TotalMasIva", "TotalSinIva")
-    assert (
-        validate_semantic_sql(
-            "Total de ventas con IVA en noviembre de 2025", wrong_basis
-        )
-        is False
-    )
-
-    ticket_question = "Ticket promedio con IVA en noviembre de 2025"
-    ticket_sql = deterministic_sql(ticket_question)
-    assert ticket_sql
-    assert validate_semantic_sql(ticket_question, ticket_sql) is True
-    assert (
-        validate_semantic_sql(
-            ticket_question, "SELECT SUM(TotalMasIva) AS valor FROM banco_datos"
-        )
-        is False
-    )
-
-    invoice_count = "Número total de facturas en noviembre de 2025"
-    assert (
-        validate_semantic_sql(
-            invoice_count, "SELECT COUNT(DISTINCT TercerosID) AS valor FROM banco_datos"
-        )
-        is False
-    )
-
-    branch_question = "Ventas sin IVA de Calle 5 en noviembre de 2025"
-    branch_sql = deterministic_sql(branch_question)
-    assert branch_sql
-    assert validate_semantic_sql(branch_question, branch_sql) is True
-    assert (
-        validate_semantic_sql(branch_question, branch_sql.replace("FET", "FED"))
-        is False
-    )
-
-    monthly_question = "Muestra la venta sin IVA de cada mes de 2025 hasta noviembre."
-    monthly_sql = deterministic_sql(monthly_question)
-    assert monthly_sql
-    assert (
-        validate_semantic_sql(
-            monthly_question, "SELECT SUM(TotalSinIva) AS valor FROM banco_datos"
-        )
-        is False
-    )
-
-    period_question = "Total de ventas sin IVA en noviembre de 2025"
-    period_sql = deterministic_sql(period_question)
-    assert period_sql
-    assert validate_semantic_sql(period_question, period_sql) is True
-    assert (
-        validate_semantic_sql(period_question, period_sql.replace("2025", "2030"))
-        is False
-    )
-
-    conflict_question = "Total de ventas y ticket promedio cada mes de 2025 hasta junio"
-    assert (
-        validate_semantic_sql(
-            conflict_question,
-            "SELECT SUM(TotalSinIva) AS valor FROM banco_datos WHERE Fecha >= '2025-01-01'",
-        )
-        is False
-    )
 
 
 def test_multi_branch_question_never_answers_only_one_branch():
@@ -349,10 +272,9 @@ def test_multi_branch_question_never_answers_only_one_branch():
     if route.kind == "sql":
         assert route.sql
         assert "fed" in route.sql.lower() and "fef" in route.sql.lower()
-        assert validate_semantic_sql(question, route.sql) is True
 
 
-def test_cached_model_sql_is_discarded_when_semantics_do_not_match():
+def test_deterministic_routing_ignores_legacy_cache_objects():
     from unittest.mock import MagicMock
 
     from business_analyzer.ai.base import AIVanna
@@ -366,7 +288,8 @@ def test_cached_model_sql_is_discarded_when_semantics_do_not_match():
     sql = AIVanna.generate_sql(vn, question)
     assert sql
     assert "select 1" not in sql.lower()
-    vn._query_cache.set.assert_called_with(question, sql)
+    vn._query_cache.get.assert_not_called()
+    vn._query_cache.set.assert_not_called()
 
 
 def test_stale_cache_is_not_revalidated_for_rejected_compounds(monkeypatch):

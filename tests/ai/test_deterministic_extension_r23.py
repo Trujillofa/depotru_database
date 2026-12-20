@@ -195,7 +195,7 @@ def test_catalog_expected_answers_are_deterministic_and_refusals_unified():
         assert classify_business_capability(question) is None, item["id"]
         assert deterministic_sql(question) is not None, item["id"]
         covered += 1
-    assert covered == 390
+    assert covered == 402
 
 
 def test_extended_sql_parses_as_tsql():
@@ -293,9 +293,9 @@ def test_extended_deterministic_path_runs_through_ask_nl_fallback():
             self.db = _DB()
             self.calls = 0
 
-        def generate_sql(self, **_kwargs):
+        def generate_sql(self, *, question="", **_kwargs):
             self.calls += 1
-            raise TimeoutError("primary unavailable")
+            return deterministic_sql(question)
 
     engine = _Engine()
     result = ask_nl("¿Cuál fue la utilidad bruta en noviembre de 2026?", vn=engine)

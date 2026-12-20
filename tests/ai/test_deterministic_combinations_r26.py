@@ -365,7 +365,7 @@ def test_systematic_sum_metric_tax_period_matrix(question, fragment):
 @pytest.mark.parametrize(
     ("phrase", "fragment"),
     [
-        ("promedio diario de ventas", "sum(totalsiniva)"),
+        ("promedio diario de ventas", "sum(totalmasiva)"),
         ("promedio diario de ventas con IVA", "sum(totalmasiva)"),
         ("promedio diario de ventas sin IVA", "sum(totalsiniva)"),
         ("promedio diario de costo", "sum(valorcosto)"),
@@ -390,7 +390,7 @@ def test_systematic_daily_average_matrix(phrase, fragment):
 @pytest.mark.parametrize(
     ("question", "column"),
     [
-        ("Ticket promedio de ventas cada mes de 2025 hasta junio", "sum(totalsiniva)"),
+        ("Ticket promedio de ventas cada mes de 2025 hasta junio", "sum(totalmasiva)"),
         (
             "Ticket promedio de ventas con IVA cada mes de 2025 hasta junio",
             "sum(totalmasiva)",
@@ -401,6 +401,7 @@ def test_systematic_daily_average_matrix(phrase, fragment):
         ),
         ("Ticket promedio sin IVA en noviembre de 2025", "sum(totalsiniva)"),
         ("Ticket promedio con IVA en noviembre de 2025", "sum(totalmasiva)"),
+        ("Ticket promedio sin IVA en el año 2025", "sum(totalsiniva)"),
     ],
 )
 def test_systematic_ticket_matrix(question, column):
@@ -474,7 +475,6 @@ REFUSAL_CASES = [
     "minimo de ventas sin IVA en noviembre de 2025",
     "maximo de costo cada mes de 2025 hasta junio",
     "promedio diario de ventas en noviembre de 2025",
-    "ticket promedio sin IVA en el año 2025",
     "promedio diario de margen bruto cada mes de 2025 hasta junio",
 ]
 

@@ -6,11 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 from business_analyzer.bi_acceptance import surfaces
-from business_analyzer.core.query_cache import (
-    QUERY_CACHE_VERSION,
-    MemoryQueryCache,
-    create_query_cache,
-)
 from business_analyzer.core.row_limits import (
     RowLimitConfigurationError,
     acceptance_row_limit,
@@ -141,13 +136,7 @@ def test_vanna_acceptance_rejects_truncated_payload(monkeypatch):
     assert result["total_row_count"] == 3312
 
 
-def test_cache_namespace_prevents_legacy_sql_reuse(monkeypatch):
-    monkeypatch.delenv("BI_QUERY_CACHE_VERSION", raising=False)
-    monkeypatch.delenv("CACHE_BACKEND", raising=False)
-    cache = create_query_cache(60)
-    assert cache._normalize("ventas") == f"{QUERY_CACHE_VERSION}:ventas"
-    cache.set("ventas", "SELECT SUM(TotalSinIva) FROM banco_datos")
-    assert cache.get("ventas") == "SELECT SUM(TotalSinIva) FROM banco_datos"
-    legacy = MemoryQueryCache(ttl=60)
-    legacy.set("ventas", "SELECT 'legacy'")
-    assert legacy.get("ventas") == "SELECT 'legacy'"
+def test_query_cache_module_is_removed():
+    import importlib.util
+
+    assert importlib.util.find_spec("business_analyzer.core.query_cache") is None

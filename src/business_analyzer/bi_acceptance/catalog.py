@@ -1366,6 +1366,201 @@ WHERE {period}
             metric_id="devoluciones",
         ),
     ]
+    extra.extend(
+        [
+            _q(
+                "group-branch-con-iva",
+                "branch_sales",
+                "¿Cuál fue la venta con IVA de cada sucursal en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT DocumentosCodigo AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY DocumentosCodigo
+""",
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "group-vendor-con-iva",
+                "branch_sales",
+                "¿Cuál fue la venta con IVA de cada vendedor en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT COALESCE(CONVERT(varchar(40), vendedor_codigo), 'SIN VENDEDOR') AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY COALESCE(CONVERT(varchar(40), vendedor_codigo), 'SIN VENDEDOR')
+""",
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "group-brand-sin-iva",
+                "supplier_brand",
+                "¿Cuál fue la venta sin IVA de cada marca en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT marca AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY marca
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "group-supplier-sin-iva",
+                "supplier_brand",
+                "¿Cuál fue la venta sin IVA de cada proveedor en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT UPPER(LTRIM(RTRIM(proveedor))) AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY UPPER(LTRIM(RTRIM(proveedor)))
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "group-category-con-iva",
+                "product_category",
+                "¿Cuál fue la venta con IVA de cada categoría en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT categoria AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY categoria
+""",
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "group-day-con-iva",
+                "sales_history",
+                "¿Cuál fue la venta con IVA de cada día en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT CONVERT(varchar(10), Fecha, 120) AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY CONVERT(varchar(10), Fecha, 120)
+ORDER BY CONVERT(varchar(10), Fecha, 120) ASC
+""",
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "weekday-group-sin-iva",
+                "sales_history",
+                "¿Cuál fue la venta sin IVA de cada día de la semana en noviembre de 2026?",
+                "grouped",
+                sql=f"""
+SELECT CASE (((DATEDIFF(day, CAST('19000101' AS date), Fecha) % 7 + 7) % 7))
+         WHEN 0 THEN 'Lunes' WHEN 1 THEN 'Martes'
+         WHEN 2 THEN 'Miércoles' WHEN 3 THEN 'Jueves'
+         WHEN 4 THEN 'Viernes' WHEN 5 THEN 'Sábado'
+         WHEN 6 THEN 'Domingo' END AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND {EXCLUSIONS}
+GROUP BY ((DATEDIFF(day, CAST('19000101' AS date), Fecha) % 7 + 7) % 7)
+ORDER BY ((DATEDIFF(day, CAST('19000101' AS date), Fecha) % 7 + 7) % 7) ASC
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "weekday-monday-sin-iva",
+                "sales_history",
+                "¿Cuál fue la venta sin IVA de los lunes de noviembre de 2026?",
+                "decimal_sum",
+                sql=_sum(
+                    "TotalSinIva",
+                    f"{period} AND ((DATEDIFF(day, CAST('19000101' AS date), "
+                    "Fecha) % 7 + 7) % 7) = 0",
+                ),
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "rank-vendor-con-iva",
+                "branch_sales",
+                "¿Cuáles son los cinco vendedores con mayor venta con IVA en noviembre de 2026?",
+                "ranking",
+                sql=f"""
+SELECT TOP 5 CONVERT(varchar(40), vendedor_codigo) AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY CONVERT(varchar(40), vendedor_codigo)
+ORDER BY valor DESC, clave ASC
+""",
+                metric_id="ventas_con_iva",
+            ),
+            _q(
+                "rank-product-quantity",
+                "product_category",
+                "¿Cuáles son los cinco productos con mayor cantidad vendida en noviembre de 2026?",
+                "ranking",
+                sql=f"""
+SELECT TOP 5 ArticulosCodigo AS clave,
+       CAST(SUM(Cantidad) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND ArticulosCodigo IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY ArticulosCodigo
+ORDER BY valor DESC, clave ASC
+""",
+                metric_id="cantidad_neta",
+            ),
+            _q(
+                "rank-brand-sin-iva",
+                "supplier_brand",
+                "¿Cuáles son las cinco marcas con mayor venta sin IVA en noviembre de 2026?",
+                "ranking",
+                sql=f"""
+SELECT TOP 5 marca AS clave,
+       CAST(SUM(TotalSinIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND NULLIF(LTRIM(RTRIM(marca)), '') IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY marca
+ORDER BY valor DESC, clave ASC
+""",
+                metric_id="ventas_sin_iva",
+            ),
+            _q(
+                "rank-customer-con-iva",
+                "customer",
+                "¿Cuáles son los cinco clientes con mayor venta con IVA en noviembre de 2026?",
+                "ranking",
+                sql=f"""
+SELECT TOP 5 TercerosID AS clave,
+       CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor
+FROM banco_datos
+WHERE {period}
+  AND TercerosID IS NOT NULL
+  AND {EXCLUSIONS}
+GROUP BY TercerosID
+ORDER BY valor DESC, clave ASC
+""",
+                metric_id="ventas_con_iva",
+            ),
+        ]
+    )
     for qid, category, question in unavailable:
         extra.append(
             _q(

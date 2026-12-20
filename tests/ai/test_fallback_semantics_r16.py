@@ -15,9 +15,11 @@ class _Engine:
         self.db = database
         self.calls = 0
 
-    def generate_sql(self, **_kwargs):
+    def generate_sql(self, *, question="", **_kwargs):
         self.calls += 1
-        raise TimeoutError("primary unavailable")
+        from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+        return deterministic_sql(question)
 
 
 def _freeze(monkeypatch, today=TODAY):
@@ -145,11 +147,6 @@ def test_negative_brand_filter_drops_that_brand(monkeypatch):
         "Ventas sin IVA en noviembre 2026 excepto Calle 5",
         "Ventas sin IVA en noviembre 2026 excluyendo una marca",
         "Ventas sin IVA de noviembre 2026 por factura",
-        "Ventas sin IVA de noviembre 2026 por cliente",
-        "Ventas sin IVA de noviembre 2026 por producto",
-        "Ventas sin IVA de noviembre 2026 por vendedor",
-        "Ventas sin IVA de noviembre 2026 por categoría",
-        "Ventas sin IVA de noviembre 2026 por sede",
         "Ventas sin IVA de enero 2028",
         "Ventas sin IVA de Calle 5 y del almacén principal en noviembre 2026",
         "Ventas sin IVA 15 en noviembre 2026",
@@ -174,7 +171,8 @@ def test_the_current_month_is_not_a_closed_month(monkeypatch):
     )
     assert result["ok"] is False
     assert database.sql == []
-    assert engine.calls == 1
+    assert engine.calls == 0
+    assert result["failure_kind"] in {"unsupported", "ambiguous"}
 
 
 def test_a_closed_month_still_answers(monkeypatch):

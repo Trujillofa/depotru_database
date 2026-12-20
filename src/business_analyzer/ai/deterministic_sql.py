@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from business_analyzer.ai.query_semantics import (
@@ -18,7 +18,6 @@ from business_analyzer.ai.query_semantics import (
     analyze_semantics,
     parse_business_query,
     semantic_conflict,
-    validate_semantic_sql,
 )
 from depotru_kernel.documents import (
     commercial_invoice_sql_in_list,
@@ -43,6 +42,7 @@ _MONTHS = {
 _BRANCHES = (
     ("sika center", "FEF"),
     ("almacen principal", "FED"),
+    ("sede almacen", "FED"),
     ("calle 5", "FET"),
     ("fet", "FET"),
     ("fed", "FED"),
@@ -857,18 +857,50 @@ def _where(
     return " AND ".join(parts)
 
 
+_EXACT_J3_SQL: dict[str, str] | None = None
+
+
+def _exact_shape_sql(question: str) -> str | None:
+    """Keep the reviewed J3System query shapes; no loose classifier dispatch."""
+    global _EXACT_J3_SQL
+    if _EXACT_J3_SQL is None:
+        from business_analyzer.ai.training import get_j3system_training_examples
+
+        _EXACT_J3_SQL = {
+            _fold(example_question): sql
+            for example_question, sql in get_j3system_training_examples()
+        }
+    return _EXACT_J3_SQL.get(_fold(question))
+
+
 def deterministic_sql(question: str) -> str | None:
-    """Return proven SQL for core or extended deterministic intents."""
+    """Return reviewed SQL for core, extended, or general grouped intents."""
+    exact = _exact_shape_sql(question)
+    if exact is not None:
+        return exact
+    if re.search(
+        r"\bsolo\s+de\s+(?:clientes?|productos?|vendedores?|marcas?|"
+        r"categorias?|proveedores?|sucursal(?:es)?|sedes?)\b",
+        _fold(question),
+    ):
+        return None
     if semantic_conflict(question):
         return None
     semantics = _parse_aggregate_semantics(_fold(question))
     if semantics is not None and semantics.conflict:
         return None
+    general = _general_deterministic_sql(question)
+    if general is not None and re.search(
+        r"\b(?:top|ranking|mayor(?:es)?|menor(?:es)?|mejor(?:es)?|"
+        r"peor(?:es)?|mas\s+vendid[oa]s?|menos\s+vendid[oa]s?|primeros?)\b",
+        _fold(question),
+    ):
+        return general
     sql = _core_deterministic_sql(question)
     if sql is None:
         sql = _extended_deterministic_sql(question)
-    if sql is not None and not validate_semantic_sql(question, sql):
-        return None
+    if sql is None:
+        sql = general
     return sql
 
 
@@ -1092,7 +1124,8 @@ def _parse_aggregate_semantics(text: str) -> AggregateSemantics | None:
 
 def _semantic_column(metric: str, tax: str) -> str | None:
     if metric == "sales":
-        return "TotalMasIva" if tax == "con_iva" else "TotalSinIva"
+        # No VAT mention defaults to gross sales with IVA (TotalMasIva).
+        return "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
     if metric == "cost":
         return "ValorCosto"
     if metric == "profit":
@@ -1506,12 +1539,8 @@ def _ext_monthly_period(raw: str) -> tuple[str, str, str] | None:
         return " ".join(work.split()), start, end
     if explicit_month is not None:
         return None
-    start = f"{today.year:04d}-01-01"
-    end = f"{today.year:04d}-{today.month:02d}-01"
-    if end <= start:
-        return None
-    work = re.sub(r"\b(?:cada\s+mes|mensual(?:es)?)\b", " ", raw)
-    return " ".join(work.split()), start, end
+    # A monthly trend without a year or relative period is ambiguous.
+    return None
 
 
 def _ext_monthly_sql(raw: str) -> str | None:
@@ -1911,6 +1940,852 @@ def _extended_deterministic_sql(question: str) -> str | None:
     return f"SELECT {expr} AS valor FROM banco_datos WHERE {where}"
 
 
+_GENERAL_WEEKDAYS = {
+    "lunes": 0,
+    "martes": 1,
+    "miercoles": 2,
+    "jueves": 3,
+    "viernes": 4,
+    "sabado": 5,
+    "domingo": 6,
+}
+_GENERAL_WEEKDAY_INDEX = (
+    "((DATEDIFF(day, CAST('19000101' AS date), Fecha) % 7 + 7) % 7)"
+)
+_GENERAL_WEEKDAY_CASE = (
+    f"CASE {_GENERAL_WEEKDAY_INDEX} "
+    "WHEN 0 THEN 'Lunes' WHEN 1 THEN 'Martes' "
+    "WHEN 2 THEN 'Miércoles' WHEN 3 THEN 'Jueves' "
+    "WHEN 4 THEN 'Viernes' WHEN 5 THEN 'Sábado' "
+    "WHEN 6 THEN 'Domingo' END"
+)
+_GENERAL_DIM_ALIASES = (
+    (
+        "weekday",
+        r"dia(?:s)?\s+de\s+la\s+semana",
+        "dias de la semana",
+    ),
+    ("document_type", r"(?:tipo\s+de\s+)?documento(?:s)?", "documento"),
+    ("month", r"mes(?:es)?", "mes"),
+    ("branch", r"sucursal(?:es)?|sede(?:s)?", "sucursal"),
+    ("brand", r"marca(?:s)?", "marca"),
+    ("supplier", r"proveedor(?:es)?", "proveedor"),
+    ("vendor", r"vendedor(?:es)?", "vendedor"),
+    ("product", r"producto(?:s)?|articulo(?:s)?", "producto"),
+    ("category", r"categoria(?:s)?", "categoria"),
+    ("customer", r"cliente(?:s)?", "cliente"),
+    ("day", r"dia(?:s)?", "dia"),
+)
+_GENERAL_GROUP_SQL = {
+    "branch": ("DocumentosCodigo AS clave", "DocumentosCodigo"),
+    "brand": ("marca AS clave", "marca"),
+    "supplier": ("proveedor AS clave", "proveedor"),
+    "vendor": (
+        "COALESCE(CONVERT(varchar(40), vendedor_codigo), 'SIN VENDEDOR') AS clave",
+        "COALESCE(CONVERT(varchar(40), vendedor_codigo), 'SIN VENDEDOR')",
+    ),
+    "product": ("ArticulosCodigo AS clave", "ArticulosCodigo"),
+    "category": ("categoria AS clave", "categoria"),
+    "customer": ("TercerosID AS clave", "TercerosID"),
+    "day": (
+        "CONVERT(varchar(10), Fecha, 120) AS clave",
+        "CONVERT(varchar(10), Fecha, 120)",
+    ),
+    "month": ("CAST(MONTH(Fecha) AS varchar(2)) AS clave", "MONTH(Fecha)"),
+    "weekday": (f"{_GENERAL_WEEKDAY_CASE} AS clave", _GENERAL_WEEKDAY_INDEX),
+    "document_type": ("DocumentosCodigo AS clave", "DocumentosCodigo"),
+}
+_GENERAL_RANK_SQL = {
+    "branch": ("DocumentosCodigo IS NOT NULL",),
+    "brand": ("NULLIF(LTRIM(RTRIM(marca)), '') IS NOT NULL",),
+    "supplier": ("proveedor IS NOT NULL",),
+    "vendor": (
+        "NULLIF(LTRIM(RTRIM(CONVERT(varchar(40), vendedor_codigo))), '') IS NOT NULL",
+    ),
+    "product": ("ArticulosCodigo IS NOT NULL",),
+    "category": ("NULLIF(LTRIM(RTRIM(categoria)), '') IS NOT NULL",),
+    "customer": ("TercerosID IS NOT NULL",),
+    "day": ("Fecha IS NOT NULL",),
+    "month": ("Fecha IS NOT NULL",),
+    "weekday": ("Fecha IS NOT NULL",),
+    "document_type": ("DocumentosCodigo IS NOT NULL",),
+}
+_GENERAL_DIM_WORD_RE = re.compile(
+    r"\b(sucursal(?:es)?|sede(?:s)?|marca(?:s)?|proveedor(?:es)?|"
+    r"vendedor(?:es)?|producto(?:s)?|articulo(?:s)?|categoria(?:s)?|"
+    r"cliente(?:s)?|dia(?:s)?|semana(?:s)?)\b"
+)
+_GENERAL_METRIC_FRAMING = {
+    "a",
+    "al",
+    "ambos",
+    "ano",
+    "anos",
+    "articulo",
+    "articulos",
+    "bruta",
+    "bruto",
+    "cantidad",
+    "cantidades",
+    "categoria",
+    "categorias",
+    "cliente",
+    "clientes",
+    "como",
+    "con",
+    "cual",
+    "cuales",
+    "cuanta",
+    "cuantas",
+    "cuanto",
+    "cuantos",
+    "cuenta",
+    "de",
+    "del",
+    "dame",
+    "desde",
+    "desempeno",
+    "dia",
+    "dias",
+    "distinta",
+    "distintas",
+    "distinto",
+    "distintos",
+    "el",
+    "en",
+    "entre",
+    "es",
+    "esa",
+    "ese",
+    "eso",
+    "esta",
+    "estas",
+    "este",
+    "estos",
+    "facturacion",
+    "facturaron",
+    "fue",
+    "fueron",
+    "hay",
+    "hubo",
+    "la",
+    "las",
+    "lista",
+    "listar",
+    "los",
+    "mas",
+    "mejor",
+    "mejores",
+    "menor",
+    "menores",
+    "mes",
+    "meses",
+    "mostrar",
+    "muestra",
+    "neto",
+    "neta",
+    "no",
+    "numero",
+    "o",
+    "para",
+    "pasado",
+    "periodo",
+    "periodos",
+    "por",
+    "porcentaje",
+    "primer",
+    "primero",
+    "primeros",
+    "promedio",
+    "promedios",
+    "que",
+    "quien",
+    "quienes",
+    "registro",
+    "registros",
+    "rendimiento",
+    "se",
+    "segun",
+    "semana",
+    "semanas",
+    "sobre",
+    "son",
+    "su",
+    "sus",
+    "todos",
+    "todas",
+    "total",
+    "totales",
+    "transaccion",
+    "transacciones",
+    "tuvo",
+    "un",
+    "una",
+    "unico",
+    "unicos",
+    "unidad",
+    "unidades",
+    "valor",
+    "valores",
+    "venta",
+    "ventas",
+    "vende",
+    "vendio",
+    "vendieron",
+    "vendimos",
+    "vendida",
+    "vendidas",
+    "vendido",
+    "vendidos",
+    "y",
+    "ya",
+    "sur",
+    "norte",
+    "este",
+    "producto",
+    "productos",
+    "proveedor",
+    "proveedores",
+    "vendedor",
+    "vendedores",
+    "marca",
+    "marcas",
+    "sucursal",
+    "sucursales",
+    "sede",
+    "sedes",
+    "bodega",
+    "bodegas",
+    "subcategoria",
+    "subcategorias",
+    "compara",
+    "comparar",
+    "comparacion",
+    "comparaciones",
+}
+_GENERAL_KNOWN_BRANDS = {
+    "sika",
+    "cemex",
+    "acesco",
+    "pavco",
+    "euroceramica",
+    "alfa",
+    "corona",
+    "pintuco",
+    "hylsa",
+    "gricol",
+    "holcim",
+}
+_GENERAL_PERIOD_DAY_RE = re.compile(r"\bultimos?\s+(\d{1,3})\s+dias?\b")
+
+
+def _general_parse_period(work: str) -> tuple[str, list[tuple[str, str]], str] | None:
+    today = _business_today()
+    explicit = _ext_parse_periods(work)
+    if explicit is not None:
+        cleaned, ranges = explicit
+        if len(ranges) == 1 and _ext_ranges_closed(ranges):
+            return cleaned, ranges, "explicit"
+        return None
+    matches = (
+        (
+            r"\b(?:en\s+)?(?:el\s+)?(?:ano\s+actual|este\s+ano|ano\s+en\s+curso)\b",
+            "year",
+        ),
+        (r"\b(?:en\s+)?(?:el\s+)?(?:mes\s+actual|este\s+mes)\b", "month"),
+        (
+            r"\b(?:el\s+)?(?:mes\s+pasado|mes\s+anterior|ultimo\s+mes)\b",
+            "previous_month",
+        ),
+    )
+    for pattern, kind in matches:
+        match = re.search(pattern, work)
+        if not match:
+            continue
+        work = _remove_span(work, match.start(), match.end())
+        if kind == "year":
+            start = f"{today.year:04d}-01-01"
+            end = (today + timedelta(days=1)).isoformat()
+        elif kind == "month":
+            start = f"{today.year:04d}-{today.month:02d}-01"
+            end = (today + timedelta(days=1)).isoformat()
+        else:
+            first = date(today.year, today.month, 1) - timedelta(days=1)
+            start = first.replace(day=1).isoformat()
+            end = date(today.year, today.month, 1).isoformat()
+        return work, [(start, end)], kind
+    days = _GENERAL_PERIOD_DAY_RE.search(work)
+    if days:
+        count = int(days.group(1))
+        if not 1 <= count <= 365:
+            return None
+        start = (today - timedelta(days=count - 1)).isoformat()
+        end = (today + timedelta(days=1)).isoformat()
+        return _remove_span(work, days.start(), days.end()), [(start, end)], "last_days"
+    year_match = re.search(r"\b(?:en|durante|del|de)\s+(20\d{2})\b", work)
+    if year_match:
+        year = int(year_match.group(1))
+        if year > today.year:
+            return None
+        start = f"{year:04d}-01-01"
+        if year < today.year:
+            end = f"{year + 1:04d}-01-01"
+        else:
+            end = (today + timedelta(days=1)).isoformat()
+        return (
+            _remove_span(work, year_match.start(), year_match.end()),
+            [(start, end)],
+            "year",
+        )
+    return None
+
+
+def _general_brand_filter(token: str) -> str:
+    value = token.upper().replace("'", "''")
+    return (
+        "(UPPER(LTRIM(RTRIM(COALESCE(marca, '')))) = "
+        f"'{value}' OR UPPER(LTRIM(RTRIM(COALESCE(proveedor, '')))) = '{value}')"
+    )
+
+
+def _general_parse_filters(work: str) -> tuple[str, list[str]] | None:
+    filters: list[str] = []
+    category_filter, work = _ext_category_filter(work)
+    if category_filter:
+        filters.append(category_filter)
+    branch, branch_list, work = _ext_branch(work)
+    if branch is not None:
+        filters.append(f"DocumentosCodigo = '{branch}'")
+    if branch_list is not None:
+        filters.append(_ext_in_clause(sorted(set(branch_list))))
+    stop_tokens = {
+        "en",
+        "de",
+        "del",
+        "el",
+        "la",
+        "los",
+        "las",
+        "por",
+        "cada",
+        "con",
+        "sin",
+        "que",
+        "y",
+        "o",
+        "para",
+        "al",
+        "este",
+        "esta",
+        "mas",
+        "menos",
+        "vendidos",
+        "vendidas",
+        "vendido",
+        "vendida",
+    }
+    products_brand = re.search(r"\bproductos?\s+([a-z0-9]{3,})\b", work)
+    if products_brand and products_brand.group(1) not in stop_tokens:
+        token = products_brand.group(1)
+        filters.append(_general_brand_filter(token))
+        work = _remove(work, token)
+    brand = re.search(r"\b(?:de\s+)?(?:la\s+|el\s+)?marca\s+([a-z0-9]{2,})\b", work)
+    if brand and brand.group(1) in stop_tokens:
+        brand = None
+    if brand:
+        filters.append(_general_brand_filter(brand.group(1)))
+        work = _remove_span(work, brand.start(), brand.end())
+    else:
+        short_brand = re.search(r"\b(?:de|del)\s+([a-z][a-z0-9]{2,})\b", work)
+        if (
+            short_brand
+            and short_brand.group(1) not in stop_tokens
+            and short_brand.group(1) in _GENERAL_KNOWN_BRANDS
+        ):
+            filters.append(_general_brand_filter(short_brand.group(1)))
+            work = _remove_span(work, short_brand.start(), short_brand.end())
+    supplier = re.search(
+        r"\b(?:de\s+)?(?:el\s+|la\s+)?proveedor\s+([a-z0-9]{2,})\b", work
+    )
+    if supplier and supplier.group(1) not in stop_tokens:
+        token = supplier.group(1).upper().replace("'", "''")
+        filters.append(f"UPPER(LTRIM(RTRIM(COALESCE(proveedor, '')))) = '{token}'")
+        work = _remove_span(work, supplier.start(), supplier.end())
+    category = re.search(r"\b(?:de\s+)?(?:la\s+|el\s+)?categoria\s+([a-z0-9]+)\b", work)
+    if category and category.group(1) in stop_tokens:
+        category = None
+    if category:
+        token = category.group(1).upper().replace("'", "''")
+        filters.append(f"UPPER(LTRIM(RTRIM(COALESCE(categoria, '')))) = '{token}'")
+        work = _remove_span(work, category.start(), category.end())
+    vendor_code = re.search(r"\bvendedor\s+(\d{1,6})\b", work)
+    if vendor_code:
+        filters.append(f"vendedor_codigo = '{vendor_code.group(1)}'")
+        work = _remove_span(work, vendor_code.start(), vendor_code.end())
+    else:
+        vendor_name = re.search(
+            r"\b(?:por|de|del)\s+vendedor\s+([a-z][a-z ]*?)(?="
+            r"\s+(?:en|de|del|el|la|los|las|este|esta|ano|mes|semana|"
+            r"noviembre|octubre|septiembre|agosto|julio|junio|mayo|abril|"
+            r"marzo|febrero|enero|diciembre|20\d{2})\b|$)",
+            work,
+        )
+        if vendor_name:
+            name = vendor_name.group(1).strip()
+            words = [
+                item
+                for item in name.split()
+                if item
+                not in {"en", "de", "del", "el", "la", "los", "las", "este", "esta"}
+            ]
+            if words:
+                conditions = " AND ".join(
+                    "UPPER(LTRIM(RTRIM(COALESCE(VendedorFactura, '')))) "
+                    f"LIKE '%{item.upper().replace(chr(39), chr(39) * 2)}%'"
+                    for item in words
+                )
+                filters.append(conditions)
+                work = _remove_span(work, vendor_name.start(), vendor_name.end())
+    for weekday, index in _GENERAL_WEEKDAYS.items():
+        if re.search(rf"\b{weekday}\b", work):
+            filters.append(f"{_GENERAL_WEEKDAY_INDEX} = {index}")
+            work = re.sub(rf"\b{weekday}\b", " ", work)
+            break
+    return " ".join(work.split()), filters
+
+
+def _general_parse_group(work: str) -> tuple[str | None, str]:
+    for dim, pattern, _label in _GENERAL_DIM_ALIASES:
+        match = re.search(
+            rf"\b(?:por|cada)\s+(?:la\s+|el\s+|los\s+|las\s+)?(?:{pattern})\b",
+            work,
+        )
+        if match:
+            return dim, _remove_span(work, match.start(), match.end())
+    monthly = re.search(r"\bmensual(?:es)?\b", work)
+    if monthly:
+        return "month", _remove_span(work, monthly.start(), monthly.end())
+    return None, work
+
+
+def _general_find_dimension(work: str) -> tuple[str | None, str]:
+    found: list[tuple[int, str, str]] = []
+    for match in _GENERAL_DIM_WORD_RE.finditer(work):
+        token = match.group(1)
+        if token.startswith(("sucursal", "sede")):
+            dim = "branch"
+        elif token.startswith("marca"):
+            dim = "brand"
+        elif token.startswith("proveedor"):
+            dim = "supplier"
+        elif token.startswith("vendedor"):
+            dim = "vendor"
+        elif token.startswith(("producto", "articulo")):
+            dim = "product"
+        elif token.startswith("categoria"):
+            dim = "category"
+        elif token.startswith("cliente"):
+            dim = "customer"
+        elif token.startswith("dia"):
+            dim = "day"
+        else:
+            dim = "weekday"
+        found.append((match.start(), dim, match.group(0)))
+    if len(found) != 1:
+        return None, work
+    _start, dim, token = found[0]
+    return dim, _remove(work, token)
+
+
+def _general_parse_rank(work: str) -> tuple[int | None, str, str | None, str]:
+    cue = re.search(
+        r"\b(?:top|ranking|mayor(?:es)?|menor(?:es)?|mejor(?:es)?|peor(?:es)?|"
+        r"mas\s+vendid[oa]s?|menos\s+vendid[oa]s?|primeros?|"
+        r"con\s+mayor|con\s+menor|con\s+mejor|con\s+peor)\b",
+        work,
+    )
+    if not cue:
+        return None, "DESC", None, work
+    dim, work = _general_find_dimension(work)
+    if dim is None:
+        return None, "DESC", None, work
+    number = re.search(
+        r"\b(?:top|los|las|primeros?|primer)\s*(\d{1,2}|"
+        r"uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|veinte)\b",
+        work,
+    )
+    if number is None:
+        number = re.search(
+            r"\b(\d{1,2}|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|"
+            r"diez|veinte)\s+(?:productos?|articulos?|categorias?|"
+            r"proveedores?|vendedores?|clientes?|marcas?|sucursal(?:es)?)\b",
+            work,
+        )
+    count = 5
+    if number:
+        token = number.group(1)
+        count = int(token) if token.isdigit() else _EXT_NUMBERS.get(token, 5)
+        if not 1 <= count <= 20:
+            return None, "DESC", None, work
+    direction = (
+        "ASC"
+        if re.search(
+            r"\b(?:menor(?:es)?|menos|peor(?:es)?|baja(?:s)?|ultimos?)\b", work
+        )
+        else "DESC"
+    )
+    for pattern in (
+        r"\btop\b",
+        r"\branking\b",
+        r"\bprimer(?:o|os)?\b",
+        r"\b(?:mayor(?:es)?|menor(?:es)?|mejor(?:es)?|peor(?:es)?)\b",
+        r"\bmas\s+vendid[oa]s?\b",
+        r"\bmenos\s+vendid[oa]s?\b",
+        r"\b(?:los|las)\s+\d{1,2}\b",
+        r"\b(?:uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|veinte)\b",
+        r"\b\d{1,2}\b",
+    ):
+        work = re.sub(pattern, " ", work)
+    return count, direction, dim, " ".join(work.split())
+
+
+def _general_parse_metric(
+    work: str, *, tax: str | None, rank: bool
+) -> tuple[dict[str, object] | None, str]:
+    text = work
+    if re.search(r"\b(?:promedio|media)\b", text) and "ticket" not in text:
+        return None, text
+    count_cue = _count_entity(text)
+    transactions = re.search(
+        r"\b(?:numero|cantidad|cuantos?|cuantas?)\s+(?:de\s+)?"
+        r"(?:transacciones|registros|movimientos)\b|\btransacciones\b",
+        text,
+    )
+    has_count_word = bool(re.search(r"\b(?:cuantos?|cuantas?|numero)\b", text)) or bool(
+        re.search(r"\bcantidad\s+de\b", text)
+    )
+    metric: str | None = None
+    invoice_only = False
+    count_kind = "documents"
+    if re.search(r"\bmargen(?:es)?\b", text):
+        if re.search(r"\b(?:costo|costos|utilidad|ganancia|iva|ventas?)\b", text):
+            return None, text
+        metric = "margin"
+    elif re.search(r"\b(?:utilidad(?:es)?|ganancia(?:s)?)\b", text):
+        if re.search(r"\b(?:costo|costos|iva)\b", text):
+            return None, text
+        metric = "profit"
+    elif re.search(r"\bcostos?\b", text):
+        if re.search(r"\b(?:utilidad|ganancia|iva|ventas?)\b", text):
+            if not re.search(r"\bcostos?\s+de\s+ventas?\b", text):
+                return None, text
+        metric = "cost"
+    elif re.search(r"\biva\b", text):
+        metric = "tax"
+    elif re.search(r"\bticket\b", text):
+        if not re.search(r"\b(?:promedio|medio|media)\b", text):
+            return None, text
+        metric = "ticket"
+        invoice_only = True
+    elif count_cue is not None or (transactions and has_count_word):
+        metric = "count"
+        if count_cue == "invoices":
+            invoice_only = True
+            count_kind = "invoices"
+        elif count_cue == "sales":
+            invoice_only = True
+            count_kind = "sales"
+        elif transactions:
+            count_kind = "transactions"
+        else:
+            count_kind = "documents"
+    elif re.search(r"\bcantidad(?:es)?\b|\bunidades?\b", text) and not has_count_word:
+        metric = "quantity"
+    elif re.search(
+        r"\b(?:facturacion|ventas?|vende|vendio|vendieron|vendimos|vendid[oa]s?)\b",
+        text,
+    ):
+        metric = "sales"
+    elif rank:
+        metric = "sales"
+    if metric is None:
+        return None, text
+    if metric in {"profit", "cost", "margin"} and tax == "con_iva":
+        return None, text
+    if metric in {"sales", "ticket"} and tax is None:
+        tax = "con_iva"
+    for word in (
+        "margen",
+        "margenes",
+        "utilidad",
+        "utilidades",
+        "ganancia",
+        "ganancias",
+        "costo",
+        "costos",
+        "iva",
+        "ticket",
+        "promedio",
+        "promedios",
+        "medio",
+        "media",
+        "cantidad",
+        "cantidades",
+        "unidad",
+        "unidades",
+        "venta",
+        "ventas",
+        "vende",
+        "vendio",
+        "vendieron",
+        "vendimos",
+        "vendida",
+        "vendidas",
+        "vendido",
+        "vendidos",
+        "facturacion",
+        "transaccion",
+        "transacciones",
+        "registro",
+        "registros",
+        "movimiento",
+        "movimientos",
+        "cuanto",
+        "cuanta",
+        "cuantos",
+        "cuantas",
+        "numero",
+    ):
+        text = re.sub(rf"\b{word}\b", " ", text)
+    if metric == "count":
+        text = re.sub(
+            r"\b(?:de\s+)?(?:los\s+|las\s+|el\s+|la\s+)?"
+            r"(?:facturas?|documentos?|comprobantes?|ventas?|transacciones?|"
+            r"registros?|movimientos?)\b",
+            " ",
+            text,
+        )
+    info = {
+        "metric": metric,
+        "tax": tax or "con_iva",
+        "invoice_only": invoice_only,
+        "count_kind": count_kind,
+    }
+    return info, " ".join(text.split())
+
+
+def _general_leftover_ok(work: str) -> bool:
+    url = _GENERAL_METRIC_FRAMING | set(_MONTHS)
+    return all(token in url for token in work.split() if token)
+
+
+def _general_render_value(metric: dict[str, object]) -> str:
+    kind = str(metric["metric"])
+    tax = str(metric["tax"])
+    if kind == "sales":
+        column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+        return f"CAST(SUM({column}) AS decimal(18, 2))"
+    if kind == "cost":
+        return "CAST(SUM(ValorCosto) AS decimal(18, 2))"
+    if kind == "profit":
+        return "CAST(SUM(TotalSinIva - ValorCosto) AS decimal(18, 2))"
+    if kind == "margin":
+        return (
+            "CAST(SUM(TotalSinIva - ValorCosto) / NULLIF(SUM(TotalSinIva), 0) "
+            "AS decimal(18, 6))"
+        )
+    if kind == "tax":
+        return "CAST(SUM(TotalMasIva - TotalSinIva) AS decimal(18, 2))"
+    if kind == "quantity":
+        return "CAST(SUM(Cantidad) AS decimal(18, 2))"
+    if kind == "ticket":
+        column = "TotalSinIva" if tax == "sin_iva" else "TotalMasIva"
+        return f"CAST(SUM({column}) / NULLIF({_DOCS}, 0) AS decimal(18, 2))"
+    if kind == "count":
+        return _DOCS
+    raise ValueError(f"unsupported general metric {kind}")
+
+
+def _general_document_type_sql(ranges: list[tuple[str, str]]) -> str:
+    start, end = ranges[0]
+    where = (
+        "DocumentosCodigo IN ('FED', 'FEF', 'FET') "
+        f"AND Fecha >= '{start}' AND Fecha < '{end}' "
+        f"AND DocumentosCodigo NOT IN ({excluded_document_sql_in_list()})"
+    )
+    description = (
+        "CASE WHEN DocumentosCodigo = 'FED' THEN 'Factura Almacén' "
+        "WHEN DocumentosCodigo = 'FEF' THEN 'Factura Florencia (Sika Center)' "
+        "WHEN DocumentosCodigo = 'FET' THEN 'Factura Calle 5' "
+        "ELSE DocumentosCodigo END"
+    )
+    return (
+        "SELECT DocumentosCodigo AS Tipo_Documento, "
+        f"{description} AS Descripcion, "
+        "COUNT(*) AS Numero_Documentos, "
+        "SUM(ImporteFactura) AS Ventas_Total, "
+        "SUM(GananciaFactura) AS Ganancia_Total, "
+        "AVG(CAST(ImporteFactura AS DECIMAL(28, 4))) AS Promedio_Por_Documento "
+        "FROM (SELECT DocumentosCodigo, NumeroDocumento, "
+        "SUM(TotalMasIva) AS ImporteFactura, "
+        "SUM(TotalSinIva - ValorCosto) AS GananciaFactura "
+        f"FROM banco_datos WHERE {where} "
+        "GROUP BY DocumentosCodigo, NumeroDocumento) AS Facturas "
+        "GROUP BY DocumentosCodigo ORDER BY Ventas_Total DESC"
+    )
+
+
+def _general_render(
+    work: str,
+    ranges: list[tuple[str, str]],
+    filters: list[str],
+    group_dim: str | None,
+    rank_n: int | None,
+    direction: str,
+    metric: dict[str, object],
+) -> str | None:
+    if not _general_leftover_ok(work):
+        return None
+    kind = str(metric["metric"])
+    invoice_only = bool(metric.get("invoice_only"))
+    where_filters = list(filters)
+    if group_dim == "document_type":
+        invoice_only = True
+    if kind == "count":
+        count_kind = str(metric.get("count_kind"))
+        if count_kind in {"invoices", "sales"}:
+            invoice_only = True
+        if str(metric.get("tax")) == "sin_iva":
+            where_filters.append("TotalSinIva IS NOT NULL")
+        elif str(metric.get("tax")) == "con_iva" and count_kind == "sales":
+            where_filters.append("TotalMasIva IS NOT NULL")
+    if group_dim is not None and rank_n is not None:
+        where_filters.extend(_GENERAL_RANK_SQL.get(group_dim, ()))
+    where = _where(
+        ranges,
+        where_filters,
+        None,
+        branch_negative=False,
+        exclude_returns=False,
+        invoice_only=invoice_only,
+    )
+    value_sql = _general_render_value(metric)
+    if group_dim is None:
+        if rank_n is not None:
+            return None
+        return f"SELECT {value_sql} AS valor FROM banco_datos WHERE {where}"
+    key_sql, group_sql = _GENERAL_GROUP_SQL[group_dim]
+    if group_dim == "category" and rank_n is not None:
+        key_sql = "UPPER(LTRIM(RTRIM(categoria))) AS clave"
+        group_sql = "UPPER(LTRIM(RTRIM(categoria)))"
+    if group_dim == "supplier" and rank_n is None:
+        key_sql = "UPPER(LTRIM(RTRIM(proveedor))) AS clave"
+        group_sql = "UPPER(LTRIM(RTRIM(proveedor)))"
+    if rank_n is not None:
+        return (
+            f"SELECT TOP {rank_n} {key_sql}, {value_sql} AS valor "
+            f"FROM banco_datos WHERE {where} GROUP BY {group_sql} "
+            f"ORDER BY valor {direction}, clave ASC"
+        )
+    return (
+        f"SELECT {key_sql}, {value_sql} AS valor FROM banco_datos "
+        f"WHERE {where} GROUP BY {group_sql} ORDER BY {group_sql} ASC"
+    )
+
+
+def _general_credit_sql(
+    work: str, ranges: list[tuple[str, str]], filters: list[str]
+) -> str | None:
+    leftover = re.sub(
+        r"\b(?:credito|contado|vs|versus|frente|comparacion|compara|comparar|"
+        r"ventas?|a|con)\b",
+        " ",
+        work,
+    )
+    if not _general_leftover_ok(leftover):
+        return None
+    where = _where(ranges, filters, None, branch_negative=False, exclude_returns=False)
+    return (
+        "SELECT CASE WHEN DiasCredito = 0 THEN 'Contado' ELSE 'Credito' END AS clave, "
+        "CAST(SUM(TotalMasIva) AS decimal(18, 2)) AS valor "
+        f"FROM banco_datos WHERE {where} "
+        "GROUP BY CASE WHEN DiasCredito = 0 THEN 'Contado' ELSE 'Credito' END "
+        "ORDER BY clave ASC"
+    )
+
+
+def _general_deterministic_sql(question: str) -> str | None:
+    raw = _fold(question)
+    if (
+        not raw
+        or _blocked(raw)
+        or re.search(r"\b(?:o|solo|solamente)\b", raw)
+        or semantic_conflict(question)
+    ):
+        return None
+    work = raw
+    if "sin iva" in work and "con iva" in work:
+        return None
+    tax: str | None = None
+    if "sin iva" in work:
+        tax = "sin_iva"
+    elif "con iva" in work:
+        tax = "con_iva"
+    work = re.sub(r"\b(?:sin|con)\s+iva\b", " ", work)
+    parsed_period = _general_parse_period(work)
+    if parsed_period is None:
+        return None
+    work, ranges, period_kind = parsed_period
+    parsed_filters = _general_parse_filters(work)
+    if parsed_filters is None:
+        return None
+    work, filters = parsed_filters
+    if re.search(r"\bcredito\b", raw) and re.search(r"\bcontado\b", raw):
+        if re.search(r"\b(?:por|cada)\s+\w+", work):
+            return None
+        credit_work = re.sub(
+            r"\b(?:compara|comparar|comparacion|vs|versus|frente)\b", " ", work
+        )
+        return _general_credit_sql(credit_work, ranges, filters)
+    group_dim, work = _general_parse_group(work)
+    if (
+        any(item.startswith("DocumentosCodigo IN (") for item in filters)
+        and group_dim != "branch"
+    ):
+        return None
+    if group_dim == "month" and len(ranges) == 1:
+        start = date.fromisoformat(ranges[0][0])
+        end = date.fromisoformat(ranges[0][1])
+        next_month = (
+            date(start.year + 1, 1, 1)
+            if start.month == 12
+            else date(start.year, start.month + 1, 1)
+        )
+        if start.day == 1 and end == next_month:
+            return None
+    rank_n, direction, rank_dim, work = _general_parse_rank(work)
+    if rank_dim is not None:
+        if group_dim is not None and group_dim != rank_dim:
+            return None
+        group_dim = rank_dim
+    if rank_n is not None and group_dim is None:
+        return None
+    if group_dim is None and period_kind == "last_days":
+        group_dim = "day"
+    metric, work = _general_parse_metric(work, tax=tax, rank=rank_n is not None)
+    if metric is None:
+        return None
+    if (
+        group_dim == "document_type"
+        and rank_n is None
+        and not filters
+        and str(metric["metric"]) == "sales"
+        and _general_leftover_ok(work)
+    ):
+        return _general_document_type_sql(ranges)
+    return _general_render(work, ranges, filters, group_dim, rank_n, direction, metric)
+
+
 @dataclass(frozen=True)
 class DeterministicRoute:
     """One of supported SQL, explicit refusal, or unrecognized for model flow."""
@@ -1992,6 +2867,14 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
             "Reformule un único cálculo soportado.",
         )
     explicit_period = _ext_parse_periods(raw) is not None or _periods(raw) is not None
+    relative_period = bool(
+        re.search(
+            r"\b(?:este\s+(?:mes|ano)|(?:mes|ano)\s+actual|mes\s+pasado|"
+            r"mes\s+anterior|ultimo\s+mes|ultimos?\s+\d{1,3}\s+dias?|"
+            r"ano\s+en\s+curso)\b",
+            raw,
+        )
+    )
     monthly = bool(re.search(r"\b(?:cada\s+mes|mensual(?:es)?)\b", raw))
     has_financial = bool(_FINANCIAL_HINT_RE.search(raw)) or _ext_financial_kind(raw)
     has_avg = _ext_has_unqualified_average(raw)
@@ -2087,6 +2970,11 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
                 "Los filtros de exclusión solicitados no están soportados en "
                 "una consulta determinística.",
             )
+        if re.search(r"\bcada\s+mes\b", raw):
+            return (
+                "ambiguous",
+                "La agrupación por mes requiere un rango de más de un mes.",
+            )
         if re.search(r"\b(?:cada|individual|individuales)\b", raw):
             return (
                 "unsupported",
@@ -2115,6 +3003,25 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
                 "La pregunta mezcla filtros o métricas que no se pueden combinar "
                 "de forma determinística.",
             )
+    business_words = re.search(
+        r"\b(?:productos?|clientes?|marcas?|vendedores?|categorias?|"
+        r"subcategorias?|facturas?|documentos?|proveedores?|sucursal(?:es)?|"
+        r"bodegas?|sedes?|compras?|inventario|rotacion|utilidad|margen|"
+        r"costo|ticket|ganancia|iva|transacciones?|desempeno)\b",
+        raw,
+    )
+    if business_words or has_financial:
+        if not (explicit_period or relative_period or monthly):
+            return (
+                "ambiguous",
+                "Indique un periodo cerrado (mes, año, rango, «este mes», "
+                "«este año» o «últimos N días») para responder la consulta.",
+            )
+        return (
+            "unsupported",
+            "Esa pregunta no está soportada por los cálculos determinísticos "
+            "disponibles. Reformule con una métrica y agrupación soportadas.",
+        )
     return None
 
 

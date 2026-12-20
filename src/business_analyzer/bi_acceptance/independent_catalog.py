@@ -2,7 +2,7 @@
 
 The questions and reference SQL are authored from the metric definitions and
 calendar windows, not by calling the production SQL generator. They use closed
-2023/2024 periods to remain disjoint from the permanent 132-question catalog
+2023/2024 periods to remain disjoint from the permanent 144-question catalog
 while still exercising scalar, monthly, comparison, grouped, and ranking
 shapes on every acceptance surface.
 """

@@ -115,17 +115,11 @@ def test_generate_sql_needs_period_prompt():
 
 def test_golden_sql_questions_not_routed_to_report():
     vn = _bare_vanna()
-    with patch.object(
-        AIVanna,
-        "_top_customers_sql_template",
-        return_value=(
-            "SELECT TOP 10 TercerosNombres AS Cliente, "
-            "SUM(TotalMasIva) AS Ventas FROM banco_datos "
-            "GROUP BY TercerosNombres ORDER BY Ventas DESC"
-        ),
-    ):
-        sql = AIVanna.generate_sql(vn, "Top 10 clientes con mayor facturación")
-    assert "select" in sql.lower()
+    sql = AIVanna.generate_sql(
+        vn, "Top 10 clientes con mayor facturación en noviembre de 2026"
+    )
+    assert sql and "select" in sql.lower()
+    assert "banco_datos" in sql.lower()
     assert vn.pop_manager_report_result() is None
 
 

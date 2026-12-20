@@ -1,4 +1,4 @@
-"""Independent R25 adversarial questions outside the 132-question catalog."""
+"""Independent R25 adversarial questions outside the permanent catalog."""
 
 from __future__ import annotations
 
@@ -148,21 +148,21 @@ ROWS = [
 ]
 
 SUPPORTED_QUESTIONS = [
-    "Ventas totales de cada mes",
-    "Ventas mensuales sin IVA",
-    "Ventas mensuales con IVA",
-    "Costo mensual",
-    "Costo mensual de FEF",
-    "Costo mensual de Sika Center",
-    "Margen mensual",
-    "Margen bruto mensual",
-    "Ticket promedio mensual",
-    "Ticket promedio mensual con IVA",
-    "Ticket promedio mensual sin IVA",
-    "Promedio diario de ventas de cada mes",
-    "Promedio diario de ventas con IVA de cada mes",
-    "Promedio diario de ventas sin IVA de cada mes",
-    "Promedio diario de ventas de la sucursal FED de cada mes",
+    "Ventas totales de cada mes de 2025",
+    "Ventas mensuales sin IVA de 2025",
+    "Ventas mensuales con IVA de 2025",
+    "Costo mensual de 2025",
+    "Costo mensual de FEF de 2025",
+    "Costo mensual de Sika Center de 2025",
+    "Margen mensual de 2025",
+    "Margen bruto mensual de 2025",
+    "Ticket promedio mensual de 2025",
+    "Ticket promedio mensual con IVA de 2025",
+    "Ticket promedio mensual sin IVA de 2025",
+    "Promedio diario de ventas de cada mes de 2025",
+    "Promedio diario de ventas con IVA de cada mes de 2025",
+    "Promedio diario de ventas sin IVA de cada mes de 2025",
+    "Promedio diario de ventas de la sucursal FED de cada mes de 2025",
     "Ventas sin IVA cada mes de 2025 hasta junio",
     "Ventas con IVA cada mes de 2025 hasta junio",
     "Costo cada mes de 2025 hasta junio",
@@ -187,6 +187,9 @@ SUPPORTED_QUESTIONS = [
     "¿Cuántas líneas con cantidad negativa hubo en noviembre de 2025?",
     "¿Cuál fue el valor sin IVA devuelto en la sucursal FED en noviembre de 2025?",
     "Venta sin IVA de la marca SIKA en noviembre de 2025",
+    "Costo de cada cliente en noviembre de 2025",
+    "Ventas sin IVA de cada vendedor en noviembre de 2025",
+    "Ventas sin IVA de cada producto en noviembre de 2025",
 ]
 
 REFUSAL_QUESTIONS = [
@@ -221,8 +224,6 @@ REFUSAL_QUESTIONS = [
     ("Venta sin IVA sin la sucursal FEF en noviembre de 2025", "unsupported"),
     ("Costo sin el almacén principal en noviembre de 2025", "unsupported"),
     ("Ventas sin IVA de cada factura en noviembre de 2025", "unsupported"),
-    ("Costo de cada cliente en noviembre de 2025", "unsupported"),
-    ("Ventas sin IVA de cada vendedor en noviembre de 2025", "unsupported"),
     ("Ventas sin IVA negativas en noviembre de 2025", "unsupported"),
     ("Margen con cantidades negativas en noviembre de 2025", "unsupported"),
     ("Ventas sin IVA de facturas individuales en noviembre de 2025", "unsupported"),
@@ -239,7 +240,6 @@ REFUSAL_QUESTIONS = [
     ("Ventas sin IVA solo de facturas en noviembre de 2025", "unsupported"),
     ("Ventas sin IVA de las facturas en noviembre de 2025", "unsupported"),
     ("Valores negativos sin IVA en noviembre de 2025", "unsupported"),
-    ("Ventas sin IVA de cada producto en noviembre de 2025", "unsupported"),
     (
         "Ventas sin IVA del artículo ABC123 o del artículo XYZ999 en noviembre de 2025",
         "unsupported",
@@ -329,32 +329,43 @@ def test_refused_adversarial_questions_never_return_sql(question, kind):
 
 
 def test_monthly_semantics_preserve_metrics_tax_and_branch():
-    sales = {row["clave"]: row["valor"] for row in _query("Ventas totales de cada mes")}
-    assert sales["1"] == pytest.approx(100)
-    assert sales["6"] == pytest.approx(80)
-    assert sales["11"] == pytest.approx(220)
+    sales = {
+        row["clave"]: row["valor"]
+        for row in _query("Ventas totales de cada mes de 2025")
+    }
+    assert sales["1"] == pytest.approx(119)
+    assert sales["6"] == pytest.approx(95.2)
+    assert sales["11"] == pytest.approx(261.8)
 
-    iva = {row["clave"]: row["valor"] for row in _query("Ventas mensuales con IVA")}
+    iva = {
+        row["clave"]: row["valor"] for row in _query("Ventas mensuales con IVA de 2025")
+    }
     assert iva["1"] == pytest.approx(119)
     assert iva["6"] == pytest.approx(95.2)
     assert iva["11"] == pytest.approx(261.8)
 
-    cost = {row["clave"]: row["valor"] for row in _query("Costo mensual de FEF")}
+    cost = {
+        row["clave"]: row["valor"] for row in _query("Costo mensual de FEF de 2025")
+    }
     assert cost == {"6": pytest.approx(50), "11": pytest.approx(30)}
 
-    margin = {row["clave"]: row["valor"] for row in _query("Margen mensual")}
+    margin = {
+        row["clave"]: row["valor"] for row in _query("Margen bruto mensual de 2025")
+    }
     assert margin["1"] == pytest.approx(0.4)
     assert margin["6"] == pytest.approx(0.25)
     assert margin["11"] == pytest.approx(120 / 220, rel=1e-4)
 
-    ticket = {row["clave"]: row["valor"] for row in _query("Ticket promedio mensual")}
-    assert ticket["1"] == pytest.approx(100)
-    assert ticket["6"] == pytest.approx(40)
-    assert ticket["11"] == pytest.approx(220 / 3, rel=1e-4)
+    ticket = {
+        row["clave"]: row["valor"] for row in _query("Ticket promedio mensual de 2025")
+    }
+    assert ticket["1"] == pytest.approx(119)
+    assert ticket["6"] == pytest.approx(95.2 / 2)
+    assert ticket["11"] == pytest.approx(261.8 / 3, rel=1e-4)
 
     daily = {
         row["clave"]: row["valor"]
-        for row in _query("Promedio diario de ventas sin IVA de cada mes")
+        for row in _query("Promedio diario de ventas sin IVA de cada mes de 2025")
     }
     assert daily["1"] == pytest.approx(100)
     assert daily["6"] == pytest.approx(40)

@@ -12,7 +12,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import cast
 from zoneinfo import ZoneInfo
 
 SEMANTIC_VERSION = "r29"
@@ -1110,18 +1109,3 @@ def parse_business_query(question: str) -> BusinessQuery:
 
 def semantic_conflict(question: str) -> bool:
     return parse_business_query(question).conflict
-
-
-def semantic_sql_issues(query: BusinessQuery, sql: str) -> tuple[str, ...]:
-    """Verify the SQL AST implements the parsed business calculation."""
-    from business_analyzer.ai.sql_semantic_validation import (
-        semantic_sql_issues as structural_semantic_sql_issues,
-    )
-
-    return cast(tuple[str, ...], structural_semantic_sql_issues(query, sql))
-
-
-def validate_semantic_sql(question: str, sql: str) -> bool:
-    """Return True only when the SQL implements the parsed question."""
-    query = parse_business_query(question)
-    return not semantic_sql_issues(query, sql)

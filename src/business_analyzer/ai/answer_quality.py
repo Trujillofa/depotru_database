@@ -130,6 +130,8 @@ def vat_basis(question: str) -> str:
         return "con_iva"
     if re.search(r"\biva\b", text) and "utilidad" not in text and "margen" not in text:
         return "iva"
+    if re.search(r"\b(?:ventas?|facturaci[oó]n|ticket|vendimos|vendieron)\b", text):
+        return "con_iva"
     return "no_indicado"
 
 
@@ -141,6 +143,16 @@ def _limitations(question: str, kind: str | None) -> list[str]:
     ]
     if extract_period(question) is None:
         notes.append("La pregunta no fija un periodo cerrado; no se asume un rango.")
+    lowered = (question or "").lower()
+    if (
+        vat_basis(question) == "con_iva"
+        and "sin iva" not in lowered
+        and "con iva" not in lowered
+        and not re.search(r"\biva\b", lowered)
+    ):
+        notes.append(
+            "Sin mención explícita de IVA, las ventas se reportan con IVA (TotalMasIva)."
+        )
     if kind in {"unsupported", "missing"}:
         notes.append(
             "No se inventó una fórmula ni una cifra para datos no disponibles."

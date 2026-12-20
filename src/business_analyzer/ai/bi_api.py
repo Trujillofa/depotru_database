@@ -1219,74 +1219,13 @@ def _frame_row_count(frame: Any, *, fallback: int) -> int:
     return int(fallback)
 
 
-def _deterministic_fallback(
-    question: str, ask_id: str, engine: Any, row_limit: int
-) -> Dict[str, Any] | None:
-    """One safe template after a model failure. Never a second model call."""
-    from business_analyzer.ai.deterministic_sql import deterministic_sql
-
-    candidate = deterministic_sql(question)
-    if not candidate or not is_read_only_sql(candidate):
-        return None
-    try:
-        prepared = prepare_ask_sql(candidate, engine=engine)
-    except Exception:  # noqa: BLE001
-        return None
-    if not is_read_only_sql(prepared):
-        return None
-    display_sql = inject_select_top(prepared, row_limit)
-    execution_sql = inject_select_top(prepared, row_limit + 1)
-    try:
-        frame = _run_ask_sql(engine, execution_sql)
-    except Exception:  # noqa: BLE001
-        return None
-    columns, rows = _dataframe_to_rows(frame, limit=row_limit)
-    total = _frame_row_count(frame, fallback=len(rows))
-    truncated = total > row_limit
-    return {
-        "type": "df",
-        "id": ask_id,
-        "ok": True,
-        "sql": display_sql,
-        "columns": columns,
-        "rows": rows,
-        "row_count": len(rows),
-        "row_limit": int(row_limit),
-        "total_row_count": None if truncated else total,
-        "truncated": truncated,
-        "provider": "deterministic",
-    }
-
-
-def _after_model_failure(
-    question: str,
-    ask_id: str,
-    engine: Any,
-    row_limit: int,
-    failure: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Use a proven template, or a Spanish refusal. Never a guessed total."""
-    fallback = _deterministic_fallback(question, ask_id, engine, row_limit)
-    if fallback is not None:
-        return fallback
-    if failure.get("failure_kind") == "invalid_sql":
-        return failure
-    provider_failure = failure.get("provider_failure")
-    if provider_failure in {"quota", "billing", "timeout", "unavailable"}:
-        return failure
+def _refusal_message(question: str) -> str:
     from business_analyzer.ai.deterministic_sql import clarification
 
-    message = clarification(question)
-    if message:
-        return {
-            "type": "error",
-            "id": ask_id,
-            "error": message,
-            "ok": False,
-            "failure_kind": "ambiguous",
-            "sql": None,
-        }
-    return failure
+    return clarification(question) or (
+        "No puedo responder esa pregunta con los cálculos soportados. "
+        "Indique un periodo cerrado, una sucursal o una métrica explícita."
+    )
 
 
 def ask_nl(
@@ -1356,33 +1295,19 @@ def ask_nl(
         provider_failure = getattr(exc, "code", None)
         if isinstance(provider_failure, str):
             failure["provider_failure"] = provider_failure
-        return _finish_ask(
-            q,
-            _after_model_failure(
-                q,
-                ask_id,
-                engine,
-                row_limit,
-                failure,
-            ),
-        )
+        return _finish_ask(q, failure)
 
     if not isinstance(sql, str) or not sql.strip():
         return _finish_ask(
             q,
-            _after_model_failure(
-                q,
-                ask_id,
-                engine,
-                row_limit,
-                {
-                    "type": "error",
-                    "id": ask_id,
-                    "error": "El motor no devolvió SQL.",
-                    "ok": False,
-                    "failure_kind": "ai",
-                },
-            ),
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": _refusal_message(q),
+                "ok": False,
+                "failure_kind": "unsupported",
+                "sql": None,
+            },
         )
 
     looks_like_sql = bool(
@@ -1394,19 +1319,16 @@ def ask_nl(
         )
     )
 
-    # Manager-report style text answers (prose, not SQL).
     if not looks_like_sql:
         return _finish_ask(
             q,
             {
-                "type": "text",
+                "type": "error",
                 "id": ask_id,
-                "ok": True,
-                "text": sql,
+                "error": _refusal_message(q),
+                "ok": False,
+                "failure_kind": "unsupported",
                 "sql": None,
-                "columns": [],
-                "rows": [],
-                "row_count": 0,
             },
         )
 
@@ -1415,23 +1337,17 @@ def ask_nl(
     if not is_read_only_sql(sql):
         return _finish_ask(
             q,
-            _after_model_failure(
-                q,
-                ask_id,
-                engine,
-                row_limit,
-                {
-                    "type": "error",
-                    "id": ask_id,
-                    "error": (
-                        "Solo se permiten consultas de lectura (SELECT/WITH). "
-                        "La SQL generada fue rechazada."
-                    ),
-                    "ok": False,
-                    "failure_kind": "invalid_sql",
-                    "sql": None,
-                },
-            ),
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": (
+                    "Solo se permiten consultas de lectura (SELECT/WITH). "
+                    "La SQL generada fue rechazada."
+                ),
+                "ok": False,
+                "failure_kind": "invalid_sql",
+                "sql": None,
+            },
         )
 
     try:
@@ -1440,20 +1356,14 @@ def ask_nl(
         logger.warning("bi ask document exclusion rejected: %s", exc)
         return _finish_ask(
             q,
-            _after_model_failure(
-                q,
-                ask_id,
-                engine,
-                row_limit,
-                {
-                    "type": "error",
-                    "id": ask_id,
-                    "error": str(exc),
-                    "ok": False,
-                    "failure_kind": "invalid_sql",
-                    "sql": None,
-                },
-            ),
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": str(exc),
+                "ok": False,
+                "failure_kind": "invalid_sql",
+                "sql": None,
+            },
         )
 
     display_sql = inject_select_top(sql, row_limit)

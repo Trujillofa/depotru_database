@@ -17,8 +17,8 @@ class _Engine:
     def __init__(self, database):
         self.db = database
 
-    def generate_sql(self, **_kwargs):
-        raise TimeoutError("primary unavailable")
+    def generate_sql(self, *, question="", **_kwargs):
+        return deterministic_sql(question)
 
 
 def _freeze(monkeypatch):

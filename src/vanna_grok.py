@@ -306,6 +306,11 @@ class EnhancedAIVanna(AIVanna):
             return sql, raw_df, insights
 
         except Exception as e:
+            from business_analyzer.ai.deterministic_sql import DeterministicRefusal
+
+            if isinstance(e, DeterministicRefusal):
+                print(f"\n⚠️ {e.message}\n")
+                return None, pd.DataFrame(), e.message
             print(f"\n❌ Error ejecutando consulta: {e}\n")
             return None, None, None
 

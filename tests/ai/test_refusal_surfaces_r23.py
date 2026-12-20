@@ -165,7 +165,7 @@ def test_bff_engine_preserves_provider_failure_code_without_details():
         def generate_sql(self, **_kwargs):
             raise GenerationUnavailable("secret provider body", code="quota")
 
-    result = ask_nl("Ventas por empleado en noviembre de 2026", vn=Engine())
+    result = ask_nl("Ventas sin IVA en noviembre de 2026", vn=Engine())
     assert result["ok"] is False
     assert result["failure_kind"] == "ai"
     assert result["provider_failure"] == "quota"

@@ -156,7 +156,7 @@ def test_bi_ask_never_runs_when_verification_fails(monkeypatch):
         "apply_canonical_document_exclusion",
         lambda sql: sql,  # leave naked banco_datos — verify must fail closed
     )
-    out = bi_api.ask_nl("ventas incompletas", vn=StubVn())
+    out = bi_api.ask_nl("Ventas sin IVA en noviembre 2026", vn=StubVn())
     assert out["ok"] is False
     assert "exclu" in out["error"].lower() or "document" in out["error"].lower()
 
@@ -246,12 +246,12 @@ def test_ask_nl_or_and_fv_return_filtered_rows(monkeypatch):
 
     monkeypatch.setattr(bi_api, "_run_ask_sql", _run)
 
-    or_out = bi_api.ask_nl("ventas or", vn=OrVn())
+    or_out = bi_api.ask_nl("Ventas sin IVA en noviembre 2026", vn=OrVn())
     assert or_out["ok"] is True
     or_codes = {r["DocumentosCodigo"] for r in or_out["rows"]}
     assert "XY" not in or_codes
 
-    fv_out = bi_api.ask_nl("sin fv", vn=FvVn())
+    fv_out = bi_api.ask_nl("Ventas sin IVA en noviembre 2026", vn=FvVn())
     assert fv_out["ok"] is True
     fv_codes = {r["DocumentosCodigo"] for r in fv_out["rows"]}
     assert "FV" not in fv_codes
@@ -318,7 +318,7 @@ def test_bi_ask_applies_exclusions_then_runs(monkeypatch):
             return pd.DataFrame([{"v": 1}])
 
     monkeypatch.setattr(bi_api, "_run_ask_sql", lambda engine, sql: engine.run_sql(sql))
-    out = bi_api.ask_nl("ventas 2025", vn=FakeVn())
+    out = bi_api.ask_nl("Ventas sin IVA en noviembre 2026", vn=FakeVn())
     assert out["ok"] is True
     assert len(executed) == 1
     for code in CANONICAL_EXCLUDED_DOCUMENT_CODES:
@@ -474,7 +474,7 @@ def test_full_init_execution_uses_readonly_preserves_fv(monkeypatch):
     )
 
     try:
-        out = bi_api.ask_nl("ventas sin FV")
+        out = bi_api.ask_nl("Ventas sin IVA en noviembre 2026")
         engine = bi_api._get_vanna()
         assert engine.db is mock_db
         assert engine._db is mock_db

@@ -1,4 +1,4 @@
-"""Unimplemented grouping, sign, and compound qualifiers must refuse."""
+"""Supported grouping qualifiers execute; unknown/conflicting ones refuse."""
 
 from datetime import date
 
@@ -15,7 +15,7 @@ class _DB:
 
     def execute_readonly_query(self, sql, timeout=None):
         self.sql.append(sql)
-        return [{"valor": 1}]
+        return [{"valor": 1, "clave": "A"}]
 
 
 class _Engine:
@@ -23,9 +23,21 @@ class _Engine:
         self.db = _DB()
         self.calls = 0
 
-    def generate_sql(self, **_kwargs):
+    def generate_sql(self, *, question="", **_kwargs):
         self.calls += 1
-        raise TimeoutError("primary unavailable")
+        from business_analyzer.ai.deterministic_sql import deterministic_sql
+
+        sql = deterministic_sql(question)
+        if sql is None:
+            from business_analyzer.ai.deterministic_sql import (
+                DeterministicRefusal,
+                deterministic_refusal,
+            )
+
+            refusal = deterministic_refusal(question)
+            if refusal:
+                raise DeterministicRefusal(*refusal)
+        return sql
 
 
 def _ask(monkeypatch, question):
@@ -42,12 +54,6 @@ def _ask(monkeypatch, question):
     "question",
     [
         "Ventas sin IVA de cada factura en noviembre 2026",
-        "Ventas sin IVA de cada producto en noviembre 2026",
-        "Ventas sin IVA de cada cliente en noviembre 2026",
-        "Ventas sin IVA de cada vendedor en noviembre 2026",
-        "Ventas sin IVA de cada marca en noviembre 2026",
-        "Ventas sin IVA de cada sede en noviembre 2026",
-        "Ventas sin IVA de cada mes en noviembre 2026",
         "Ventas sin IVA negativas en noviembre 2026",
         "Ventas sin IVA positivas en noviembre 2026",
         "Valores negativos sin IVA en noviembre 2026",
@@ -57,6 +63,7 @@ def _ask(monkeypatch, question):
         "Ventas sin IVA del articulo ABC123 o del articulo XYZ999 en noviembre 2026",
         "Ventas sin IVA solo de facturas en noviembre 2026",
         "Ventas sin IVA de las facturas en noviembre 2026",
+        "Ventas sin IVA de cada mes en noviembre 2026",
     ],
 )
 def test_unimplemented_qualifiers_execute_no_sql(monkeypatch, question):
@@ -67,6 +74,26 @@ def test_unimplemented_qualifiers_execute_no_sql(monkeypatch, question):
     assert engine.db.sql == []
     assert result.get("sql") in {None, ""}
     assert isinstance(result.get("error"), str) and result["error"].strip()
+
+
+@pytest.mark.parametrize(
+    ("question", "fragment"),
+    [
+        (
+            "Ventas sin IVA de cada producto en noviembre 2026",
+            "GROUP BY ArticulosCodigo",
+        ),
+        ("Ventas sin IVA de cada cliente en noviembre 2026", "GROUP BY TercerosID"),
+        ("Ventas sin IVA de cada vendedor en noviembre 2026", "vendedor_codigo"),
+        ("Ventas sin IVA de cada marca en noviembre 2026", "GROUP BY marca"),
+        ("Ventas sin IVA de cada sede en noviembre 2026", "GROUP BY DocumentosCodigo"),
+    ],
+)
+def test_grouped_dimensions_execute_supported_sql(monkeypatch, question, fragment):
+    engine, result = _ask(monkeypatch, question)
+    assert result["ok"] is True, result
+    assert fragment.lower() in result["sql"].lower()
+    assert len(engine.db.sql) == 1
 
 
 def test_supported_company_total_still_answers(monkeypatch):

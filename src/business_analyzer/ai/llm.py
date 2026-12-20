@@ -15,7 +15,6 @@ from vanna.legacy.chromadb.chromadb_vector import ChromaDB_VectorStore
 from vanna.legacy.openai import OpenAI_Chat
 
 from business_analyzer.core.config import Config
-from business_analyzer.core.query_cache import create_query_cache
 
 from .manager_report_routing import ManagerReportMixin
 
@@ -214,9 +213,6 @@ class LLMMixin:
 
     def __init__(self):
         self.provider = Config.AI_PROVIDER
-        self._query_cache = create_query_cache(
-            int(os.getenv("CACHE_TTL_SECONDS", "300"))
-        )
         ManagerReportMixin._init_manager_report_context(self)
         self.ai_client, ai_config, provider_type = _resolve_create_ai_client()(
             self.provider

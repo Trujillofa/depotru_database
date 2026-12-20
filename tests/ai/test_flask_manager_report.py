@@ -162,9 +162,12 @@ class TestManagerReportFlaskRoutes:
 
         assert response.status_code == 200
         payload = response.get_json()
-        assert payload["type"] == "text"
+        assert payload["type"] == "error"
         assert payload["id"]
-        assert "SQL" in payload["text"]
+        assert payload["ok"] is False
+        assert payload["failure_kind"] == "unsupported"
+        assert payload["error"]
+        assert payload.get("sql") is None
 
     def test_generate_report_endpoint_with_year_month(self, report_client):
         client, app, tmp_path, success = report_client
