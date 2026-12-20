@@ -87,7 +87,6 @@ _BRANCHES = (
     (("fef",), "FEF", "Sika Center"),
     (("fet",), "FET", "Calle 5"),
 )
-_BRANCH_LABEL = {"FED": "Almacén Principal", "FEF": "Sika Center", "FET": "Calle 5"}
 _KNOWN_BRANDS = {
     "sika",
     "cemex",
@@ -101,30 +100,6 @@ _KNOWN_BRANDS = {
     "holcim",
     "eternit",
     "pinturas",
-}
-_DIM_ALIASES = (
-    ("weekday", (("dia", "de", "la", "semana"),)),
-    ("branch", (("sucursal",), ("sucursales",), ("sede",), ("sedes",))),
-    ("brand", (("marca",), ("marcas",))),
-    ("supplier", (("proveedor",), ("proveedores",))),
-    ("vendor", (("vendedor",), ("vendedores",))),
-    ("product", (("producto",), ("productos",), ("articulo",), ("articulos",))),
-    ("category", (("categoria",), ("categorias",))),
-    ("customer", (("cliente",), ("clientes",))),
-    ("day", (("dia",), ("dias",))),
-    ("month", (("mes",), ("meses",))),
-)
-_DIM_TOKENS = {
-    "branch": {"sucursal", "sucursales", "sede", "sedes"},
-    "brand": {"marca", "marcas"},
-    "supplier": {"proveedor", "proveedores"},
-    "vendor": {"vendedor", "vendedores"},
-    "product": {"producto", "productos", "articulo", "articulos"},
-    "category": {"categoria", "categorias"},
-    "customer": {"cliente", "clientes"},
-    "day": {"dia", "dias"},
-    "month": {"mes", "meses"},
-    "weekday": {"semana"},
 }
 _RANK_DIMS = {
     "branch",
@@ -946,7 +921,6 @@ def _parse_filters(
             "las",
         }
         words: list[str] = []
-        cursor = cursor
         while cursor < len(view.tokens):
             if view.used[cursor]:
                 break
