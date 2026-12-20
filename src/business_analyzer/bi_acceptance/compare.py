@@ -427,6 +427,8 @@ def _judge_zero(
     if ref is None:
         ref = Decimal(0)
     got = numbers[0] if len(numbers) == 1 else None
+    if got is None and _single_null_scalar(payload):
+        got = Decimal(0)
     passed = ref == Decimal(0) and got == Decimal(0)
     return _public(passed, "zero", "within_tolerance" if passed else "mismatch")
 

@@ -87,6 +87,11 @@ def test_null_scalar_and_blank_ranking_key_match_the_same_reference():
         [{"valor": None}],
         {"ok": True, "rows": [{"valor": "0"}]},
     )
+    zero_both_null = judge(
+        "zero",
+        [{"valor": None}],
+        {"ok": True, "rows": [{"valor": None}]},
+    )
     zero_sum = judge(
         "decimal_sum",
         [{"valor": None}],
@@ -96,6 +101,7 @@ def test_null_scalar_and_blank_ranking_key_match_the_same_reference():
     assert missing_scalar["passed"] is False
     assert blank_ranking["passed"] is True
     assert zero_from_null["passed"] is True
+    assert zero_both_null["passed"] is True
     assert zero_sum["passed"] is True
 
 
