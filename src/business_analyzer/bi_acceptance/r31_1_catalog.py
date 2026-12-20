@@ -282,9 +282,11 @@ def r31_1_questions() -> list[dict[str, Any]]:
     period_metrics = ("sales_sin", "sales_con", "profit", "documents")
     for dim in period_dims:
         for metric in period_metrics:
+            filters = _filters_sql(brand="SIKA") if dim == "customer" else None
+            brand_clause = " de la marca SIKA" if dim == "customer" else ""
             question = (
                 f"Compara {_METRIC_QUESTION[metric]} por "
-                f"{_DIM_QUESTION[dim]} de noviembre de 2024 contra "
+                f"{_DIM_QUESTION[dim]}{brand_clause} de noviembre de 2024 contra "
                 "noviembre de 2023."
             )
             category = (
@@ -298,7 +300,7 @@ def r31_1_questions() -> list[dict[str, Any]]:
                 category=category,
                 question=question,
                 comparison="grouped_pair",
-                sql=_period_grouped_sql(metric, dim),
+                sql=_period_grouped_sql(metric, dim, filters=filters),
                 metric_id=_METRIC_ID[metric],
             )
 
@@ -336,7 +338,8 @@ def r31_1_questions() -> list[dict[str, Any]]:
 
     # 24 filtered comparisons: 12 period + 12 branch comparisons with a brand filter.
     for dim in ("vendor", "category", "customer", "product", "supplier", "branch"):
-        for metric in ("sales_sin", "profit"):
+        metrics = ("quantity", "tax") if dim == "customer" else ("sales_sin", "profit")
+        for metric in metrics:
             question = (
                 f"Compara {_METRIC_QUESTION[metric]} por "
                 f"{_DIM_QUESTION[dim]} de la marca SIKA de noviembre de 2024 "
