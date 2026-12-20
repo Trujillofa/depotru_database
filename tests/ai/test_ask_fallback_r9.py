@@ -73,8 +73,9 @@ def test_four_counterexamples_do_not_share_one_company_total():
     assert seen[0] and "DocumentosCodigo = 'FET'" in seen[0]
     assert seen[1] and "COUNT(DISTINCT" in seen[1] and "SUM(TotalSinIva)" not in seen[1]
     assert seen[2] and "SIKA" in seen[2]
-    assert seen[3] is None
-    assert len({seen[0], seen[1], seen[2], company_sql}) == 4
+    assert seen[3] and "valor_a" in seen[3] and "valor_b" in seen[3]
+    assert "TotalMasIva" in seen[3] and "TotalSinIva" not in seen[3]
+    assert len({seen[0], seen[1], seen[2], seen[3], company_sql}) == 5
 
 
 @pytest.mark.parametrize(
@@ -186,9 +187,11 @@ def test_multiple_periods_are_not_collapsed_to_the_first_month():
 
 def test_plain_comparison_is_not_a_single_period_total():
     engine, result = _ask("Compara ventas de noviembre 2026 contra noviembre 2025")
-    assert result["ok"] is False
-    assert engine.db.sql == []
-    assert result.get("sql") in {None, ""}
+    assert result["ok"] is True
+    assert len(engine.db.sql) == 1
+    assert "valor_a" in result["sql"] and "valor_b" in result["sql"]
+    assert "TotalMasIva" in result["sql"]
+    assert "SUM(TotalSinIva)" not in result["sql"]
 
 
 def test_ranking_preserves_product_grain():

@@ -248,7 +248,12 @@ REFUSAL_QUESTIONS = [
 
 
 def _sqlite_sql(sql: str) -> str:
-    text = re.sub(r"(?i)\bSELECT\s+TOP\s+\(?\s*\d+\s*\)?", "SELECT ", sql)
+    text = re.sub(
+        r"(?i),\s*MAX\((?:VendedorFactura|ArticulosNombre|TercerosNombres)\)\s+AS\s+nombre",
+        "",
+        sql,
+    )
+    text = re.sub(r"(?i)\bSELECT\s+TOP\s+\(?\s*\d+\s*\)?", "SELECT ", text)
     text = re.sub(
         r"(?i)\b(decimal|numeric)\s*\(\s*\d+\s*,\s*\d+\s*\)",
         "REAL",

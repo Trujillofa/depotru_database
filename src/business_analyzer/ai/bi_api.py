@@ -1228,6 +1228,52 @@ def _refusal_message(question: str) -> str:
     )
 
 
+def _vendor_name_refusal(question: str, engine: Any) -> str | None:
+    """Validate that an explicit vendor name identifies one vendor code."""
+    if "vendedor" not in (question or "").lower():
+        return None
+    try:
+        from business_analyzer.ai.deterministic_sql import build_query_plan
+
+        plan = build_query_plan(question)
+    except Exception:  # noqa: BLE001
+        return None
+    if plan is None:
+        return None
+    names = [item.value for item in plan.filters if item.kind == "vendor_name"]
+    if not names:
+        return None
+    db = getattr(engine, "db", None)
+    execute = getattr(db, "execute_readonly_query", None)
+    if not callable(execute) or not plan.periods:
+        return None
+    name = names[0].replace("'", "''")
+    period = plan.periods[0]
+    from depotru_kernel.documents import excluded_document_sql_in_list
+
+    lookup = (
+        "SELECT COUNT(DISTINCT CONVERT(varchar(40), vendedor_codigo)) AS n "
+        "FROM banco_datos WHERE "
+        f"Fecha >= '{period.start}' AND Fecha < '{period.end}' "
+        "AND UPPER(LTRIM(RTRIM(COALESCE(VendedorFactura, '')))) = "
+        f"'{name}' AND DocumentosCodigo NOT IN "
+        f"({excluded_document_sql_in_list()})"
+    )
+    try:
+        rows = execute(lookup, timeout=15)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+    try:
+        count = int(next(iter(rows[0].values())))
+    except (TypeError, ValueError):
+        return None
+    if count == 1:
+        return None
+    return "No se pudo identificar un único vendedor con ese nombre en el periodo."
+
+
 def ask_nl(
     question: str,
     *,
@@ -1257,6 +1303,19 @@ def ask_nl(
         return _finish_ask(q, {**preflight, "id": ask_id})
 
     engine = vn if vn is not None else _get_vanna()
+    vendor_error = _vendor_name_refusal(q, engine)
+    if vendor_error is not None:
+        return _finish_ask(
+            q,
+            {
+                "type": "error",
+                "id": ask_id,
+                "error": vendor_error,
+                "ok": False,
+                "failure_kind": "ambiguous",
+                "sql": None,
+            },
+        )
     try:
         from business_analyzer.ai.charts import clear_chart_query_context
 

@@ -185,9 +185,11 @@ def test_catalog_expected_answers_are_deterministic_and_refusals_unified():
         question = item["question"]
         comparison = item["comparison"]
         if comparison in {"unsupported", "ambiguous", "unavailable"}:
-            assert classify_business_capability(question) == item.get(
-                "expect_failure"
-            ), item["id"]
+            from business_analyzer.ai.capability import preflight_question
+
+            pf = preflight_question(question)
+            assert pf is not None and pf["ok"] is False, item["id"]
+            assert pf["failure_kind"] == item.get("expect_failure"), item["id"]
             continue
         if definitional_answer(question):
             covered += 1
@@ -195,7 +197,7 @@ def test_catalog_expected_answers_are_deterministic_and_refusals_unified():
         assert classify_business_capability(question) is None, item["id"]
         assert deterministic_sql(question) is not None, item["id"]
         covered += 1
-    assert covered == 402
+    assert covered == 448
 
 
 def test_extended_sql_parses_as_tsql():

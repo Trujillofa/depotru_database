@@ -113,9 +113,9 @@ PHASE1_ANSWER_QUESTIONS = {
 def test_every_training_question_matches_its_answer_or_refuse_label():
     phase1 = [question for question, _sql in training.get_phase1_training_examples()]
     j3 = [question for question, _sql in training.get_j3system_training_examples()]
-    answer_questions = PHASE1_ANSWER_QUESTIONS | set(j3)
+    answer_questions = PHASE1_ANSWER_QUESTIONS
     assert PHASE1_ANSWER_QUESTIONS <= set(phase1)
-    assert set(j3) == answer_questions - PHASE1_ANSWER_QUESTIONS
+    assert not (set(j3) & PHASE1_ANSWER_QUESTIONS)
 
     for question in phase1 + j3:
         route = route_deterministic(question)
@@ -261,7 +261,12 @@ def test_unknown_qualifiers_refuse_before_sql():
 
 
 def _sqlite_sql(sql: str) -> str:
-    text = re.sub(r"(?i)\b(decimal|numeric)\s*\(\s*\d+\s*,\s*\d+\s*\)", "REAL", sql)
+    text = re.sub(
+        r"(?i),\s*MAX\((?:VendedorFactura|ArticulosNombre|TercerosNombres)\)\s+AS\s+nombre",
+        "",
+        sql,
+    )
+    text = re.sub(r"(?i)\b(decimal|numeric)\s*\(\s*\d+\s*,\s*\d+\s*\)", "REAL", text)
     text = re.sub(
         r"(?i)CONVERT\(varchar\(40\),\s*vendedor_codigo\)",
         "CAST(vendedor_codigo AS TEXT)",

@@ -17,29 +17,29 @@ On 2026-12-15 a read-only `INFORMATION_SCHEMA` query reported `banco_datos.Fecha
 
 ## Catalog
 
-`business_analyzer.bi_acceptance` holds 444 distinct Spanish questions: the permanent 144-question catalog plus an independent 300-question set using closed 2023/2024 windows, authored from the metric definitions rather than from the SQL generator. Counts below are the minimum and the current catalog:
+`business_analyzer.bi_acceptance` holds 517 distinct Spanish questions: 217 permanent questions (144 original plus 73 R31 questions) and an independent 300-question set using closed 2023/2024 windows, authored from the metric definitions rather than from the SQL generator. The R31 set adds relative periods, VAT variants, filtered groups/rankings with names, default-VAT comparisons, and near-miss refusals. Counts below are the minimum and the current catalog:
 
 | Category | Minimum | Current |
 |---|---|---|
-| sales_history | 12 | 126 |
-| profitability | 12 | 52 |
+| sales_history | 12 | 137 |
+| profitability | 12 | 58 |
 | inventory | 12 | 12 |
-| customer | 10 | 11 |
+| customer | 10 | 13 |
 | receivables | 10 | 10 |
-| product_category | 10 | 32 |
-| supplier_brand | 8 | 17 |
-| branch_sales | 8 | 124 |
+| product_category | 10 | 40 |
+| supplier_brand | 8 | 25 |
+| branch_sales | 8 | 134 |
 | returns | 8 | 8 |
-| invoices | 6 | 40 |
-| refusal | 4 | 12 |
+| invoices | 6 | 41 |
+| refusal | 4 | 39 |
 
-Money comparisons use `Decimal` with a tolerance of `0.01`. Percentage comparisons use the 0–1 ratio and reject a percent-point value such as 50 for one half. Reference SQL is read-only and, when it reads `banco_datos`, includes the five canonical exclusions. Vendor questions count distinct `vendedor_codigo` and do not select names.
+Money comparisons use `Decimal` with a tolerance of `0.01`. Percentage comparisons use the 0–1 ratio and reject a percent-point value such as 50 for one half. Reference SQL is read-only and, when it reads `banco_datos`, includes the five canonical exclusions. Vendor, product, and customer groupings/rankings return the code as `clave` with the display name beside it as `nombre`; explicit vendor-name filters must identify one vendor code.
 
 Production `ask_nl` does not import this catalog. Ambiguous, unsupported, and unavailable questions are detected by `business_analyzer.ai.capability` from the business shape of the sentence. Definitional answers (returns stay in the net, the five exclusion codes, ticket counted per document) come from the metric dictionary and still have to contain the expected phrases. A numerical question with no SQL result fails.
 
-Financial NL→SQL is deterministic only: `AIVanna.generate_sql` routes manager reports, then calls the reviewed deterministic builder or raises a typed Spanish refusal. It never calls the model and never reads or writes a SQL cache. The builder understands a closed vocabulary of metrics, periods, grouping dimensions (branch, vendor, brand, supplier, product, category, customer, day, month, weekday), filters, rankings, and exact report shapes; any unrecognized word or qualifier is refused. Questions without a period ask for one; unstated VAT on sales defaults to gross sales with IVA and is disclosed in the presentation. Weekday SQL uses `DATEDIFF` from 1900-01-01 and does not depend on `DATEFIRST` or SQL Server language. AI remains available for report narratives, summaries, and charts, not financial SQL.
+Financial NL→SQL is deterministic only: `AIVanna.generate_sql` routes manager reports, then calls the reviewed deterministic parser, query plan and SQL writer, or raises a typed Spanish refusal. It never calls the model and never reads or writes a SQL cache. Every word must be consumed by the plan or be true filler; the plan allows one metric, one grouping and one explicit period (or one comparison pair). Unrecognized qualifiers, second groupings/periods, unsupported combinations and percentage/warehouse/week/subcategory groupings are refused. Questions without a period ask for one; unstated VAT on sales and ticket defaults to gross sales with IVA and is disclosed in the presentation, including credit/cash and document-type queries. Relative-period labels, VAT basis, branch and result limits come from the executed plan, and current periods are marked partial. Vendor, product and customer outputs include display names beside codes. Weekday SQL uses `DATEDIFF` from 1900-01-01 and does not depend on `DATEFIRST` or SQL Server language. J3System warehouse questions require an explicit period; OTIF, PyG, DIAN, quote-conversion, critical-inventory and returns-reconciliation fixed-date reports are refused. AI remains available for report narratives, summaries, and charts, not financial SQL.
 
-Older category names were folded into these areas. The extra questions add monthly trend, a partial November period, weighted margin, negative-margin products, least-profitable products, supplier and product rankings, customer counts, repeat-purchase counts, and an anonymized customer set (`HASHBYTES` of `TercerosID`). Inventory valuation, turnover, coverage, replenishment, retention, inactivity, and company-wide receivables stay `unavailable` because those formulas are not defined here. Customer names are not stored.
+Older category names were folded into these areas. The extra questions add monthly trend, a partial November period, weighted margin, negative-margin products, least-profitable products, supplier and product rankings, customer counts, repeat-purchase counts, and an anonymized customer set (`HASHBYTES` of `TercerosID`). Inventory valuation, turnover, coverage, replenishment, retention, inactivity, and company-wide receivables stay `unavailable` because those formulas are not defined here. Customer names are not accepted as filters; `TercerosNombres` is shown only as the display label beside `TercerosID`. Explicit vendor-name filters must match exactly one vendor code in the period.
 
 Commands, from the database worktree with `PYTHONPATH=src`:
 
@@ -81,7 +81,7 @@ Live commands require `--confirm-live`. Raw rows stay under `BI_ACCEPTANCE_CACHE
 
 ## What was executed on 2026-12-16
 
-- Offline catalog on 2026-12-19: 444 questions (144 permanent + 300 independent), every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
+- Offline catalog on 2026-12-19: 517 questions (217 permanent + 300 independent, including the 73 R31 questions), every category at or above its minimum, `live_accuracy=null`, `business_accuracy=null`. This does not call a model or the database.
 - CI-safe pytest on 2026-12-17: 2104 passed, 4 skipped, 36 deselected. The four skips remain the pre-existing formatting tests.
 - One application failover probe on 2026-12-17 calls `ask_nl` with the primary forced down. It does not choose the SQL itself. The supported total, Calle 5 filter, invoice count, and explicit comparison matched independent read-only references. An untaxed comparison and an unsupported question executed no SQL. `local_model=not_invoked`. No amounts were printed.
 - One manager data profile for November 2026, measured on 2026-12-15. Only phase durations were printed. See the operations runbook.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -135,24 +136,104 @@ def vat_basis(question: str) -> str:
     return "no_indicado"
 
 
-def _limitations(question: str, kind: str | None) -> list[str]:
+def _plan_for_question(question: str):
+    try:
+        from business_analyzer.ai.deterministic_sql import build_query_plan
+
+        return build_query_plan(question)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_BRANCH_LABELS = {
+    "FED": "Almacén Principal",
+    "FEF": "Sika Center",
+    "FET": "Calle 5",
+}
+
+
+def _period_presentation(plan) -> dict[str, Any] | None:
+    if plan is None or not plan.periods:
+        return None
+    if len(plan.periods) == 1:
+        period = plan.periods[0]
+        return {
+            "label": period.label,
+            "start": period.start,
+            "end_exclusive": period.end,
+            "timezone": BUSINESS_TIMEZONE,
+            "partial": period.partial,
+        }
+    return {
+        "label": " vs ".join(period.label for period in plan.periods),
+        "periods": [
+            {
+                "label": period.label,
+                "start": period.start,
+                "end_exclusive": period.end,
+                "timezone": BUSINESS_TIMEZONE,
+                "partial": period.partial,
+            }
+            for period in plan.periods
+        ],
+        "timezone": BUSINESS_TIMEZONE,
+    }
+
+
+def _branch_presentation(plan) -> dict[str, Any] | None:
+    if plan is None:
+        return None
+    branch = plan.branch_filter
+    if branch is not None:
+        label = _BRANCH_LABELS.get(branch.value, branch.value)
+        if branch.negative:
+            label = f"Sin {label}"
+        return {
+            "code": branch.value,
+            "label": label,
+            "negative": branch.negative,
+        }
+    for item in plan.filters:
+        if item.kind == "branch_in":
+            codes = item.value.split(",")
+            return {
+                "code": ",".join(codes),
+                "label": ", ".join(_BRANCH_LABELS.get(code, code) for code in codes),
+            }
+    if plan.branch_comparison:
+        codes = plan.branch_comparison
+        return {
+            "code": ",".join(codes),
+            "label": ", ".join(_BRANCH_LABELS.get(code, code) for code in codes),
+        }
+    return None
+
+
+def _limitations(plan, kind: str | None) -> list[str]:
     notes = [
         "Zona horaria de negocio: America/Bogota.",
         "Las ventas de banco_datos excluyen los documentos XY, AS, TS, YX e ISC.",
         "Las devoluciones (cantidad negativa) siguen en el neto salvo que la pregunta las excluya.",
     ]
-    if extract_period(question) is None:
+    if plan is None or not plan.periods:
         notes.append("La pregunta no fija un periodo cerrado; no se asume un rango.")
-    lowered = (question or "").lower()
-    if (
-        vat_basis(question) == "con_iva"
-        and "sin iva" not in lowered
-        and "con iva" not in lowered
-        and not re.search(r"\biva\b", lowered)
-    ):
-        notes.append(
-            "Sin mención explícita de IVA, las ventas se reportan con IVA (TotalMasIva)."
-        )
+    if plan is not None:
+        if plan.metric in {"sales", "ticket"} and not plan.explicit_tax:
+            notes.append(
+                "Sin mención explícita de IVA, las ventas se reportan con IVA (TotalMasIva)."
+            )
+        for period in plan.periods:
+            if period.partial:
+                end_date = (
+                    date.fromisoformat(period.end) - timedelta(days=1)
+                ).isoformat()
+                notes.append(f"Periodo en curso: datos hasta {end_date}.")
+        if plan.rank_n is not None:
+            notes.append(f"Límite de resultados: {plan.rank_n}.")
+            if plan.rank_default_size:
+                notes.append(
+                    f"Se muestran los primeros {plan.rank_n} resultados por defecto."
+                )
     if kind in {"unsupported", "missing"}:
         notes.append(
             "No se inventó una fórmula ni una cifra para datos no disponibles."
@@ -202,8 +283,10 @@ def summarize_rows(columns: list[Any], rows: list[Any]) -> tuple[str, str | None
     return f"La consulta devolvió {count} filas.", None
 
 
-def present_answer(question: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Attach a Spanish presentation. Keeps a caller-supplied public error string."""
+def present_answer(
+    question: str, payload: dict[str, Any], plan: Any = None
+) -> dict[str, Any]:
+    """Attach a Spanish presentation built from the query plan, not prose."""
     out = dict(payload)
     kind = out.get("failure_kind")
     if not isinstance(kind, str):
@@ -228,14 +311,15 @@ def present_answer(question: str, payload: dict[str, Any]) -> dict[str, Any]:
             out["failure_kind"] = detected
     if kind:
         out["failure_kind"] = kind
-    branch = extract_branch(question)
-    period = extract_period(question)
+    if plan is None and question:
+        plan = _plan_for_question(question)
     out["presentation"] = {
         "answer": answer,
-        "period": period,
+        "period": _period_presentation(plan),
         "currency": "COP",
-        "vat_basis": vat_basis(question),
-        "branch": branch,
+        "vat_basis": plan.vat_basis if plan is not None else "no_indicado",
+        "branch": _branch_presentation(plan),
+        "row_limit": plan.rank_n if plan is not None else None,
         "filters": {
             "document_exclusions": ["XY", "AS", "TS", "YX", "ISC"],
             "timezone": BUSINESS_TIMEZONE,
@@ -247,7 +331,7 @@ def present_answer(question: str, payload: dict[str, Any]) -> dict[str, Any]:
             in {"ai", "database", "auth", "invalid_sql", "timeout", "unsupported"}
             else "La cifra proviene de las filas ejecutadas, no de una estimación."
         ),
-        "limitations": _limitations(question, kind),
+        "limitations": _limitations(plan, kind),
     }
     return out
 
