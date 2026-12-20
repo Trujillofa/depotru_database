@@ -51,6 +51,21 @@ def acceptance_row_limit() -> int:
     return parse_row_limit("BI_ACCEPTANCE_ROW_LIMIT", DEFAULT_ACCEPTANCE_ROWS)
 
 
+def truncation_warning(*, limit: int | None = None, total: int | None = None) -> str:
+    """User-facing notice that a displayed result set is incomplete."""
+    if isinstance(limit, int) and isinstance(total, int) and total > limit:
+        return (
+            f"La respuesta está truncada: se muestran {limit} de {total} filas "
+            "y no representa el conjunto completo."
+        )
+    if isinstance(limit, int):
+        return (
+            f"La respuesta está truncada a las primeras {limit} filas "
+            "y no representa el conjunto completo de filas."
+        )
+    return "La respuesta está truncada y no representa el conjunto completo de filas."
+
+
 def vanna_display_row_limit() -> int:
     return parse_row_limit("MAX_DISPLAY_ROWS", DEFAULT_VANNA_DISPLAY_ROWS)
 

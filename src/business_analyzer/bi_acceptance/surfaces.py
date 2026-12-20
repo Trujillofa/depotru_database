@@ -153,19 +153,29 @@ def _reject_truncated(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def engine_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
+def engine_ask(
+    question: str,
+    *,
+    timeout_s: float = 60,
+    allow_truncated: bool = False,
+) -> dict[str, Any]:
     def _call() -> dict[str, Any]:
         from business_analyzer.ai.bi_api import ask_nl
 
         result = ask_nl(question, row_limit=_acceptance_row_limit())
         if not isinstance(result, dict):
             return unexecuted("engine")
-        return _reject_truncated(result)
+        return result if allow_truncated else _reject_truncated(result)
 
     return _limit(_call, timeout_s)
 
 
-def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
+def vanna_http_ask(
+    question: str,
+    *,
+    timeout_s: float = 60,
+    allow_truncated: bool = False,
+) -> dict[str, Any]:
     base = os.getenv("BI_BENCH_VANNA_URL", "").rstrip("/")
     if not base:
         return unexecuted("vanna_http_not_configured")
@@ -209,7 +219,7 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         if executed.get("type") == "sql_error":
             return {"ok": False, "failure_kind": "invalid_sql", "sql": sql}
-        if executed.get("truncated") is True:
+        if executed.get("truncated") is True and not allow_truncated:
             return {
                 "ok": False,
                 "failure_kind": "truncated",
@@ -220,17 +230,42 @@ def vanna_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
                 "total_row_count": executed.get("total_row_count"),
             }
         frame = executed.get("df_raw") or executed.get("df")
-        rows: list[Any] = []
+        rows = []
         if isinstance(frame, str):
             parsed = json.loads(frame)
             if isinstance(parsed, list):
                 rows = parsed
-        return {"ok": True, "type": "df", "sql": sql, "rows": rows}
+        result: dict[str, Any] = {
+            "ok": True,
+            "type": "df",
+            "sql": sql,
+            "rows": rows,
+        }
+        if allow_truncated:
+            returned = executed.get("returned_row_count")
+            if not isinstance(returned, int):
+                returned = len(rows)
+            result.update(
+                {
+                    "row_limit": executed.get("row_limit"),
+                    "row_count": returned,
+                    "returned_row_count": returned,
+                    "total_row_count": executed.get("total_row_count"),
+                    "truncated": bool(executed.get("truncated")),
+                    "warning": executed.get("warning"),
+                }
+            )
+        return result
 
     return _limit(_call, timeout_s)
 
 
-def bff_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
+def bff_http_ask(
+    question: str,
+    *,
+    timeout_s: float = 60,
+    allow_truncated: bool = False,
+) -> dict[str, Any]:
     base = os.getenv("BI_BENCH_BFF_URL", "").rstrip("/")
     key = os.getenv("BI_BENCH_API_KEY", "")
     if not base or not key:
@@ -254,13 +289,18 @@ def bff_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         result = payload.get("result") if isinstance(payload, dict) else None
         if isinstance(result, dict):
-            return _reject_truncated(result)
+            return result if allow_truncated else _reject_truncated(result)
         return payload
 
     return _limit(_call, timeout_s)
 
 
-def inbox_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
+def inbox_http_ask(
+    question: str,
+    *,
+    timeout_s: float = 60,
+    allow_truncated: bool = False,
+) -> dict[str, Any]:
     base = os.getenv("BI_BENCH_INBOX_URL", "").rstrip("/")
     cookie = os.getenv("BI_BENCH_INBOX_COOKIE", "")
     if not base or not cookie:
@@ -280,7 +320,7 @@ def inbox_http_ask(question: str, *, timeout_s: float = 60) -> dict[str, Any]:
         )
         result = payload.get("result") if isinstance(payload, dict) else None
         if isinstance(result, dict):
-            return _reject_truncated(result)
+            return result if allow_truncated else _reject_truncated(result)
         return payload
 
     return _limit(_call, timeout_s)

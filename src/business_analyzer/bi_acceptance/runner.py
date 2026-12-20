@@ -17,8 +17,9 @@ from business_analyzer.bi_acceptance.compare import judge
 from depotru_kernel.documents import CANONICAL_EXCLUDED_DOCUMENT_CODES
 
 QueryFn = Callable[[str], list[dict[str, Any]]]
-AskFn = Callable[[str], dict[str, Any]]
+AskFn = Callable[..., dict[str, Any]]
 _REFUSAL_COMPARISONS = {"unsupported", "ambiguous", "unavailable"}
+_TRUNCATED_COMPARISONS = {"truncated_grouped_pair"}
 _QUOTA_CODES = {"quota", "billing"}
 
 
@@ -184,7 +185,10 @@ def run_question(
     else:
         with overall_deadline(deadline_s):
             try:
-                payload = ask(str(item["question"]))
+                if comparison in _TRUNCATED_COMPARISONS:
+                    payload = ask(str(item["question"]), allow_truncated=True)
+                else:
+                    payload = ask(str(item["question"]))
             except TimeoutError:
                 judgment = {"passed": False, "difference_class": "timeout"}
             except Exception:

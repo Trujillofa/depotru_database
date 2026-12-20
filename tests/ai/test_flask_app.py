@@ -102,7 +102,15 @@ class TestSmartVannaFlaskApp:
         assert payload["returned_row_count"] == 5
         assert payload["total_row_count"] == 15
         assert payload["truncated"] is True
+        assert "truncada" in str(payload["warning"]).lower()
         assert len(json.loads(payload["df_raw"])) == 5
+
+    def test_patched_vanna_js_displays_truncation_warning(self):
+        from business_analyzer.ai.flask_app import patched_vanna_js_content
+
+        script = patched_vanna_js_content()
+        assert 'if(R.truncated)Se({type:"text",id:R.id,text:R.warning||' in script
+        assert 'if(T.truncated)Se({type:"text",id:T.id,text:T.warning||' in script
 
     def test_run_sql_caches_df_raw(self, flask_client):
         client, app = flask_client

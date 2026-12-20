@@ -87,6 +87,7 @@ def _q(
         in {
             "grouped_pair",
             "grouped",
+            "truncated_grouped_pair",
             "decimal_sum",
             "integer",
             "member_set",
@@ -282,11 +283,9 @@ def r31_1_questions() -> list[dict[str, Any]]:
     period_metrics = ("sales_sin", "sales_con", "profit", "documents")
     for dim in period_dims:
         for metric in period_metrics:
-            filters = _filters_sql(brand="SIKA") if dim == "customer" else None
-            brand_clause = " de la marca SIKA" if dim == "customer" else ""
             question = (
                 f"Compara {_METRIC_QUESTION[metric]} por "
-                f"{_DIM_QUESTION[dim]}{brand_clause} de noviembre de 2024 contra "
+                f"{_DIM_QUESTION[dim]} de noviembre de 2024 contra "
                 "noviembre de 2023."
             )
             category = (
@@ -296,11 +295,16 @@ def r31_1_questions() -> list[dict[str, Any]]:
                 if metric == "profit"
                 else "sales_history"
             )
+            # Unrestricted customer groupings exceed the staging and production
+            # row caps; assert explicit truncation and a valid ordered prefix.
+            comparison = (
+                "truncated_grouped_pair" if dim == "customer" else "grouped_pair"
+            )
             add(
                 category=category,
                 question=question,
-                comparison="grouped_pair",
-                sql=_period_grouped_sql(metric, dim, filters=filters),
+                comparison=comparison,
+                sql=_period_grouped_sql(metric, dim),
                 metric_id=_METRIC_ID[metric],
             )
 
@@ -338,8 +342,7 @@ def r31_1_questions() -> list[dict[str, Any]]:
 
     # 24 filtered comparisons: 12 period + 12 branch comparisons with a brand filter.
     for dim in ("vendor", "category", "customer", "product", "supplier", "branch"):
-        metrics = ("quantity", "tax") if dim == "customer" else ("sales_sin", "profit")
-        for metric in metrics:
+        for metric in ("sales_sin", "profit"):
             question = (
                 f"Compara {_METRIC_QUESTION[metric]} por "
                 f"{_DIM_QUESTION[dim]} de la marca SIKA de noviembre de 2024 "

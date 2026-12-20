@@ -85,10 +85,6 @@ def test_real_ask_nl_uses_the_deterministic_runtime_without_model(monkeypatch):
 
     vn.db = DB()
 
-    class Parent:
-        def generate_sql(self, *_args, **_kwargs):
-            raise AssertionError("parent model path invoked")
-
     result = ask_nl("Ventas sin IVA en noviembre de 2026", vn=vn)
     assert result["ok"] is True
     assert len(executed) == 1

@@ -300,6 +300,26 @@ def patched_vanna_js_content() -> str:
         'if(Se(E),E.type!=="sql")return;',
         _MANAGER_REPORT_JS_SNIPPET_E,
     )
+    truncated_js = (
+        'if(R.truncated)Se({type:"text",id:R.id,text:R.warning||'
+        '"La respuesta está truncada y no representa el conjunto completo de filas."});'
+    )
+    patched = patched.replace(
+        'const R=await Pe("run_sql","GET",{id:r});if(Se(R),R.type==="df")',
+        'const R=await Pe("run_sql","GET",{id:r});'
+        + truncated_js
+        + 'if(Se(R),R.type==="df")',
+    )
+    truncated_js_t = (
+        'if(T.truncated)Se({type:"text",id:T.id,text:T.warning||'
+        '"La respuesta está truncada y no representa el conjunto completo de filas."});'
+    )
+    patched = patched.replace(
+        'const T=await Pe("run_sql","GET",{id:E.id});if(Se(T),T.type!=="df")return;',
+        'const T=await Pe("run_sql","GET",{id:E.id});'
+        + truncated_js_t
+        + 'if(Se(T),T.type!=="df")return;',
+    )
     return patched
 
 
@@ -968,7 +988,10 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                 cache.set(id=id, field="df_raw", value=df_raw)
                 cache.set(id=id, field="plotly_code", value=None)
 
-                from business_analyzer.core.row_limits import vanna_display_row_limit
+                from business_analyzer.core.row_limits import (
+                    truncation_warning,
+                    vanna_display_row_limit,
+                )
 
                 display_limit = vanna_display_row_limit()
                 total_source = (
@@ -978,6 +1001,7 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                 should_chart = chart_enabled and vn.should_generate_chart(
                     df_raw if df_raw is not None and not df_raw.empty else df_display
                 )
+                truncated = bool(total_rows > display_limit)
 
                 return jsonify(
                     {
@@ -996,7 +1020,12 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                         "row_limit": display_limit,
                         "total_row_count": total_rows,
                         "returned_row_count": min(total_rows, display_limit),
-                        "truncated": bool(total_rows > display_limit),
+                        "truncated": truncated,
+                        "warning": (
+                            truncation_warning(limit=display_limit, total=total_rows)
+                            if truncated
+                            else None
+                        ),
                         "should_generate_chart": should_chart,
                     }
                 )

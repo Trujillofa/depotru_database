@@ -347,6 +347,8 @@ def judge(
         return _judge_members(rows, _engine_rows(payload))
     if comparison == "grouped_pair":
         return _judge_grouped_pair(reference_rows, _engine_rows(payload))
+    if comparison == "truncated_grouped_pair":
+        return _judge_truncated_grouped_pair(reference_rows, payload)
     if comparison == "zero":
         return _judge_zero(reference_rows, payload)
     if comparison == "empty":
@@ -425,6 +427,74 @@ def _judge_grouped(
         return _public(False, "grouped", "mismatch")
     passed = all(same(reference_map[key], produced_map[key]) for key in reference_map)
     return _public(passed, "grouped", "within_tolerance" if passed else "mismatch")
+
+
+def _truncation_warning_present(payload: dict[str, Any], limit: int) -> bool:
+    presentation = payload.get("presentation")
+    if isinstance(presentation, dict):
+        if presentation.get("truncated") is not True:
+            return False
+        if presentation.get("row_limit") != limit:
+            return False
+        notes = presentation.get("limitations")
+        if not isinstance(notes, list):
+            return False
+        return any(
+            isinstance(note, str) and "truncad" in note.lower() for note in notes
+        )
+    warning = payload.get("warning")
+    return isinstance(warning, str) and "truncad" in warning.lower()
+
+
+def _judge_truncated_grouped_pair(
+    reference_rows: list[dict[str, Any]] | None,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Verify an intentionally truncated grouped comparison.
+
+    The returned prefix must match the independent reference row-for-row, the
+    cap must be reached without pretending the result is complete, and the
+    surface must disclose truncation to the user.
+    """
+    if reference_rows is None:
+        return _public(False, "truncated_grouped_pair", "not_run")
+    reference, reference_error = _labeled_pair_rows(reference_rows)
+    produced, produced_error = _labeled_pair_rows(_engine_rows(payload))
+    if reference_error or produced_error:
+        return _public(
+            False,
+            "truncated_grouped_pair",
+            produced_error or reference_error or "mismatch",
+        )
+    if payload.get("ok") is not True or payload.get("type") == "error":
+        return _public(False, "truncated_grouped_pair", "mismatch")
+    if payload.get("truncated") is not True:
+        return _public(False, "truncated_grouped_pair", "not_truncated")
+    limit = payload.get("row_limit")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return _public(False, "truncated_grouped_pair", "malformed")
+    returned = payload.get("row_count")
+    if not isinstance(returned, int) or isinstance(returned, bool):
+        return _public(False, "truncated_grouped_pair", "malformed")
+    if returned != limit or len(produced) != limit:
+        return _public(False, "truncated_grouped_pair", "cardinality")
+    if len(reference) <= limit:
+        return _public(False, "truncated_grouped_pair", "not_truncated")
+    total = payload.get("total_row_count")
+    if total is not None and (
+        not isinstance(total, int) or isinstance(total, bool) or total <= limit
+    ):
+        return _public(False, "truncated_grouped_pair", "malformed")
+    if not _truncation_warning_present(payload, limit):
+        return _public(False, "truncated_grouped_pair", "missing_warning")
+    for index in range(limit):
+        ref_key, ref_a, ref_b = reference[index]
+        got_key, got_a, got_b = produced[index]
+        if got_key != ref_key:
+            return _public(False, "truncated_grouped_pair", "order")
+        if not (same(ref_a, got_a) and same(ref_b, got_b)):
+            return _public(False, "truncated_grouped_pair", "mismatch")
+    return _public(True, "truncated_grouped_pair", "within_tolerance")
 
 
 def _judge_grouped_pair(

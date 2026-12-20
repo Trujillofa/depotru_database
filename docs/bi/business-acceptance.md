@@ -69,10 +69,16 @@ Before sending any live question, the acceptance CLI validates that the selected
 HTTP surfaces allow at least the acceptance row limit. Invalid, non-positive,
 or excessive values (over 50,000) are rejected. BFF requests above its maximum
 return a validation error; Vanna reports `row_limit`, `returned_row_count`,
-`total_row_count`, and `truncated`, and the acceptance adapters fail a
-truncated response instead of comparing a prefix. The anonymized customer-set
-question requires 5,000-row staging limits to return all rows. Production keeps
-the smaller limits; large production result sets should use pagination or
+`total_row_count`, `truncated`, and a Spanish `warning` that its UI displays.
+Engine, BFF and Inbox responses disclose the same truncation through
+`presentation.truncated` and `presentation.limitations`. The acceptance
+adapters fail an unexpected truncated response instead of comparing a prefix.
+The four unrestricted grouped comparisons by customer are explicit
+`truncated_grouped_pair` cases: they require the row cap to be reached, an
+ordered prefix that matches the independent reference row-for-row, and the
+truncation warning on the surface. The anonymized customer-set question
+requires 5,000-row staging limits to return all rows. Production keeps the
+smaller limits; large production result sets should use pagination or
 controlled exports, not raised globals.
 
 Resume reuses a result only when the newest attempt for that surface, question, dataset fingerprint, code revision, reference version, and reporting cutoff succeeded. A newer failure in the same context is retried. Older attempts stay in the history and are not reused. A different context does not overwrite another context's history. Writes take an exclusive lock and replace the file atomically. An empty selection is not a success.
