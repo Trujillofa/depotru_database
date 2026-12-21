@@ -1,18 +1,18 @@
 [Unit]
 Description=Depotru: re-apply J3 website warehouse allowlist to Magento MSI (#182)
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
+Requires=docker.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/Projects/depotru_database
-# Load DB + Magento SSH from env file (created by install script)
-EnvironmentFile=-%h/.config/depotru/website-stock.env
-Environment=PYTHONPATH=src
-# Prefer venv python when present
-ExecStart=%h/Projects/depotru_database/.venv/bin/python scripts/ops/run_website_stock_allowlist_sync.py
+User=arch2
+Group=arch2
+# Fixed container name + StartPre/StopPost cleanup so a timeout or crash cannot
+# leave a container running into the next timer fire.
+ExecStartPre=-/usr/bin/newgrp docker -c "/usr/bin/docker rm -f depotru-website-stock-allowlist-sync"
+ExecStart=/usr/bin/newgrp docker -c "/usr/bin/docker run --rm --name depotru-website-stock-allowlist-sync --env-file /opt/stacks/depotru/env/website-stock.env -v /opt/stacks/depotru/magento:/opt/magento:ro -v /opt/stacks/depotru/magento/known_hosts:/root/.ssh/known_hosts:ro -v /opt/stacks/depotru/website-sync/reports:/root/business_reports depotru-website-sync:20261219 python /app/scripts/ops/run_website_stock_allowlist_sync.py"
+ExecStopPost=-/usr/bin/newgrp docker -c "/usr/bin/docker rm -f depotru-website-stock-allowlist-sync"
 Nice=10
 TimeoutStartSec=900
-
-[Install]
-WantedBy=default.target
+TimeoutStopSec=20

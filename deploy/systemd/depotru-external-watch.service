@@ -1,0 +1,10 @@
+[Unit]
+Description=Depotru external stock sync watcher (archlinux2 heartbeat from archlinux3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/stacks/depotru/security/sync_watch_external.py
+Nice=10
+TimeoutStartSec=120

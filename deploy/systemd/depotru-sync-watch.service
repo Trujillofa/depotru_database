@@ -1,0 +1,10 @@
+[Unit]
+Description=Depotru stock sync watcher (alert on failure or missed run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/stacks/depotru/security/sync_watch.py
+Nice=10
+TimeoutStartSec=120
