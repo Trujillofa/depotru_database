@@ -12,7 +12,7 @@ docker image inspect depotru-bff:prod-YYYYMMDD \
   --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
 ```
 
-The script passes `GIT_COMMIT` and `GIT_REF` to `deploy/bff/Containerfile`; do not build production images without those labels.
+The script passes `GIT_COMMIT` and `GIT_REF` to `deploy/bff/Containerfile` and refuses to build from a working tree with uncommitted or untracked changes, so the revision label always matches the build inputs. Commit or remove pending changes before building; do not build production images without those labels.
 
 ## Architecture
 
