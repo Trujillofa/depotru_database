@@ -16,12 +16,18 @@ COMMIT="$(git -C "${ROOT}" rev-parse HEAD)"
 REF="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)"
 [[ "${REF}" == "HEAD" ]] && REF="detached"
 
+# Build from an archive of the exact commit so ignored files in the checkout
+# can never enter the image under a different revision label.
+CONTEXT="$(mktemp -d "${TMPDIR:-/tmp}/depotru-bff-build.XXXXXX")"
+trap 'rm -rf "${CONTEXT}"' EXIT
+git -C "${ROOT}" archive --format=tar "${COMMIT}" | tar -xf - -C "${CONTEXT}"
+
 docker build \
   --provenance=false \
-  -f "${ROOT}/deploy/bff/Containerfile" \
+  -f "${CONTEXT}/deploy/bff/Containerfile" \
   --build-arg "GIT_COMMIT=${COMMIT}" \
   --build-arg "GIT_REF=${REF}" \
   -t "${TAG}" \
-  "${ROOT}"
+  "${CONTEXT}"
 
 echo "${TAG} revision=$(docker image inspect "${TAG}" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
