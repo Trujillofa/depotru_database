@@ -152,6 +152,18 @@ def test_truncated_grouped_pair_rejects_malformed_or_incomplete_answers():
     )
     cases.append(("missing_warning", mixed_engine_warning))
 
+    contradictory_elided_warning = _engine_payload()
+    contradictory_elided_warning["presentation"]["limitations"].append(
+        "La respuesta no se truncó."
+    )
+    cases.append(("missing_warning", contradictory_elided_warning))
+
+    contradictory_sin_truncar_warning = _engine_payload()
+    contradictory_sin_truncar_warning["presentation"]["limitations"].append(
+        "Resultado sin truncar."
+    )
+    cases.append(("missing_warning", contradictory_sin_truncar_warning))
+
     wrong_warning_counts = _vanna_payload()
     wrong_warning_counts["warning"] = (
         "La respuesta está truncada: se muestran 100 de 999 filas "
@@ -167,6 +179,12 @@ def test_truncated_grouped_pair_rejects_malformed_or_incomplete_answers():
         judgment = judge("truncated_grouped_pair", REFERENCE, payload)
         assert judgment["passed"] is False
         assert judgment["difference_class"] == expected, judgment
+
+    unrelated_limitation = _engine_payload()
+    unrelated_limitation["presentation"]["limitations"].append(
+        "Los importes están expresados en COP."
+    )
+    assert judge("truncated_grouped_pair", REFERENCE, unrelated_limitation)["passed"]
 
     small_reference = judge("truncated_grouped_pair", REFERENCE[:2], _engine_payload())
     assert small_reference["passed"] is False
