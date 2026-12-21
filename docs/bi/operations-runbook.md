@@ -32,7 +32,7 @@ Spanish user text comes from `answer_quality.public_message`. Raw exception stri
 
 ## Reports
 
-Synchronous report routes remain the default. The Inbox proxy keeps a 180 second timeout for the manager report and a shorter timeout for the other BI calls. Do not lower that timeout until a background job has been verified in the desk.
+Synchronous report routes remain the default. The Inbox proxy keeps a 300 second timeout for the manager and transport reports and a shorter timeout for the other BI calls. Do not lower that timeout until a background job has been verified in the desk.
 
 `BI_REPORT_CACHE_SECONDS` defaults to 90 and stores at most 32 successful payloads. Errors are not cached. Tests and profiles set it to `0`.
 
