@@ -1,0 +1,12 @@
+[Unit]
+Description=Timer: Depotru external stock sync watcher
+
+[Timer]
+# Runs 10 minutes after archlinux2's internal watcher (:00/:30).
+OnCalendar=*-*-* *:10,40:00
+Persistent=true
+RandomizedDelaySec=30
+Unit=depotru-external-watch.service
+
+[Install]
+WantedBy=timers.target

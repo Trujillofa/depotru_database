@@ -65,22 +65,54 @@ depotru-website-stock --sku 0020280079 --apply --source-code default
 
 Counteracts b2c.smart-business re-push of denylist warehouses.
 
+**Runtime (moved from omarchy to `archlinux3` on 2026-12-19; moved to
+`archlinux2` on 2026-12-21):** system systemd timers on `archlinux2`
+(`User=arch2`) run one-shot containers from `depotru-website-sync:20261219`
+(the BFF `prod-20261218b` image under a pinned tag). Schedule is unchanged,
+with `America/Bogota` explicit in the timer because `archlinux2` uses UTC:
+
+- `07:15, 09:15, 11:15, 13:15, 15:15, 17:15, 21:30` America/Bogota.
+
+The alert watcher (`depotru-sync-watch.timer`, every 30 minutes) also runs on
+`archlinux2`. Two external dead-man watchers check the `archlinux2` watcher
+heartbeat over restricted SSH and alert if `archlinux2` is unreachable or stops
+heartbeating:
+
+- `archlinux3` (`depotru-external-watch.timer`, `:10` and `:40` UTC) checks over
+  the LAN IP.
+- `trujillo-server` (Hetzner cron, `:20` and `:50` UTC) checks over Tailscale,
+  so it remains independent of `archlinux3`.
+
+Both use a key restricted to reading
+`/opt/stacks/depotru/security/sync_watch_state.json`. The old `archlinux3` stock
+watcher and the omarchy fallback timer are disabled.
+
 ```bash
-# Install user systemd timer (every 2h 07–17 + 21:30)
+# Status / logs / manual run
+ssh root@archlinux2 'systemctl status depotru-website-stock-allowlist.timer --no-pager'
+ssh root@archlinux2 'journalctl -u depotru-website-stock-allowlist.service -n 40 --no-pager'
+ssh root@archlinux2 'tail -5 /opt/stacks/depotru/website-sync/reports/website_stock_allowlist_sync.log'
+ssh root@archlinux2 'systemctl start depotru-website-stock-allowlist.service'
+ssh root@archlinux2 'systemctl status depotru-sync-watch.timer --no-pager'
+ssh root@archlinux3 'systemctl status depotru-external-watch.timer --no-pager'
+ssh trujillo-server 'cat /etc/cron.d/depotru-sync-watch; tail -5 /home/emilio/depotru-watch/watch.log'
+
+# Installer: root on archlinux2 only (refuses elsewhere to avoid duplicate timers)
 ./scripts/ops/install_website_stock_timer.sh
 
-systemctl --user status depotru-website-stock-allowlist.timer
-journalctl --user -u depotru-website-stock-allowlist.service -n 40
-tail -5 ~/business_reports/website_stock_allowlist_sync.log
-
-# Manual / dry-run
+# Local dry-run/diagnosis (no Magento write)
 PYTHONPATH=src .venv/bin/python scripts/ops/run_website_stock_allowlist_sync.py --dry-run
 PYTHONPATH=src .venv/bin/python scripts/ops/run_website_stock_allowlist_sync.py
 ```
 
-Credentials: `~/.config/depotru/website-stock.env` (install script) plus
-`MAGENTO_ENV_PHP` → sibling `depositotrujillo.co/config/env.php` for SSH password.
-Requires J3/SmartBusiness DB access from depotru `.env` / NCX.
+Credentials: `/opt/stacks/depotru/env/website-stock.env` (mode 600, on
+`archlinux2`); `MAGENTO_ENV_PHP` points to `/opt/magento/config/env.php`
+mounted read-only from `/opt/stacks/depotru/magento` (host
+`/opt/stacks/depotru/magento/config/env.php`). Requires J3/SmartBusiness DB
+access from the container env file. Stock timers/services on omarchy are
+disabled, as is the old `archlinux3` stock watcher. The separate price-sync
+changes are tracked in their own PR and that timer remains paused. Old logs
+remain in `~/business_reports/` on omarchy for rollback.
 
 ## Related
 
