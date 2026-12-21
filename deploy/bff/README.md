@@ -2,6 +2,18 @@
 
 Keeps `/v1` (assistant tools) running across reboots and exposes it publicly for Magento.
 
+## Container image
+
+Build `depotru-bff` with the Git commit embedded as `org.opencontainers.image.revision`:
+
+```bash
+./scripts/ops/build_bff_image.sh depotru-bff:prod-YYYYMMDD
+docker image inspect depotru-bff:prod-YYYYMMDD \
+  --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+The script passes `GIT_COMMIT` and `GIT_REF` to `deploy/bff/Containerfile`; do not build production images without those labels.
+
 ## Architecture
 
 ```

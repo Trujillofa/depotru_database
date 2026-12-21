@@ -460,9 +460,12 @@ def _presentation_truncation_valid(
     if not isinstance(notes, list):
         return False
     allowed = _canonical_truncation_warnings(limit=limit, total=total)
-    truncation_notes = [
-        note for note in notes if isinstance(note, str) and "truncad" in note.casefold()
-    ]
+    truncation_notes = []
+    for note in notes:
+        if not isinstance(note, str):
+            return False
+        if "trunc" in note.casefold():
+            truncation_notes.append(note)
     return bool(truncation_notes) and all(note in allowed for note in truncation_notes)
 
 

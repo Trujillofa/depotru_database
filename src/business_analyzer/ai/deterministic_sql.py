@@ -1772,13 +1772,38 @@ def _inject_j3_period(sql: str, start: str, end_inclusive: str) -> str:
     return f"{sql} WHERE {clause}"
 
 
-def _parse_j3_question(question: str, raw: str, tokens: list[str]) -> ParseResult:
+def _fixed_report_refusal(raw: str, *, j3: bool) -> ParseResult | None:
+    if re.search(r"\botif\b", raw):
+        if j3:
+            message = (
+                "El informe fijo de OTIF de J3System no está soportado por los "
+                "cálculos revisados. Las consultas J3System soportadas son ventas "
+                "por almacén con un periodo."
+            )
+        else:
+            message = (
+                "El informe fijo de OTIF no está soportado por los cálculos revisados."
+            )
+        return ParseResult(None, "unsupported", message)
     if _J3_FIXED_REPORT_RE.search(raw):
-        return ParseResult(
-            None,
-            "unsupported",
-            "Los informes fijos de J3System no se ejecutan; indique una consulta de ventas por almacén con periodo.",
-        )
+        if j3:
+            message = (
+                "Los informes fijos de J3System no se ejecutan; indique una consulta "
+                "de ventas por almacén con periodo."
+            )
+        else:
+            message = (
+                "Los informes fijos no se ejecutan; indique un periodo y una métrica "
+                "soportadas."
+            )
+        return ParseResult(None, "unsupported", message)
+    return None
+
+
+def _parse_j3_question(question: str, raw: str, tokens: list[str]) -> ParseResult:
+    refusal = _fixed_report_refusal(raw, j3=True)
+    if refusal is not None:
+        return refusal
     view = _TokenView(tokens)
     periods, _monthly, period_error = _consume_periods(view)
     if period_error:
@@ -1859,12 +1884,9 @@ def _parse_question(question: str) -> ParseResult:
         return ParseResult(None, "ambiguous", "Escribe una pregunta de negocio.")
     if re.search(r"\bj3\s*system\b", raw):
         return _parse_j3_question(question, raw, tokens)
-    if _J3_FIXED_REPORT_RE.search(raw):
-        return ParseResult(
-            None,
-            "unsupported",
-            "Los informes fijos no se ejecutan; indique un periodo y una métrica soportadas.",
-        )
+    refusal = _fixed_report_refusal(raw, j3=False)
+    if refusal is not None:
+        return refusal
     view = _TokenView(tokens)
     state: dict[str, Any] = {
         "extra_filters": [],

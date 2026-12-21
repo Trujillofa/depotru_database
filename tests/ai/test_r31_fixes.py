@@ -278,6 +278,26 @@ def test_fixed_date_j3_reports_are_refused(question):
     assert "2024-12-01" not in str(route.sql)
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "OTIF de entregas por bodega en J3System",
+        "OTIF de entregas por bodega en J3System en noviembre de 2024",
+        "OTIF de entregas por bodega",
+    ],
+)
+def test_otif_refusal_explains_it_is_unsupported(question):
+    route = route_deterministic(question)
+    assert route.kind == "refusal"
+    assert route.failure_kind == "unsupported"
+    assert route.message is not None
+    assert "OTIF" in route.message
+    assert "no está soportado" in route.message
+    assert "indique una consulta de ventas por almacén con periodo" not in (
+        route.message.lower()
+    )
+
+
 def test_j3_warehouse_requires_period_and_uses_it_when_given():
     without = route_deterministic("Ventas del almacén FLO en J3System")
     assert without.kind == "refusal"

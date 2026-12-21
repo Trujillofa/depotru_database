@@ -27,3 +27,11 @@ ENV PRODUCTION_MODE=true
 
 # Entry point
 ENTRYPOINT ["python", "src/vanna_grok.py"]
+
+ARG GIT_COMMIT=unknown
+ARG GIT_REF=unknown
+
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.version="${GIT_REF}" \
+      org.opencontainers.image.source="https://github.com/Trujillofa/depotru_database" \
+      org.opencontainers.image.title="depotru-vanna"
