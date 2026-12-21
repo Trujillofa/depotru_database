@@ -120,6 +120,28 @@ def test_truncated_grouped_pair_rejects_malformed_or_incomplete_answers():
     bad_total["total_row_count"] = 2
     cases.append(("malformed", bad_total))
 
+    wrong_vanna_total = _vanna_payload()
+    wrong_vanna_total["total_row_count"] = 999
+    cases.append(("cardinality", wrong_vanna_total))
+
+    wrong_engine_total = _engine_payload()
+    wrong_engine_total["total_row_count"] = 999
+    cases.append(("cardinality", wrong_engine_total))
+
+    negated_engine_warning = _engine_payload()
+    negated_engine_warning["presentation"]["limitations"] = [
+        "La respuesta no está truncada"
+    ]
+    cases.append(("missing_warning", negated_engine_warning))
+
+    negated_vanna_warning = _vanna_payload()
+    negated_vanna_warning["warning"] = "La respuesta no está truncada"
+    cases.append(("missing_warning", negated_vanna_warning))
+
+    negated_elided_warning = _vanna_payload()
+    negated_elided_warning["warning"] = "La respuesta no se truncó"
+    cases.append(("missing_warning", negated_elided_warning))
+
     for expected, payload in cases:
         judgment = judge("truncated_grouped_pair", REFERENCE, payload)
         assert judgment["passed"] is False

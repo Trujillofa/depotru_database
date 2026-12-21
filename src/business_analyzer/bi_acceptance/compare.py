@@ -429,6 +429,26 @@ def _judge_grouped(
     return _public(passed, "grouped", "within_tolerance" if passed else "mismatch")
 
 
+_AFFIRMATIVE_TRUNCATION = re.compile(
+    r"\b(?:est[aá]|fue|queda|resulta|se\s+encuentra)\s+truncad[ao]s?\b"
+    r"|\bse\s+trunc[oó]\b"
+)
+_NEGATED_TRUNCATION = re.compile(
+    r"\b(?:no|nunca|jam[aá]s|sin)\s+"
+    r"(?:(?:est[aá]|fue|fuese|ser[aá]|queda|qued[oó]|resulta|se\s+encuentra)\s+)?"
+    r"(?:truncad\w*|truncar|se\s+trunc[oó])"
+)
+
+
+def _is_affirmative_truncation_warning(text: str) -> bool:
+    normalized = " ".join(text.casefold().split())
+    return bool(
+        normalized
+        and _AFFIRMATIVE_TRUNCATION.search(normalized)
+        and not _NEGATED_TRUNCATION.search(normalized)
+    )
+
+
 def _truncation_warning_present(payload: dict[str, Any], limit: int) -> bool:
     presentation = payload.get("presentation")
     if isinstance(presentation, dict):
@@ -440,10 +460,11 @@ def _truncation_warning_present(payload: dict[str, Any], limit: int) -> bool:
         if not isinstance(notes, list):
             return False
         return any(
-            isinstance(note, str) and "truncad" in note.lower() for note in notes
+            isinstance(note, str) and _is_affirmative_truncation_warning(note)
+            for note in notes
         )
     warning = payload.get("warning")
-    return isinstance(warning, str) and "truncad" in warning.lower()
+    return isinstance(warning, str) and _is_affirmative_truncation_warning(warning)
 
 
 def _judge_truncated_grouped_pair(
@@ -481,10 +502,11 @@ def _judge_truncated_grouped_pair(
     if len(reference) <= limit:
         return _public(False, "truncated_grouped_pair", "not_truncated")
     total = payload.get("total_row_count")
-    if total is not None and (
-        not isinstance(total, int) or isinstance(total, bool) or total <= limit
-    ):
-        return _public(False, "truncated_grouped_pair", "malformed")
+    if total is not None:
+        if not isinstance(total, int) or isinstance(total, bool) or total <= limit:
+            return _public(False, "truncated_grouped_pair", "malformed")
+        if total != len(reference):
+            return _public(False, "truncated_grouped_pair", "cardinality")
     if not _truncation_warning_present(payload, limit):
         return _public(False, "truncated_grouped_pair", "missing_warning")
     for index in range(limit):
