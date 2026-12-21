@@ -14,7 +14,15 @@ SERVICE_TPL = ROOT / "deploy" / "systemd" / "depotru-website-price.service"
 TIMER_TPL = ROOT / "deploy" / "systemd" / "depotru-website-price.timer"
 
 
-def _setup_fake_env(tmp_path: Path, *, host: str, user: str, uid: str = "1000"):
+def _setup_fake_env(
+    tmp_path: Path,
+    *,
+    host: str,
+    user: str,
+    uid: str = "1000",
+    timer_enabled: bool = False,
+    timer_active: bool = False,
+):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
 
@@ -29,15 +37,50 @@ def _setup_fake_env(tmp_path: Path, *, host: str, user: str, uid: str = "1000"):
         "id",
         f'#!/bin/sh\nif [ "$1" = "-un" ]; then echo {user}; else echo {uid}; fi\n',
     )
-    for tool in ("dirname", "mkdir", "install"):
+    for tool in ("dirname", "mkdir", "install", "rm"):
         resolved = shutil.which(tool)
         assert resolved is not None
         (fake_bin / tool).symlink_to(resolved)
 
     systemctl_log = tmp_path / "systemctl.log"
+    systemctl_state = tmp_path / "systemctl-state"
+    systemctl_state.mkdir()
+    if timer_enabled:
+        (systemctl_state / "enabled").write_text("1", encoding="utf-8")
+    if timer_active:
+        (systemctl_state / "active").write_text("1", encoding="utf-8")
     _write_exec(
         "systemctl",
-        f'#!/bin/sh\necho "$@" >> "{systemctl_log}"\n',
+        f"""#!/bin/sh
+echo "$@" >> "{systemctl_log}"
+state="{systemctl_state}"
+[ "$1" = "--user" ] && shift
+action="$1"
+shift
+unit=""
+for arg in "$@"; do
+  case "$arg" in
+    --*) ;;
+    *) unit="$arg" ;;
+  esac
+done
+case "$action" in
+  daemon-reload) exit 0 ;;
+  enable)
+    [ -n "$unit" ] && : > "$state/enabled"
+    for arg in "$@"; do [ "$arg" = "--now" ] && : > "$state/active"; done
+    exit 0 ;;
+  disable)
+    if [ -z "$FAKE_SYSTEMCTL_KEEP_ENABLED" ] && [ -n "$unit" ]; then
+      rm -f "$state/enabled"
+    fi
+    for arg in "$@"; do [ "$arg" = "--now" ] && rm -f "$state/active"; done
+    exit 0 ;;
+  is-enabled) [ -f "$state/enabled" ] && exit 0 || exit 1 ;;
+  is-active) [ -f "$state/active" ] && exit 0 || exit 3 ;;
+  *) exit 0 ;;
+esac
+""",
     )
     docker_bin = _write_exec(
         "docker",
@@ -118,8 +161,69 @@ def test_price_installer_installs_paused_by_default(tmp_path):
     assert (unit_dir / "depotru-website-price.service").is_file()
     assert (unit_dir / "depotru-website-price.timer").is_file()
     calls = systemctl_log.read_text(encoding="utf-8").splitlines()
-    assert calls == ["--user daemon-reload"]
+    assert calls == [
+        "--user daemon-reload",
+        "--user disable --now depotru-website-price.timer",
+        "--user is-enabled depotru-website-price.timer",
+        "--user is-active depotru-website-price.timer",
+    ]
+    assert not (tmp_path / "systemctl-state" / "enabled").exists()
+    assert not (tmp_path / "systemctl-state" / "active").exists()
     assert "paused state (not enabled)" in result.stdout
+
+
+@pytest.mark.unit
+def test_price_installer_reinstall_without_enable_disables_existing_timer(tmp_path):
+    script, env, _, systemctl_log = _setup_fake_env(
+        tmp_path,
+        host="archlinux3",
+        user="arch3",
+        timer_enabled=True,
+        timer_active=True,
+    )
+    result = subprocess.run(
+        ["/usr/bin/bash", str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = systemctl_log.read_text(encoding="utf-8").splitlines()
+    assert "--user disable --now depotru-website-price.timer" in calls
+    assert "--user is-enabled depotru-website-price.timer" in calls
+    assert "--user is-active depotru-website-price.timer" in calls
+    assert not (tmp_path / "systemctl-state" / "enabled").exists()
+    assert not (tmp_path / "systemctl-state" / "active").exists()
+    assert "paused state (not enabled)" in result.stdout
+
+
+@pytest.mark.unit
+def test_price_installer_fails_when_timer_remains_enabled(tmp_path):
+    script, env, _, systemctl_log = _setup_fake_env(
+        tmp_path,
+        host="archlinux3",
+        user="arch3",
+        timer_enabled=True,
+        timer_active=True,
+    )
+    env["FAKE_SYSTEMCTL_KEEP_ENABLED"] = "1"
+    result = subprocess.run(
+        ["/usr/bin/bash", str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "still enabled" in result.stderr
+    assert "paused state" not in result.stdout
+    assert (
+        "--user is-enabled depotru-website-price.timer"
+        in systemctl_log.read_text(encoding="utf-8").splitlines()
+    )
 
 
 @pytest.mark.unit

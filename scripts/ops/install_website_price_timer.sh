@@ -72,6 +72,15 @@ if [[ "${ENABLE_TIMER}" -eq 1 ]]; then
   echo "Installed and enabled depotru-website-price.timer"
   systemctl --user list-timers depotru-website-price.timer --no-pager || true
 else
+  systemctl --user disable --now depotru-website-price.timer
+  if systemctl --user is-enabled depotru-website-price.timer >/dev/null 2>&1; then
+    echo "Failed to pause price synchronization: depotru-website-price.timer is still enabled." >&2
+    exit 1
+  fi
+  if systemctl --user is-active depotru-website-price.timer >/dev/null 2>&1; then
+    echo "Failed to pause price synchronization: depotru-website-price.timer is still active." >&2
+    exit 1
+  fi
   echo ""
   echo "Installed depotru-website-price.{service,timer} in paused state (not enabled)."
   echo "To activate scheduled Magento price writes explicitly:"
