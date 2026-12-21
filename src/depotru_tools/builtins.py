@@ -1341,15 +1341,15 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="bi.customer_last_price",
             description=(
-                "Last billed unit prices (net, before IVA) for a resolved "
-                "TercerosID from banco_datos. Optional sku or producto name. "
-                "Read-only; excludes non-commercial document codes."
+                "Last billed unit prices (net, before IVA) from banco_datos "
+                "for a TercerosID or customer identification/NIT. Optional sku "
+                "or producto name. Read-only; excludes non-commercial codes."
             ),
             scope=ToolScope.BI_INTERNAL,
             handler=customer_last_price,
             public_safe=False,
             parameters_schema={
-                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "terceros_id": "AdmTerceros.TercerosID or TercerosIdentificacion/NIT",
                 "sku": "optional exact ArticulosCodigo",
                 "producto": "optional product name fragment when sku absent",
             },
@@ -1359,15 +1359,15 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="bi.customer_ar_summary",
             description=(
-                "Open accounts-receivable summary for one TercerosID (J3 "
-                "VCarCarteraCliente). Sales-facing alias of b2b.cartera_detail. "
+                "Open accounts-receivable summary for a TercerosID or customer "
+                "identification/NIT (J3 AdmTerceros + VCarCarteraCliente). "
                 "Read-only; amounts as fixed-point strings."
             ),
             scope=ToolScope.BI_INTERNAL,
             handler=customer_ar_summary,
             public_safe=False,
             parameters_schema={
-                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "terceros_id": "AdmTerceros.TercerosID or TercerosIdentificacion/NIT",
             },
         )
     )
@@ -1375,14 +1375,15 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="bi.customer_orders",
             description=(
-                "Recent sales documents for one TercerosID from banco_datos "
-                "(grouped by DocumentosCodigo + NumeroDocumento). Read-only."
+                "Recent sales documents from banco_datos for a TercerosID or "
+                "customer identification/NIT (grouped by DocumentosCodigo + "
+                "NumeroDocumento). Read-only."
             ),
             scope=ToolScope.BI_INTERNAL,
             handler=customer_orders,
             public_safe=False,
             parameters_schema={
-                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "terceros_id": "AdmTerceros.TercerosID or TercerosIdentificacion/NIT",
                 "limit": "max documents (default 20, cap 50)",
                 "periodo": "optional YYYY-MM or YYYY filter",
             },
@@ -1393,13 +1394,14 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             name="bi.order_lookup",
             description=(
                 "Line detail for one sales document (DocumentosCodigo + "
-                "NumeroDocumento) belonging to a TercerosID. Read-only."
+                "NumeroDocumento) belonging to a TercerosID or customer "
+                "identification/NIT. Read-only."
             ),
             scope=ToolScope.BI_INTERNAL,
             handler=order_lookup,
             public_safe=False,
             parameters_schema={
-                "terceros_id": "AdmTerceros.TercerosID already resolved",
+                "terceros_id": "AdmTerceros.TercerosID or TercerosIdentificacion/NIT",
                 "documento": "e.g. FED-12345 (or pass documentos_codigo + numero_documento)",
                 "vendedor_codigo": "optional seller filter",
             },

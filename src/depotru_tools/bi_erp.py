@@ -93,6 +93,110 @@ def _parse_limit(value: Any, *, default: int, cap: int) -> int:
 
 
 # ---------------------------------------------------------------------------
+# customer reference resolution — TercerosID or TercerosIdentificacion
+# ---------------------------------------------------------------------------
+
+
+def _customer_reference(value: Any) -> tuple[Optional[int], str] | None:
+    """Parse a positive numeric ID or an identification/NIT reference."""
+    if isinstance(value, bool) or value is None:
+        return None
+    raw = str(value).strip()
+    if not raw or len(raw) > 60:
+        return None
+    parsed = parse_terceros_id(value)
+    ident = re.sub(r"[.\s]", "", raw)
+    if parsed is None:
+        if not ident.isdigit() or int(ident) <= 0:
+            return None
+        return None, ident
+    return parsed, ident
+
+
+def _customer_lookup_sql(by_identification: bool) -> str:
+    from business_analyzer.core.j3system_sales_warehouse import qualified_j3_table
+
+    terceros = qualified_j3_table("AdmTerceros")
+    if by_identification:
+        return f"""
+SELECT TOP 2
+    t.TercerosID AS terceros_id
+FROM {terceros} t
+WHERE LTRIM(RTRIM(REPLACE(CAST(t.TercerosIdentificacion AS varchar(60)), '.', ''))) = %s
+ORDER BY t.TercerosID
+""".strip()
+    return f"""
+SELECT TOP 1
+    t.TercerosID AS terceros_id
+FROM {terceros} t
+WHERE t.TercerosID = %s
+""".strip()
+
+
+def resolve_terceros_id(
+    value: Any,
+    *,
+    db: Any = None,
+    db_factory: Optional[Callable[[], Any]] = None,
+) -> tuple[Optional[int], Optional[str]]:
+    """Resolve a TercerosID or identification to one TercerosID.
+
+    Exact TercerosID wins. Otherwise TercerosIdentificacion is matched after
+    trimming whitespace/dots; multiple matches fail closed as ambiguous.
+    """
+    reference = _customer_reference(value)
+    if reference is None:
+        return None, "terceros_id_invalid"
+    parsed, ident = reference
+    try:
+        database = db
+        if database is None:
+            database = db_factory() if db_factory is not None else _get_db()
+        if parsed is not None:
+            rows = database.execute_query(_customer_lookup_sql(False), (parsed,))
+            if isinstance(rows, list) and rows:
+                return parsed, None
+        rows = database.execute_query(_customer_lookup_sql(True), (ident,))
+    except Exception:  # noqa: BLE001 — fail closed at ERP boundary
+        return None, "erp_unavailable"
+
+    matched: list[int] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("terceros_id")
+        if raw_id is None:
+            continue
+        try:
+            customer_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if customer_id > 0 and customer_id not in matched:
+            matched.append(customer_id)
+    if not matched:
+        return None, "customer_not_found"
+    if len(matched) > 1:
+        return None, "customer_ambiguous"
+    return matched[0], None
+
+
+def _cartera_unavailable(reason: str) -> dict:
+    return {
+        "status": "unavailable",
+        "reason": reason,
+        "currency": None,
+        "as_of": None,
+        "terceros_id": None,
+        "company_name": None,
+        "cupo_total": None,
+        "open_total": None,
+        "buckets": None,
+        "documents": [],
+        "ok": False,
+    }
+
+
+# ---------------------------------------------------------------------------
 # bi.customer_ar_summary — sales alias over J3 cartera detail
 # ---------------------------------------------------------------------------
 
@@ -102,11 +206,21 @@ def customer_ar_summary(
     params: Mapping[str, Any],
     *,
     erp: Any = None,
+    db_factory: Optional[Callable[[], Any]] = None,
+    resolver: Optional[Callable[[Any], tuple[Optional[int], Optional[str]]]] = None,
 ) -> dict:
-    """Open AR for one TercerosID (same shape as b2b.cartera_detail)."""
+    """Open AR for one TercerosID or customer identification/NIT."""
     del ctx  # audience already enforced by registry
+    raw_reference = params.get("terceros_id")
+    if resolver is not None:
+        resolved, error = resolver(raw_reference)
+    else:
+        resolved, error = resolve_terceros_id(raw_reference, db_factory=db_factory)
+    if resolved is None:
+        return _cartera_unavailable(error or "erp_unavailable")
+
     client = erp if erp is not None else get_b2b_cartera_client()
-    raw = cartera_detail_response(params.get("terceros_id"), client)
+    raw = cartera_detail_response(resolved, client)
     result: dict[str, Any] = dict(raw)
     result["ok"] = result.get("status") == "ok"
     return result
@@ -158,8 +272,8 @@ def customer_last_price(
     db_factory: Optional[Callable[[], Any]] = None,
 ) -> dict:
     del ctx
-    terceros_id = parse_terceros_id(params.get("terceros_id"))
-    if terceros_id is None:
+    raw_reference = params.get("terceros_id")
+    if _customer_reference(raw_reference) is None:
         return _unavailable("terceros_id_invalid")
 
     sku = _text(params.get("sku") or params.get("producto_codigo"))
@@ -174,14 +288,16 @@ def customer_last_price(
     if not has_sku and not has_name:
         return _unavailable("producto_required")
 
-    bind: list[Any] = [terceros_id]
-    if has_sku:
-        bind.append(sku)
-    if has_name:
-        bind.append(f"%{producto}%")
-
     try:
         db = db_factory() if db_factory is not None else _get_db()
+        terceros_id, resolve_error = resolve_terceros_id(raw_reference, db=db)
+        if terceros_id is None:
+            return _unavailable(resolve_error or "erp_unavailable")
+        bind: list[Any] = [terceros_id]
+        if has_sku:
+            bind.append(sku)
+        if has_name:
+            bind.append(f"%{producto}%")
         rows = db.execute_query(
             _last_price_sql(has_sku=has_sku, has_name=has_name), tuple(bind)
         )
@@ -269,8 +385,8 @@ def customer_orders(
     db_factory: Optional[Callable[[], Any]] = None,
 ) -> dict:
     del ctx
-    terceros_id = parse_terceros_id(params.get("terceros_id"))
-    if terceros_id is None:
+    raw_reference = params.get("terceros_id")
+    if _customer_reference(raw_reference) is None:
         return _unavailable("terceros_id_invalid")
 
     limit = _parse_limit(
@@ -281,19 +397,24 @@ def customer_orders(
     # Optional periodo filter is accepted but not required (YYYY-MM or YYYY).
     periodo = _text(params.get("periodo"))
     periodo_mode: Optional[str] = None
-    bind: list[Any] = [terceros_id]
     if periodo:
         if re.fullmatch(r"\d{4}-\d{2}", periodo):
             periodo_mode = "month"
-            bind.append(periodo)
         elif re.fullmatch(r"\d{4}", periodo):
             periodo_mode = "year"
-            bind.append(int(periodo))
 
     sql = _orders_sql(limit, periodo_mode=periodo_mode)
 
     try:
         db = db_factory() if db_factory is not None else _get_db()
+        terceros_id, resolve_error = resolve_terceros_id(raw_reference, db=db)
+        if terceros_id is None:
+            return _unavailable(resolve_error or "erp_unavailable")
+        bind: list[Any] = [terceros_id]
+        if periodo_mode == "month" and periodo:
+            bind.append(periodo)
+        elif periodo_mode == "year" and periodo:
+            bind.append(int(periodo))
         rows = db.execute_query(sql, tuple(bind))
     except Exception as exc:  # noqa: BLE001
         return _unavailable("erp_unavailable", detail=str(exc)[:200])
@@ -366,8 +487,8 @@ def order_lookup(
     db_factory: Optional[Callable[[], Any]] = None,
 ) -> dict:
     del ctx
-    terceros_id = parse_terceros_id(params.get("terceros_id"))
-    if terceros_id is None:
+    raw_reference = params.get("terceros_id")
+    if _customer_reference(raw_reference) is None:
         return _unavailable("terceros_id_invalid")
 
     doc_code = _text(params.get("documentos_codigo") or params.get("document_code"))
@@ -387,6 +508,9 @@ def order_lookup(
 
     try:
         db = db_factory() if db_factory is not None else _get_db()
+        terceros_id, resolve_error = resolve_terceros_id(raw_reference, db=db)
+        if terceros_id is None:
+            return _unavailable(resolve_error or "erp_unavailable")
         rows = db.execute_query(
             _order_lines_sql(), (terceros_id, doc_code, str(doc_num))
         )

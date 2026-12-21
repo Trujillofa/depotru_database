@@ -12,18 +12,22 @@ from __future__ import annotations
 
 
 def build_cartera_header_sql() -> str:
-    """One tercero's identity/cupo header (any open doc row carries it)."""
-    view = _view()
+    """One tercero's identity/cupo header, even with no AR history."""
+    from business_analyzer.core.j3system_sales_warehouse import qualified_j3_table
+
+    terceros = qualified_j3_table("AdmTerceros")
+    ciudad = qualified_j3_table("AdmCiudad")
     return f"""
 SELECT TOP 1
-    v.TercerosID AS terceros_id,
-    v.TercerosIdentificacion AS identificacion,
-    v.TercerosDv AS identificacion_dv,
-    v.TercerosNombres AS nombres,
-    v.CiudadNombre AS ciudad,
-    v.TercerosCupoCredito AS cupo
-FROM {view} v
-WHERE v.TercerosID = %s
+    t.TercerosID AS terceros_id,
+    t.TercerosIdentificacion AS identificacion,
+    t.TercerosDv AS identificacion_dv,
+    t.TercerosNombres AS nombres,
+    c.CiudadNombre AS ciudad,
+    t.TercerosCupoCredito AS cupo
+FROM {terceros} t
+LEFT JOIN {ciudad} c ON c.CiudadID = t.CiudadID
+WHERE t.TercerosID = %s
 """.strip()
 
 
