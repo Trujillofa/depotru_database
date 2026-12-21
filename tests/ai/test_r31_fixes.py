@@ -12,6 +12,7 @@ from business_analyzer.ai import bi_api
 from business_analyzer.ai.answer_quality import present_answer
 from business_analyzer.ai.deterministic_sql import (
     build_query_plan,
+    deterministic_refusal,
     deterministic_sql,
     route_deterministic,
 )
@@ -284,6 +285,8 @@ def test_fixed_date_j3_reports_are_refused(question):
         "OTIF de entregas por bodega en J3System",
         "OTIF de entregas por bodega en J3System en noviembre de 2024",
         "OTIF de entregas por bodega",
+        "Informe OTIF de diciembre de 2024",
+        "Reporte OTIF de J3System en diciembre de 2024",
     ],
 )
 def test_otif_refusal_explains_it_is_unsupported(question):
@@ -296,6 +299,40 @@ def test_otif_refusal_explains_it_is_unsupported(question):
     assert "indique una consulta de ventas por almacén con periodo" not in (
         route.message.lower()
     )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Informe OTIF de diciembre de 2024",
+        "Reporte OTIF de diciembre de 2024",
+        "Informe OTIF de J3System en noviembre de 2024",
+    ],
+)
+def test_report_prefixed_otif_is_refused_before_manager_routing(question):
+    from business_analyzer.ai.capability import preflight_question
+
+    refusal = deterministic_refusal(question)
+    assert refusal is not None
+    kind, message = refusal
+    assert kind == "unsupported"
+    assert "OTIF" in message
+    assert "no está soportado" in message
+
+    preflight = preflight_question(question)
+    assert preflight is not None
+    assert preflight["failure_kind"] == "unsupported"
+    assert "OTIF" in preflight["error"]
+    assert "Indique un periodo cerrado" not in preflight["error"]
+
+
+def test_manager_report_requests_still_route_after_otif_fix():
+    from business_analyzer.ai.capability import preflight_question
+    from business_analyzer.ai.deterministic_sql import deterministic_refusal
+
+    question = "Informe gerencial de ventas de mayo de 2024"
+    assert deterministic_refusal(question) is None
+    assert preflight_question(question) is None
 
 
 @pytest.mark.parametrize(

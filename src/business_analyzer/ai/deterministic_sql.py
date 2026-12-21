@@ -3326,6 +3326,10 @@ _UNRENDERABLE_MESSAGE = (
 )
 
 
+def _fixed_report_result(raw: str) -> ParseResult | None:
+    return _fixed_report_refusal(raw, j3=bool(re.search(r"\bj3\s*system\b", raw)))
+
+
 def deterministic_refusal(question: str) -> tuple[str, str] | None:
     result = _parse_question(question)
     if result.plan is not None:
@@ -3335,6 +3339,13 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
     raw = _fold(question)
     if not raw:
         return ("ambiguous", "Escribe una pregunta de negocio.")
+    fixed = _fixed_report_result(raw)
+    if fixed is not None:
+        return (
+            "unsupported",
+            fixed.message
+            or "El informe fijo solicitado no está soportado por los cálculos revisados.",
+        )
     # Manager-report and non-financial conversational questions are routed by
     # the application layer, not refused as a business query.
     if re.search(r"\b(?:informe|reporte|report)\b", raw):
@@ -3350,6 +3361,13 @@ def clarification(question: str) -> str | None:
         if render_plan(result.plan) is not None:
             return None
         return _UNRENDERABLE_MESSAGE
+    raw = _fold(question)
+    fixed = _fixed_report_result(raw) if raw else None
+    if fixed is not None:
+        return (
+            fixed.message
+            or "El informe fijo solicitado no está soportado por los cálculos revisados."
+        )
     kind, message = _classify_failure(question, result)
     if kind == "ambiguous":
         return message
