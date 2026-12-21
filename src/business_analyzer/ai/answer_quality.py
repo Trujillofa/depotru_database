@@ -299,14 +299,28 @@ def _applied_filters(plan) -> list[dict[str, Any]]:
     return result
 
 
-def _limitations(plan, kind: str | None) -> list[str]:
+def _question_has_period(question: str) -> bool:
+    if not question:
+        return False
+    try:
+        from business_analyzer.ai.deterministic_sql import question_has_closed_period
+
+        return bool(question_has_closed_period(question))
+    except Exception:  # noqa: BLE001
+        return extract_period(question) is not None
+
+
+def _limitations(plan, kind: str | None, question: str = "") -> list[str]:
     notes = [
         "Zona horaria de negocio: America/Bogota.",
         "Las ventas de banco_datos excluyen los documentos XY, AS, TS, YX e ISC.",
         "Las devoluciones (cantidad negativa) siguen en el neto salvo que la pregunta las excluya.",
     ]
     if plan is None or not plan.periods:
-        notes.append("La pregunta no fija un periodo cerrado; no se asume un rango.")
+        if not _question_has_period(question):
+            notes.append(
+                "La pregunta no fija un periodo cerrado; no se asume un rango."
+            )
     if plan is not None:
         if plan.metric in {"sales", "ticket"} and not plan.explicit_tax:
             notes.append(
@@ -413,7 +427,7 @@ def present_answer(
     response_limit = out.get("row_limit")
     if not isinstance(response_limit, int):
         response_limit = plan.rank_n if plan is not None else None
-    limitations = _limitations(plan, kind)
+    limitations = _limitations(plan, kind, question)
     if truncated:
         limitations.append(truncation_warning())
     out["presentation"] = {

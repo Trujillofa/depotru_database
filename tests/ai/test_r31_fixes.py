@@ -298,6 +298,58 @@ def test_otif_refusal_explains_it_is_unsupported(question):
     )
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Informe OTIF de diciembre de 2024",
+        "Ventas por color en diciembre de 2024",
+    ],
+)
+def test_unsupported_presentation_does_not_claim_a_missing_period(question):
+    presentation = present_answer(
+        question,
+        {
+            "ok": False,
+            "type": "error",
+            "failure_kind": "unsupported",
+            "error": "La consulta o el informe solicitado no está soportado.",
+        },
+    )["presentation"]
+    assert not any("no fija un periodo" in note for note in presentation["limitations"])
+    assert any("No se inventó" in note for note in presentation["limitations"])
+
+
+def test_otif_refusal_presentation_with_period_omits_missing_period_note():
+    question = "OTIF de entregas por bodega en J3System en noviembre de 2024"
+    route = route_deterministic(question)
+    assert route.kind == "refusal"
+    assert route.failure_kind == "unsupported"
+    presentation = present_answer(
+        question,
+        {
+            "ok": False,
+            "type": "error",
+            "failure_kind": route.failure_kind,
+            "error": route.message,
+        },
+    )["presentation"]
+    assert "OTIF" in presentation["answer"]
+    assert not any("no fija un periodo" in note for note in presentation["limitations"])
+
+
+def test_presentation_keeps_missing_period_note_when_period_is_absent():
+    presentation = present_answer(
+        "Ventas por marca",
+        {
+            "ok": False,
+            "type": "error",
+            "failure_kind": "unsupported",
+            "error": "Esa pregunta no está soportada.",
+        },
+    )["presentation"]
+    assert any("no fija un periodo" in note for note in presentation["limitations"])
+
+
 def test_j3_warehouse_requires_period_and_uses_it_when_given():
     without = route_deterministic("Ventas del almacén FLO en J3System")
     assert without.kind == "refusal"
