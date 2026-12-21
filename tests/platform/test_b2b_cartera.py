@@ -41,7 +41,10 @@ class FakeDb:
         self.calls.append(" ".join(sql.split()))
         if not self._queues:
             return []
-        return self._queues.pop(0)
+        item = self._queues.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 HEADER = {
@@ -159,7 +162,7 @@ def test_detail_includes_document_metrics_and_summary_report(monkeypatch):
         }
     ]
     client, db = ok_client(monkeypatch, [[HEADER], docs, sales])
-    resp = cartera_detail_response("11460", client, now=NOW)
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
 
     first, second, third = resp["documents"]
     assert first["dias_credito"] == 31
@@ -187,22 +190,28 @@ def test_detail_includes_document_metrics_and_summary_report(monkeypatch):
     assert summary["cupo_estado"] == "dentro_cupo"
     assert summary["utilizacion_cupo_pct"] == "8.00"
     assert summary["dias_credito_promedio"] == "38.75"
-    assert summary["dias_mora_promedio"] == "5.75"
+    assert summary["dias_mora_promedio"] == "46.00"
     assert summary["dias_mora_max"] == 46
     assert summary["rotacion_credito"] == "2.00"
     assert summary["dias_rotacion_credito"] == "182.50"
     assert summary["ventas_credito_365"] == "800000.00"
     assert summary["ventas_totales_365"] == "950000.00"
     assert summary["facturas_credito_365"] == 2
+    assert summary["notas_credito_count"] == 0
+    assert summary["notas_credito_total"] == "0.00"
+    assert summary["saldo_neto"] == "400000.00"
     assert "v_banco_facturas" in db.calls[2]
     assert "DATEADD(DAY, -364, CAST(%s AS DATE))" in db.calls[2]
+    assert "TotalMasIva" in db.calls[2]
+    assert "TotalSinIva" not in db.calls[2]
+    assert "brutas con IVA" in summary["metodologia_rotacion"]
     assert_decimal_safe(round_tripped(resp))
 
 
 @pytest.mark.unit
 def test_detail_empty_credit_sales_keeps_ar_available(monkeypatch):
     client, _db = ok_client(monkeypatch, [[HEADER], [], []])
-    resp = cartera_detail_response("11460", client, now=NOW)
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
     assert resp["status"] == "ok"
     assert resp["documents"] == []
     assert resp["summary"]["document_count"] == 0
@@ -210,6 +219,160 @@ def test_detail_empty_credit_sales_keeps_ar_available(monkeypatch):
     assert resp["summary"]["dias_rotacion_credito"] is None
     assert resp["summary"]["dias_credito_promedio"] is None
     assert resp["summary"]["dias_mora_promedio"] is None
+    assert resp["summary"]["rotacion_credito"] is None
+    assert resp["summary"]["ventas_credito_365"] is None
+    assert resp["summary"]["facturas_credito_365"] is None
+
+
+@pytest.mark.unit
+def test_storefront_detail_keeps_original_shape_without_credit_queries(monkeypatch):
+    docs = [doc_row(Decimal("100000.00"))]
+    client, db = ok_client(monkeypatch, [[HEADER], docs])
+    resp = cartera_detail_response("11460", client, now=NOW)
+
+    assert resp["status"] == "ok"
+    assert "summary" not in resp
+    assert "credit_notes" not in resp
+    assert "saldo_neto" not in resp
+    assert set(resp["documents"][0]) == {
+        "documentos_codigo",
+        "numero_factura",
+        "fecha",
+        "fecha_vence",
+        "valor",
+        "saldo",
+    }
+    assert len(db.calls) == 2
+    assert all("v_banco_facturas" not in call for call in db.calls)
+
+
+@pytest.mark.unit
+def test_detail_enriched_sales_failure_keeps_invoices_and_logs(monkeypatch, caplog):
+    docs = [doc_row(Decimal("100000.00"))]
+    client, _db = ok_client(
+        monkeypatch,
+        [[HEADER], docs, RuntimeError("sales query failed"), []],
+    )
+    with caplog.at_level("WARNING", logger="modules.b2b.cartera"):
+        resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    assert resp["status"] == "ok"
+    assert resp["document_count"] == 1
+    assert resp["summary"]["rotacion_credito"] is None
+    assert resp["summary"]["ventas_credito_365"] is None
+    assert resp["summary"]["facturas_credito_365"] is None
+    assert "credit-sales query failed" in caplog.text
+
+
+@pytest.mark.unit
+def test_detail_enriched_aux_queries_use_short_readonly_timeout(monkeypatch):
+    class TimedDb:
+        def __init__(self):
+            self.timeouts: list[int] = []
+            self.queries = 0
+
+        def execute_query(self, sql, params=None):
+            self.queries += 1
+            if self.queries == 1:
+                return [HEADER]
+            return [doc_row(Decimal("100000.00"))]
+
+        def execute_readonly_query(self, sql, params=None, *, timeout=None):
+            self.timeouts.append(timeout)
+            return []
+
+    monkeypatch.setenv("B2B_ERP_MODE", "j3")
+    monkeypatch.setenv("B2B_CREDIT_SALES_TIMEOUT", "3")
+    db = TimedDb()
+    resp = cartera_detail_response(
+        "11460",
+        J3CarteraClient(db_factory=lambda: db),
+        now=NOW,
+        include_summary=True,
+    )
+
+    assert resp["status"] == "ok"
+    assert db.timeouts == [3, 3]
+
+
+@pytest.mark.unit
+def test_detail_zero_cupo_is_sin_cupo(monkeypatch):
+    header = dict(HEADER, cupo=Decimal("0"))
+    client, _db = ok_client(monkeypatch, [[header], [doc_row(Decimal("100.00"))]])
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    summary = resp["summary"]
+    assert summary["cupo_total"] == "0"
+    assert summary["cupo_estado"] == "sin_cupo"
+    assert summary["cupo_disponible"] is None
+    assert summary["exceso_cupo"] is None
+    assert summary["utilizacion_cupo_pct"] is None
+
+
+@pytest.mark.unit
+def test_detail_over_limit_and_partial_payment(monkeypatch):
+    header = dict(HEADER, cupo=Decimal("400000.00"))
+    doc = doc_row(Decimal("500000.00"))
+    doc["valor"] = Decimal("600000.00")
+    client, _db = ok_client(monkeypatch, [[header], [doc]])
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    summary = resp["summary"]
+    assert summary["total_facturado"] == "600000.00"
+    assert summary["abonos"] == "100000.00"
+    assert summary["open_total"] == "500000.00"
+    assert summary["cupo_estado"] == "sobre_cupo"
+    assert summary["exceso_cupo"] == "100000.00"
+    assert summary["utilizacion_cupo_pct"] == "125.00"
+
+
+@pytest.mark.unit
+def test_detail_credit_notes_net_against_open_balance_and_cupo(monkeypatch):
+    header = dict(HEADER, cupo=Decimal("100000.00"))
+    docs = [doc_row(Decimal("43897.00"), codigo="FED", num="485546")]
+    note = {
+        "documentos_codigo": "DVE",
+        "numero_factura": "16541",
+        "fecha": date(2026, 11, 26),
+        "fecha_vence": date(2026, 11, 26),
+        "valor": Decimal("-6974685.00"),
+        "saldo": Decimal("-6176972.00"),
+    }
+    client, _db = ok_client(monkeypatch, [[header], docs, [], [note]])
+    resp = cartera_detail_response("32462", client, now=NOW, include_summary=True)
+
+    summary = resp["summary"]
+    assert resp["document_count"] == 1
+    assert summary["open_total"] == "43897.00"
+    assert summary["notas_credito_count"] == 1
+    assert summary["notas_credito_total"] == "-6176972.00"
+    assert summary["saldo_neto"] == "-6133075.00"
+    assert summary["cupo_estado"] == "dentro_cupo"
+    assert summary["cupo_disponible"] == "6233075.00"
+    assert summary["rotacion_credito"] is None
+    assert resp["credit_notes"][0]["documentos_codigo"] == "DVE"
+    assert resp["credit_notes"][0]["saldo"] == "-6176972.00"
+
+
+@pytest.mark.unit
+def test_detail_returns_long_invoice_list_without_cap(monkeypatch):
+    docs = [doc_row(Decimal("100.00"), num=str(i)) for i in range(1, 151)]
+    client, _db = ok_client(monkeypatch, [[HEADER], docs])
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    assert resp["document_count"] == 150
+    assert len(resp["documents"]) == 150
+
+
+@pytest.mark.unit
+def test_detail_default_date_uses_bogota_business_day(monkeypatch):
+    import modules.b2b.cartera as cartera_module
+
+    monkeypatch.setattr(cartera_module, "_business_today", lambda: date(2026, 12, 21))
+    client, _db = ok_client(monkeypatch, [[HEADER], []])
+    resp = cartera_detail_response("11460", client)
+
+    assert resp["as_of"] == "2026-12-21"
 
 
 @pytest.mark.unit

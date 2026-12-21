@@ -119,7 +119,10 @@ def test_customer_last_price_requires_product():
 @pytest.mark.unit
 def test_customer_ar_summary_wraps_cartera(monkeypatch):
     class FakeErp:
-        def cartera_detail(self, terceros_id, *, now=None):
+        include_summary = None
+
+        def cartera_detail(self, terceros_id, *, now=None, include_summary=False):
+            self.include_summary = include_summary
             return {
                 "header": {
                     "terceros_id": terceros_id,
@@ -132,16 +135,18 @@ def test_customer_ar_summary_wraps_cartera(monkeypatch):
             }
 
     monkeypatch.setenv("B2B_ERP_MODE", "j3")
+    erp = FakeErp()
     out = customer_ar_summary(
         ToolContext(audience=Audience.BI),
         {"terceros_id": "11460"},
-        erp=FakeErp(),
+        erp=erp,
         resolver=lambda value: (int(value), None),
     )
     assert out["ok"] is True
     assert out["status"] == "ok"
     assert out["terceros_id"] == "11460"
     assert out["company_name"] == "ACME"
+    assert erp.include_summary is True
 
 
 @pytest.mark.unit
@@ -277,8 +282,9 @@ def test_customer_ar_summary_resolves_identification(monkeypatch):
     class FakeErp:
         seen = None
 
-        def cartera_detail(self, terceros_id, *, now=None):
+        def cartera_detail(self, terceros_id, *, now=None, include_summary=False):
             self.seen = terceros_id
+            self.seen_include_summary = include_summary
             return {
                 "header": {
                     "terceros_id": terceros_id,
@@ -303,6 +309,7 @@ def test_customer_ar_summary_resolves_identification(monkeypatch):
     assert out["terceros_id"] == "7710"
     assert out["identificacion"] == "12124183"
     assert erp.seen == 7710
+    assert erp.seen_include_summary is True
     assert db.calls[1][1] == ("12124183",)
 
 

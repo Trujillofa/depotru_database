@@ -4,7 +4,9 @@ Two surfaces, both B2B-scope and never public:
 
 - ``cartera_detail_response`` — ONE staff-linked TercerosID: identity
   header, cupo, aging buckets and every open document. Magento resolves
-  membership (R3) and only ever passes the member's own TercerosID.
+  membership (R3) and only ever passes the member's own TercerosID. The
+  storefront shape stays limited to the original AR display fields; the
+  enriched credit summary is opt-in and used only by the admin BI tool.
 - ``cartera_summary_response`` — client-grain summary across ALL open
   accounts for the platform-admin view (admin sees all debt, member
   never receives this payload from the storefront: the controller gate
@@ -17,13 +19,16 @@ Amounts cross the wire only as fixed-point strings (``format_amount``).
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 from modules.b2b.contracts import ErpTimeoutError, ErpUnavailableError, format_amount
 from modules.b2b.j3_cartera import (
+    build_cartera_credit_balances_sql,
     build_cartera_credit_sales_sql,
     build_cartera_docs_sql,
     build_cartera_header_sql,
@@ -31,7 +36,33 @@ from modules.b2b.j3_cartera import (
 )
 from modules.b2b.j3_customer_quote import parse_terceros_id
 
+logger = logging.getLogger(__name__)
+
 _TIMEOUT_MARKERS = ("timeout", "timed out", "10060")
+BUSINESS_TIMEZONE = "America/Bogota"
+_CREDIT_SALES_DEFAULT_TIMEOUT_SECONDS = 5
+
+
+def _business_today() -> date:
+    return datetime.now(ZoneInfo(BUSINESS_TIMEZONE)).date()
+
+
+def _credit_sales_timeout_seconds() -> int:
+    raw = os.getenv("B2B_CREDIT_SALES_TIMEOUT", "").strip()
+    try:
+        value = int(raw) if raw else _CREDIT_SALES_DEFAULT_TIMEOUT_SECONDS
+    except ValueError:
+        value = _CREDIT_SALES_DEFAULT_TIMEOUT_SECONDS
+    return max(1, min(value, 20))
+
+
+def _run_aux_query(db: Any, sql: str, params: tuple) -> Any:
+    """Run an optional enrichment query with a short, retry-free timeout."""
+    readonly = getattr(db, "execute_readonly_query", None)
+    if callable(readonly):
+        return readonly(sql, params, timeout=_credit_sales_timeout_seconds())
+    return db.execute_query(sql, params)
+
 
 SUMMARY_MAX_ROWS_DEFAULT = 200
 SUMMARY_MAX_ROWS_CAP = 500
@@ -58,12 +89,20 @@ class J3CarteraClient:
     def __init__(self, db_factory: Optional[Callable[[], Any]] = None) -> None:
         self._db_factory = db_factory
 
-    def cartera_detail(self, terceros_id: Any, *, now: Optional[date] = None) -> dict:
+    def cartera_detail(
+        self,
+        terceros_id: Any,
+        *,
+        now: Optional[date] = None,
+        include_summary: bool = False,
+    ) -> dict:
         parsed = parse_terceros_id(terceros_id)
         if parsed is None:
             raise ErpUnavailableError("terceros_id_invalid")
-        as_of = now.date() if isinstance(now, datetime) else (now or date.today())
-        result: dict = self._run("j3_unavailable", self._detail, parsed, as_of)
+        as_of = now.date() if isinstance(now, datetime) else (now or _business_today())
+        result: dict = self._run(
+            "j3_unavailable", self._detail, parsed, as_of, include_summary
+        )
         return result
 
     def cartera_summary(self, max_rows: int) -> list:
@@ -72,7 +111,13 @@ class J3CarteraClient:
 
     # -- internals ----------------------------------------------------------
 
-    def _detail(self, db: Any, parsed: int, as_of: Optional[date] = None) -> dict:
+    def _detail(
+        self,
+        db: Any,
+        parsed: int,
+        as_of: Optional[date] = None,
+        include_summary: bool = False,
+    ) -> dict:
         header_rows = db.execute_query(build_cartera_header_sql(), (parsed,))
         if not isinstance(header_rows, list) or not header_rows:
             raise ErpUnavailableError("customer_not_found")
@@ -83,24 +128,45 @@ class J3CarteraClient:
             else []
         )
         credit_sales: dict = {}
-        reference = (as_of or date.today()).isoformat()
-        try:
-            sales_rows = db.execute_query(
-                build_cartera_credit_sales_sql(),
-                (parsed, reference, reference),
-            )
-            if (
-                isinstance(sales_rows, list)
-                and sales_rows
-                and isinstance(sales_rows[0], dict)
-            ):
-                credit_sales = dict(sales_rows[0])
-        except Exception:  # noqa: BLE001 — sales sync must not hide AR documents
-            credit_sales = {}
+        credit_notes: list = []
+        if include_summary:
+            reference = (as_of or _business_today()).isoformat()
+            params = (parsed, reference, reference)
+            try:
+                sales_rows = _run_aux_query(
+                    db, build_cartera_credit_sales_sql(), params
+                )
+                if (
+                    isinstance(sales_rows, list)
+                    and sales_rows
+                    and isinstance(sales_rows[0], dict)
+                ):
+                    credit_sales = dict(sales_rows[0])
+            except Exception as exc:  # noqa: BLE001 — never hide AR invoices
+                logger.warning(
+                    "J3 cartera credit-sales query failed for terceros_id=%s: %s",
+                    parsed,
+                    exc,
+                )
+                credit_sales = {}
+            try:
+                note_rows = _run_aux_query(
+                    db, build_cartera_credit_balances_sql(), (parsed,)
+                )
+                if isinstance(note_rows, list):
+                    credit_notes = [dict(r) for r in note_rows if isinstance(r, dict)]
+            except Exception as exc:  # noqa: BLE001 — never hide AR invoices
+                logger.warning(
+                    "J3 cartera credit-balance query failed for terceros_id=%s: %s",
+                    parsed,
+                    exc,
+                )
+                credit_notes = []
         return {
             "header": dict(header_rows[0]),
             "documents": docs,
             "credit_sales": credit_sales,
+            "credit_notes": credit_notes,
         }
 
     def _summary(self, db: Any, max_rows: int) -> list:
@@ -262,15 +328,26 @@ def cartera_detail_response(
     terceros_id: Any,
     erp: Any,
     *,
-    now: Optional[datetime] = None,
+    now: Optional[datetime | date] = None,
+    include_summary: bool = False,
 ) -> dict:
-    """One company's open AR. ``now`` is injectable for deterministic aging."""
-    as_of = (now or datetime.now()).date()
+    """One company's open AR. ``now`` is injectable for deterministic aging.
+
+    ``include_summary`` is opt-in so the B2B storefront keeps its original
+    non-credit display shape. Only the admin BI tool requests the enriched
+    summary and credit-sales query.
+    """
+    if isinstance(now, datetime):
+        as_of = now.date()
+    elif isinstance(now, date):
+        as_of = now
+    else:
+        as_of = _business_today()
     parsed = parse_terceros_id(terceros_id)
     if parsed is None:
         return _unavailable("terceros_id_invalid")
     try:
-        raw = erp.cartera_detail(parsed, now=as_of)
+        raw = erp.cartera_detail(parsed, now=as_of, include_summary=include_summary)
     except ErpUnavailableError as exc:
         return _fail(exc)
     except ErpTimeoutError as exc:
@@ -296,40 +373,86 @@ def cartera_detail_response(
     documents = []
     for row in doc_rows:
         saldo = _as_decimal(row.get("saldo"))
-        if saldo is None:
+        if saldo is None or saldo <= 0:
             continue
         open_total += saldo
-        valor = _as_decimal(row.get("valor"))
-        if valor is None:
-            valor = saldo
-        total_facturado += valor
-        abono = valor - saldo
-        if abono > 0:
-            total_abonos += abono
-        fecha = _as_date(row.get("fecha"))
-        vence = _as_date(row.get("fecha_vence"))
-        term_days = (vence - fecha).days if fecha and vence else None
-        overdue_days = max((as_of - vence).days, 0) if vence else 0
-        is_overdue = vence is not None and as_of > vence
-        if is_overdue:
-            overdue_count += 1
-            overdue_total += saldo
-            max_overdue_days = max(max_overdue_days, overdue_days)
-        else:
-            current_count += 1
-            current_total += saldo
         bucket = _bucket_days(row.get("fecha_vence"), as_of)
         if bucket is None:
             bucket = "corriente"
         bucket_base = _as_decimal(buckets[bucket]) or Decimal("0")
         buckets[bucket] = format_amount(bucket_base + saldo)
-        if term_days is not None:
-            weighted_credit_days += Decimal(max(term_days, 0)) * saldo
-            weighted_credit_base += saldo
-        if vence is not None:
-            weighted_overdue_days += Decimal(overdue_days) * saldo
-            weighted_overdue_base += saldo
-        documents.append(
+        document: dict[str, Any] = {
+            "documentos_codigo": _text(row.get("documentos_codigo")),
+            "numero_factura": _text(row.get("numero_factura")),
+            "fecha": _iso_date(row.get("fecha")),
+            "fecha_vence": _iso_date(row.get("fecha_vence")),
+            "valor": _money(row.get("valor")),
+            "saldo": _money(row.get("saldo")),
+        }
+        if include_summary:
+            valor = _as_decimal(row.get("valor"))
+            if valor is None:
+                valor = saldo
+            total_facturado += valor
+            abono = valor - saldo
+            if abono > 0:
+                total_abonos += abono
+            fecha = _as_date(row.get("fecha"))
+            vence = _as_date(row.get("fecha_vence"))
+            term_days = (vence - fecha).days if fecha and vence else None
+            overdue_days = max((as_of - vence).days, 0) if vence else 0
+            is_overdue = vence is not None and as_of > vence
+            if is_overdue:
+                overdue_count += 1
+                overdue_total += saldo
+                weighted_overdue_days += Decimal(overdue_days) * saldo
+                weighted_overdue_base += saldo
+                max_overdue_days = max(max_overdue_days, overdue_days)
+            else:
+                current_count += 1
+                current_total += saldo
+            if term_days is not None:
+                weighted_credit_days += Decimal(max(term_days, 0)) * saldo
+                weighted_credit_base += saldo
+            document.update(
+                {
+                    "dias_credito": term_days,
+                    "dias_vencido": overdue_days,
+                    "estado": "vencida" if is_overdue else "corriente",
+                    "bucket": bucket,
+                }
+            )
+        documents.append(document)
+
+    cupo_total = _money(header.get("cupo"))
+    result = {
+        "status": "ok",
+        "reason": None,
+        "currency": "COP",
+        "as_of": as_of.isoformat(),
+        "terceros_id": str(parsed),
+        "company_name": _text(header.get("nombres")),
+        "identificacion": _text(header.get("identificacion")),
+        "ciudad": _text(header.get("ciudad")),
+        "cupo_total": cupo_total,
+        "open_total": format_amount(open_total),
+        "buckets": buckets,
+        "document_count": len(documents),
+        "documents": documents,
+    }
+    if not include_summary:
+        return result
+
+    credit_notes = []
+    credit_notes_total = Decimal("0")
+    for row in raw.get("credit_notes") or []:
+        if not isinstance(row, dict):
+            continue
+        saldo = _as_decimal(row.get("saldo"))
+        if saldo is None or saldo >= 0:
+            continue
+        credit_notes_total += saldo
+        credit_notes.append(
             {
                 "documentos_codigo": _text(row.get("documentos_codigo")),
                 "numero_factura": _text(row.get("numero_factura")),
@@ -337,31 +460,29 @@ def cartera_detail_response(
                 "fecha_vence": _iso_date(row.get("fecha_vence")),
                 "valor": _money(row.get("valor")),
                 "saldo": _money(row.get("saldo")),
-                "dias_credito": term_days,
-                "dias_vencido": overdue_days,
-                "estado": "vencida" if is_overdue else "corriente",
-                "bucket": bucket,
             }
         )
+    net_total = open_total + credit_notes_total
 
     cupo_dec = _as_decimal(header.get("cupo")) or Decimal("0")
-    cupo_total = _money(header.get("cupo"))
     cupo_disponible: Optional[str] = None
     cupo_estado: Optional[str] = None
     exceso_cupo: Optional[str] = None
     utilizacion_cupo: Optional[str] = None
     if cupo_dec > 0:
-        cupo_estado = "sobre_cupo" if open_total > cupo_dec else "dentro_cupo"
-        cupo_disponible = _money(max(cupo_dec - open_total, Decimal("0")))
-        exceso_cupo = _money(max(open_total - cupo_dec, Decimal("0")))
-        utilizacion_cupo = _pct(open_total, cupo_dec)
+        cupo_estado = "sobre_cupo" if net_total > cupo_dec else "dentro_cupo"
+        cupo_disponible = _money(max(cupo_dec - net_total, Decimal("0")))
+        exceso_cupo = _money(max(net_total - cupo_dec, Decimal("0")))
+        utilizacion_cupo = _pct(max(net_total, Decimal("0")), cupo_dec)
+    else:
+        cupo_estado = "sin_cupo"
 
     credit_sales_row = dict(raw.get("credit_sales") or {})
     credit_sales = _as_decimal(credit_sales_row.get("credit_sales_365"))
     rotation: Optional[Decimal] = None
     rotation_days: Optional[Decimal] = None
-    if credit_sales is not None and open_total > 0:
-        rotation = credit_sales / open_total
+    if credit_sales is not None and net_total > 0:
+        rotation = credit_sales / net_total
         if rotation > 0:
             rotation_days = Decimal("365") / rotation
     summary = {
@@ -371,6 +492,9 @@ def cartera_detail_response(
         "total_facturado": format_amount(total_facturado),
         "abonos": format_amount(total_abonos),
         "open_total": format_amount(open_total),
+        "notas_credito_count": len(credit_notes),
+        "notas_credito_total": _fixed2(credit_notes_total) or "0.00",
+        "saldo_neto": _fixed2(net_total) or "0.00",
         "overdue_total": format_amount(overdue_total),
         "current_total": format_amount(current_total),
         "overdue_pct": _pct(overdue_total, open_total),
@@ -409,26 +533,15 @@ def cartera_detail_response(
         ),
         "periodo_rotacion_dias": 365,
         "metodologia_rotacion": (
-            "Rotación = ventas a crédito netas de los últimos 365 días / "
-            "cartera abierta actual; días de rotación = 365 / rotación."
+            "Rotación = ventas a crédito brutas con IVA (sin descontar "
+            "devoluciones) de los últimos 365 días / cartera neta abierta "
+            "actual; días de rotación = 365 / rotación."
         ),
     }
-    return {
-        "status": "ok",
-        "reason": None,
-        "currency": "COP",
-        "as_of": as_of.isoformat(),
-        "terceros_id": str(parsed),
-        "company_name": _text(header.get("nombres")),
-        "identificacion": _text(header.get("identificacion")),
-        "ciudad": _text(header.get("ciudad")),
-        "cupo_total": cupo_total,
-        "open_total": format_amount(open_total),
-        "buckets": buckets,
-        "document_count": len(documents),
-        "documents": documents,
-        "summary": summary,
-    }
+    result["saldo_neto"] = _fixed2(net_total) or "0.00"
+    result["credit_notes"] = credit_notes
+    result["summary"] = summary
+    return result
 
 
 def cartera_summary_response(
@@ -469,7 +582,7 @@ def cartera_summary_response(
         "status": "ok",
         "reason": None,
         "currency": "COP",
-        "as_of": date.today().isoformat(),
+        "as_of": _business_today().isoformat(),
         "open_total": format_amount(
             sum(
                 (

@@ -220,7 +220,7 @@ def customer_ar_summary(
         return _cartera_unavailable(error or "erp_unavailable")
 
     client = erp if erp is not None else get_b2b_cartera_client()
-    raw = cartera_detail_response(resolved, client)
+    raw = cartera_detail_response(resolved, client, include_summary=True)
     result: dict[str, Any] = dict(raw)
     result["ok"] = result.get("status") == "ok"
     return result

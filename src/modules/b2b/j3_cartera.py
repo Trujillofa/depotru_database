@@ -49,12 +49,39 @@ ORDER BY v.FechaVence, v.Fecha, v.NumeroDocto
 """.strip()
 
 
+def build_cartera_credit_balances_sql() -> str:
+    """Credit notes / customer credit balances (negative ``SaldoCartera``).
+
+    ``VCarCarteraCliente`` includes negative rows (DVE credit notes and
+    similar) that reduce the customer's net open balance. They are read
+    separately so the open-invoice list stays invoice-only while the
+    summary can net them against the credit limit and rotation base.
+    """
+    view = _view()
+    return f"""
+SELECT
+    v.DocumentosCodigo AS documentos_codigo,
+    v.NumeroFactura AS numero_factura,
+    v.Fecha AS fecha,
+    v.FechaVence AS fecha_vence,
+    CAST(v.ValorCartera AS DECIMAL(18, 2)) AS valor,
+    CAST(v.SaldoCartera AS DECIMAL(18, 2)) AS saldo
+FROM {view} v
+WHERE v.TercerosID = %s
+  AND v.SaldoCartera < 0
+ORDER BY v.FechaVence, v.Fecha, v.NumeroDocto
+""".strip()
+
+
 def build_cartera_credit_sales_sql() -> str:
-    """Credit sales over the trailing 365 days for one tercero.
+    """Gross credit sales over the trailing 365 days for one tercero.
 
     ``v_banco_facturas`` carries invoice-level ``DiasCredito``. Only
     commercial invoice series are included; ``DiasCredito > 0`` identifies
-    credit sales. The reference date is bound, never interpolated.
+    credit sales. Sales use ``TotalMasIva`` so they share the IVA-inclusive
+    basis of ``VCarCarteraCliente.ValorCartera``. Returns are not available
+    as credit-only rows in this view, so the result is gross of returns.
+    The reference date is bound, never interpolated.
     """
     from business_analyzer.core.database import qualified_sb_table
     from depotru_kernel.documents import commercial_invoice_sql_in_list
@@ -63,8 +90,8 @@ def build_cartera_credit_sales_sql() -> str:
     codes = commercial_invoice_sql_in_list()
     return f"""
 SELECT
-    SUM(CASE WHEN f.DiasCredito > 0 THEN f.TotalSinIva ELSE 0 END) AS credit_sales_365,
-    SUM(f.TotalSinIva) AS total_sales_365,
+    SUM(CASE WHEN f.DiasCredito > 0 THEN f.TotalMasIva ELSE 0 END) AS credit_sales_365,
+    SUM(f.TotalMasIva) AS total_sales_365,
     COUNT(CASE WHEN f.DiasCredito > 0 THEN 1 END) AS credit_invoice_count_365,
     COUNT(*) AS invoice_count_365
 FROM {sales} f
