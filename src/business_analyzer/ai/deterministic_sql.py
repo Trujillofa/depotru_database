@@ -3326,7 +3326,9 @@ _UNRENDERABLE_MESSAGE = (
 )
 
 
-def _fixed_report_result(raw: str) -> ParseResult | None:
+def _otif_fixed_report_result(raw: str) -> ParseResult | None:
+    if not re.search(r"\botif\b", raw):
+        return None
     return _fixed_report_refusal(raw, j3=bool(re.search(r"\bj3\s*system\b", raw)))
 
 
@@ -3339,7 +3341,7 @@ def deterministic_refusal(question: str) -> tuple[str, str] | None:
     raw = _fold(question)
     if not raw:
         return ("ambiguous", "Escribe una pregunta de negocio.")
-    fixed = _fixed_report_result(raw)
+    fixed = _otif_fixed_report_result(raw)
     if fixed is not None:
         return (
             "unsupported",
@@ -3362,7 +3364,7 @@ def clarification(question: str) -> str | None:
             return None
         return _UNRENDERABLE_MESSAGE
     raw = _fold(question)
-    fixed = _fixed_report_result(raw) if raw else None
+    fixed = _otif_fixed_report_result(raw) if raw else None
     if fixed is not None:
         return (
             fixed.message

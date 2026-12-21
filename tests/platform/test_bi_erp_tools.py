@@ -14,6 +14,7 @@ from depotru_tools.bi_erp import (
     customer_last_price,
     customer_orders,
     order_lookup,
+    resolve_terceros_id,
 )
 from depotru_tools.registry import (
     ToolContext,
@@ -76,6 +77,7 @@ def test_catalog_cannot_call_bi_tools(audience):
 def test_customer_last_price_ok():
     db = FakeDb(
         [
+            [{"terceros_id": 7710}],
             [
                 {
                     "sku": "0020090002",
@@ -87,7 +89,7 @@ def test_customer_last_price_ok():
                     "total_sin_iva": Decimal("20000.00"),
                     "unit_price_net": Decimal("10000.0000"),
                 }
-            ]
+            ],
         ]
     )
     out = customer_last_price(
@@ -99,8 +101,8 @@ def test_customer_last_price_ok():
     assert out["count"] == 1
     assert out["latest"]["documento"] == "FED-100"
     assert out["latest"]["unit_price_net"] == "10000.0000"
-    assert "NOT IN" in db.calls[0][0]
-    assert db.calls[0][1] == (7710, "0020090002")
+    assert "NOT IN" in db.calls[1][0]
+    assert db.calls[1][1] == (7710, "0020090002")
 
 
 @pytest.mark.unit
@@ -134,6 +136,7 @@ def test_customer_ar_summary_wraps_cartera(monkeypatch):
         ToolContext(audience=Audience.BI),
         {"terceros_id": "11460"},
         erp=FakeErp(),
+        resolver=lambda value: (int(value), None),
     )
     assert out["ok"] is True
     assert out["status"] == "ok"
@@ -145,6 +148,7 @@ def test_customer_ar_summary_wraps_cartera(monkeypatch):
 def test_customer_orders_groups_documents():
     db = FakeDb(
         [
+            [{"terceros_id": 7710}],
             [
                 {
                     "documentos_codigo": "FED",
@@ -156,7 +160,7 @@ def test_customer_orders_groups_documents():
                     "total_mas_iva": Decimal("59500.00"),
                     "vendedor_codigo": "095",
                 }
-            ]
+            ],
         ]
     )
     out = customer_orders(
@@ -166,13 +170,15 @@ def test_customer_orders_groups_documents():
     )
     assert out["ok"] is True
     assert out["orders"][0]["documento"] == "FED-50"
-    assert "TOP 10" in db.calls[0][0]
+    assert "TOP 10" in db.calls[1][0]
+    assert db.calls[1][1] == (7710,)
 
 
 @pytest.mark.unit
 def test_order_lookup_parses_documento():
     db = FakeDb(
         [
+            [{"terceros_id": 7710}],
             [
                 {
                     "sku": "A1",
@@ -187,7 +193,7 @@ def test_order_lookup_parses_documento():
                     "documentos_codigo": "FED",
                     "numero_documento": "77",
                 }
-            ]
+            ],
         ]
     )
     out = order_lookup(
@@ -199,7 +205,7 @@ def test_order_lookup_parses_documento():
     assert out["documento"] == "FED-77"
     assert out["count"] == 1
     assert out["total_sin_iva"] == "1000.00"
-    assert db.calls[0][1] == (7710, "FED", "77")
+    assert db.calls[1][1] == (7710, "FED", "77")
 
 
 @pytest.mark.unit
@@ -208,6 +214,8 @@ def test_bi_registry_call_order_lookup():
 
     class Stub:
         def execute_query(self, sql, params=None):
+            if "AdmTerceros" in sql:
+                return [{"terceros_id": 1}]
             return []
 
     import depotru_tools.bi_erp as bi_erp
@@ -224,3 +232,135 @@ def test_bi_registry_call_order_lookup():
         assert out["found"] is False
     finally:
         bi_erp._get_db = original  # type: ignore[assignment]
+
+
+@pytest.mark.unit
+def test_resolve_terceros_id_accepts_direct_id_and_identification():
+    db_id = FakeDb([[{"terceros_id": 7710}]])
+    assert resolve_terceros_id(7710, db=db_id) == (7710, None)
+    assert len(db_id.calls) == 1
+
+    db_ident = FakeDb([[], [{"terceros_id": 7710}]])
+    assert resolve_terceros_id("12124183", db=db_ident) == (7710, None)
+    assert db_ident.calls[1][1] == ("12124183",)
+
+    db_dots = FakeDb([[{"terceros_id": 44978}]])
+    assert resolve_terceros_id("83.224.386", db=db_dots) == (44978, None)
+    assert db_dots.calls[0][1] == ("83224386",)
+
+
+@pytest.mark.unit
+def test_resolve_terceros_id_fails_closed():
+    db_missing = FakeDb([[], []])
+    assert resolve_terceros_id("99999999", db=db_missing) == (
+        None,
+        "customer_not_found",
+    )
+
+    db_ambiguous = FakeDb([[], [{"terceros_id": 36503}, {"terceros_id": 44978}]])
+    assert resolve_terceros_id("83224386", db=db_ambiguous) == (
+        None,
+        "customer_ambiguous",
+    )
+
+    db_invalid = FakeDb([])
+    for bad in ("", "abc", 0, True, None):
+        assert resolve_terceros_id(bad, db=db_invalid) == (
+            None,
+            "terceros_id_invalid",
+        )
+    assert db_invalid.calls == []
+
+
+@pytest.mark.unit
+def test_customer_ar_summary_resolves_identification(monkeypatch):
+    class FakeErp:
+        seen = None
+
+        def cartera_detail(self, terceros_id, *, now=None):
+            self.seen = terceros_id
+            return {
+                "header": {
+                    "terceros_id": terceros_id,
+                    "identificacion": "12124183",
+                    "nombres": "FREDI TRUJILLO CULMA",
+                    "ciudad": "NEIVA",
+                    "cupo": Decimal("1000000.0000"),
+                },
+                "documents": [],
+            }
+
+    monkeypatch.setenv("B2B_ERP_MODE", "j3")
+    db = FakeDb([[], [{"terceros_id": 7710}]])
+    erp = FakeErp()
+    out = customer_ar_summary(
+        ToolContext(audience=Audience.BI),
+        {"terceros_id": "12124183"},
+        erp=erp,
+        db_factory=lambda: db,
+    )
+    assert out["ok"] is True
+    assert out["terceros_id"] == "7710"
+    assert out["identificacion"] == "12124183"
+    assert erp.seen == 7710
+    assert db.calls[1][1] == ("12124183",)
+
+
+@pytest.mark.unit
+def test_bi_erp_tools_resolve_identification_reference():
+    ident = "12124183"
+    db_price = FakeDb([[], [{"terceros_id": 7710}], []])
+    price = customer_last_price(
+        ToolContext(audience=Audience.BI),
+        {"terceros_id": ident, "sku": "0020090002"},
+        db_factory=lambda: db_price,
+    )
+    assert price["ok"] is True
+    assert price["terceros_id"] == "7710"
+    assert db_price.calls[2][1] == (7710, "0020090002")
+
+    db_orders = FakeDb(
+        [
+            [],
+            [{"terceros_id": 7710}],
+            [
+                {
+                    "documentos_codigo": "FED",
+                    "numero_documento": "50",
+                    "line_count": 1,
+                }
+            ],
+        ]
+    )
+    orders = customer_orders(
+        ToolContext(audience=Audience.BI),
+        {"terceros_id": ident},
+        db_factory=lambda: db_orders,
+    )
+    assert orders["ok"] is True
+    assert orders["terceros_id"] == "7710"
+    assert db_orders.calls[2][1] == (7710,)
+
+    db_lookup = FakeDb(
+        [
+            [],
+            [{"terceros_id": 7710}],
+            [
+                {
+                    "sku": "A1",
+                    "name": "Item",
+                    "cantidad": Decimal("1"),
+                    "total_sin_iva": Decimal("1000.00"),
+                    "total_mas_iva": Decimal("1190.00"),
+                }
+            ],
+        ]
+    )
+    lookup = order_lookup(
+        ToolContext(audience=Audience.BI),
+        {"terceros_id": ident, "documento": "FED-77"},
+        db_factory=lambda: db_lookup,
+    )
+    assert lookup["found"] is True
+    assert lookup["terceros_id"] == "7710"
+    assert db_lookup.calls[2][1] == (7710, "FED", "77")

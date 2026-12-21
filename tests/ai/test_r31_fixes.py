@@ -326,11 +326,17 @@ def test_report_prefixed_otif_is_refused_before_manager_routing(question):
     assert "Indique un periodo cerrado" not in preflight["error"]
 
 
-def test_manager_report_requests_still_route_after_otif_fix():
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Informe gerencial de ventas de mayo de 2024",
+        "Informe gerencial con PyG de mayo de 2024 en PDF",
+        "Genera el informe gerencial de mayo de 2024 con PyG",
+    ],
+)
+def test_manager_report_requests_still_route_after_otif_fix(question):
     from business_analyzer.ai.capability import preflight_question
-    from business_analyzer.ai.deterministic_sql import deterministic_refusal
 
-    question = "Informe gerencial de ventas de mayo de 2024"
     assert deterministic_refusal(question) is None
     assert preflight_question(question) is None
 
