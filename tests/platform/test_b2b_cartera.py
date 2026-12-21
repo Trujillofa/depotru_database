@@ -130,6 +130,89 @@ def test_detail_ok_amounts_and_buckets(monkeypatch):
 
 
 @pytest.mark.unit
+def test_detail_includes_document_metrics_and_summary_report(monkeypatch):
+    docs = [
+        doc_row(
+            Decimal("100000.00"),
+            fecha=(2026, 10, 5),
+            vence=(2026, 11, 5),
+        ),
+        doc_row(
+            Decimal("250000.00"),
+            num="2",
+            fecha=(2026, 10, 1),
+            vence=(2026, 11, 16),
+        ),
+        doc_row(
+            Decimal("50000.00"),
+            num="3",
+            fecha=(2026, 9, 1),
+            vence=(2026, 9, 19),
+        ),
+    ]
+    sales = [
+        {
+            "credit_sales_365": Decimal("800000.00"),
+            "total_sales_365": Decimal("950000.00"),
+            "credit_invoice_count_365": 2,
+            "invoice_count_365": 3,
+        }
+    ]
+    client, db = ok_client(monkeypatch, [[HEADER], docs, sales])
+    resp = cartera_detail_response("11460", client, now=NOW)
+
+    first, second, third = resp["documents"]
+    assert first["dias_credito"] == 31
+    assert first["dias_vencido"] == 0
+    assert first["estado"] == "corriente"
+    assert first["bucket"] == "corriente"
+    assert second["dias_credito"] == 46
+    assert second["estado"] == "corriente"
+    assert third["dias_credito"] == 18
+    assert third["dias_vencido"] == 46
+    assert third["estado"] == "vencida"
+    assert third["bucket"] == "vencido_60"
+
+    summary = resp["summary"]
+    assert summary["document_count"] == 3
+    assert summary["overdue_document_count"] == 1
+    assert summary["current_document_count"] == 2
+    assert summary["total_facturado"] == "400000.00"
+    assert summary["open_total"] == "400000.00"
+    assert summary["overdue_total"] == "50000.00"
+    assert summary["current_total"] == "350000.00"
+    assert summary["overdue_pct"] == "12.50"
+    assert summary["cupo_total"] == "5000000.0000"
+    assert summary["cupo_disponible"] == "4600000.0000"
+    assert summary["cupo_estado"] == "dentro_cupo"
+    assert summary["utilizacion_cupo_pct"] == "8.00"
+    assert summary["dias_credito_promedio"] == "38.75"
+    assert summary["dias_mora_promedio"] == "5.75"
+    assert summary["dias_mora_max"] == 46
+    assert summary["rotacion_credito"] == "2.00"
+    assert summary["dias_rotacion_credito"] == "182.50"
+    assert summary["ventas_credito_365"] == "800000.00"
+    assert summary["ventas_totales_365"] == "950000.00"
+    assert summary["facturas_credito_365"] == 2
+    assert "v_banco_facturas" in db.calls[2]
+    assert "DATEADD(DAY, -364, CAST(%s AS DATE))" in db.calls[2]
+    assert_decimal_safe(round_tripped(resp))
+
+
+@pytest.mark.unit
+def test_detail_empty_credit_sales_keeps_ar_available(monkeypatch):
+    client, _db = ok_client(monkeypatch, [[HEADER], [], []])
+    resp = cartera_detail_response("11460", client, now=NOW)
+    assert resp["status"] == "ok"
+    assert resp["documents"] == []
+    assert resp["summary"]["document_count"] == 0
+    assert resp["summary"]["rotacion_credito"] is None
+    assert resp["summary"]["dias_rotacion_credito"] is None
+    assert resp["summary"]["dias_credito_promedio"] is None
+    assert resp["summary"]["dias_mora_promedio"] is None
+
+
+@pytest.mark.unit
 def test_detail_orders_documents_by_due_date(monkeypatch):
     docs = [
         doc_row(Decimal("50000.00"), num="3", vence=(2026, 9, 20)),
