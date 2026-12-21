@@ -18,6 +18,7 @@ from business_analyzer.core.website_price_policy import (
     build_price_payload,
     parse_magento_price_tsv,
     payload_stats,
+    verify_price_payload,
 )
 from business_analyzer.core.website_stock_magento_ssh import (
     MagentoSshConfig,
@@ -92,8 +93,11 @@ $out = [
     "offset" => $batchOffset,
     "batch_size" => $batchSize,
     "slice_count" => count($slice),
+    "requested_skus" => 0,
+    "requested_items" => 0,
     "updated_skus" => 0,
     "updated_items" => 0,
+    "rejected_skus" => 0,
     "errors" => [],
 ];
 
@@ -110,18 +114,65 @@ foreach ($slice as $row) {
         $item->setPrice((float)$price);
         $item->setStoreId(0);
         $prices[] = $item;
-        $out["updated_skus"]++;
-        $out["updated_items"]++;
+        $out["requested_skus"]++;
+        $out["requested_items"]++;
     } catch (\Throwable $e) {
-        $out["errors"][] = ["sku" => $sku, "error" => $e->getMessage()];
+        $out["errors"][] = ["sku" => $sku, "error" => $e->getMessage(), "stage" => "prepare"];
     }
 }
 if ($mode === "apply" && $prices) {
+    $rejectedItems = 0;
     try {
-        $storage->update($prices);
+        $failedItems = $storage->update($prices);
+        if (is_array($failedItems)) {
+            foreach ($failedItems as $failed) {
+                $message = is_object($failed) && method_exists($failed, "getMessage")
+                    ? (string)$failed->getMessage()
+                    : (string)$failed;
+                $params = is_object($failed) && method_exists($failed, "getParameters")
+                    ? $failed->getParameters()
+                    : [];
+                if (!is_array($params)) {
+                    $params = [];
+                }
+                $sku = "";
+                if (isset($params["SKU"])) {
+                    $sku = (string)$params["SKU"];
+                } elseif (($params["fieldName"] ?? "") === "SKU" && isset($params["fieldValue"])) {
+                    $sku = (string)$params["fieldValue"];
+                }
+                $rendered = $message;
+                foreach ($params as $key => $value) {
+                    if (is_scalar($value)) {
+                        $rendered = str_replace("%" . $key, (string)$value, $rendered);
+                    }
+                }
+                $rejectedItems++;
+                $out["errors"][] = [
+                    "sku" => $sku !== "" ? $sku : "*",
+                    "error" => $rendered,
+                    "parameters" => $params,
+                ];
+            }
+            $out["rejected_skus"] = $rejectedItems;
+            if ($rejectedItems > 0) {
+                $out["updated_skus"] = max(0, $out["requested_skus"] - $rejectedItems);
+                $out["updated_items"] = $out["updated_skus"];
+            } else {
+                $out["updated_skus"] = $out["requested_skus"];
+                $out["updated_items"] = $out["requested_items"];
+            }
+        } else {
+            $out["updated_skus"] = $out["requested_skus"];
+            $out["updated_items"] = $out["requested_items"];
+        }
     } catch (\Throwable $e) {
-        $out["errors"][] = ["sku" => "*", "error" => $e->getMessage()];
+        $out["errors"][] = ["sku" => "*", "error" => $e->getMessage(), "stage" => "update"];
+        $out["rejected_skus"] = $out["requested_skus"];
     }
+} elseif ($mode === "dry-run") {
+    $out["updated_skus"] = $out["requested_skus"];
+    $out["updated_items"] = $out["requested_items"];
 }
 echo json_encode($out, JSON_UNESCAPED_UNICODE) . "\n";
 """
@@ -156,7 +207,13 @@ def fetch_j3_venta_rows() -> List[dict]:
     for row in rows:
         sku = str(row.get("sku") or "").strip()
         if sku:
-            out.append({"sku": sku, "venta": row.get("venta")})
+            out.append(
+                {
+                    "sku": sku,
+                    "venta": row.get("venta"),
+                    "iva_pct": row.get("iva_pct"),
+                }
+            )
     return out
 
 
@@ -226,8 +283,11 @@ def apply_price_payload_via_ssh(
     result: Dict[str, Any] = {
         "mode": mode,
         "sku_count": len(payload),
+        "requested_skus": 0,
+        "requested_items": 0,
         "updated_skus": 0,
         "updated_items": 0,
+        "rejected_skus": 0,
         "errors": [],
         "batches": 0,
         **stats,
@@ -287,19 +347,17 @@ def apply_price_payload_via_ssh(
                     }
                 )
                 break
+            result["requested_skus"] += int(data.get("requested_skus") or 0)
+            result["requested_items"] += int(data.get("requested_items") or 0)
             result["updated_skus"] += int(data.get("updated_skus") or 0)
             result["updated_items"] += int(data.get("updated_items") or 0)
+            result["rejected_skus"] += int(data.get("rejected_skus") or 0)
             result["errors"].extend(data.get("errors") or [])
             result["batches"] += 1
             offset += batch_size
             time.sleep(0.15)
 
-        if (
-            not dry_run
-            and reindex
-            and result["updated_skus"] > 0
-            and not result["errors"]
-        ):
+        if not dry_run and reindex and result["updated_skus"] > 0:
             reindex_cmd = (
                 "php -d memory_limit=2G bin/magento indexer:reindex "
                 "catalog_product_price 2>&1 | tail -15"
@@ -317,6 +375,22 @@ def apply_price_payload_via_ssh(
             )
             result["cache_clean_status"] = status
             result["cache_clean_out"] = ((out or "") + (err or ""))[-400:]
+
+        if not dry_run:
+            try:
+                after_rows = fetch_magento_prices_via_ssh(cfg=cfg)
+                verification = verify_price_payload(payload, after_rows)
+                result.update(verification)
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append(
+                    {
+                        "sku": "*",
+                        "error": f"verification fetch failed: {exc}",
+                        "stage": "verify",
+                    }
+                )
+                result["verified_skus"] = 0
+                result["mismatches"] = []
     finally:
         try:
             _ssh_exec(
