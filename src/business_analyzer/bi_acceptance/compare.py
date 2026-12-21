@@ -7,6 +7,8 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from business_analyzer.core.row_limits import truncation_warning
+
 TOLERANCE = Decimal("0.01")
 
 
@@ -429,42 +431,59 @@ def _judge_grouped(
     return _public(passed, "grouped", "within_tolerance" if passed else "mismatch")
 
 
-_AFFIRMATIVE_TRUNCATION = re.compile(
-    r"\b(?:est[aá]|fue|queda|resulta|se\s+encuentra)\s+truncad[ao]s?\b"
-    r"|\bse\s+trunc[oó]\b"
-)
-_NEGATED_TRUNCATION = re.compile(
-    r"\b(?:no|nunca|jam[aá]s|sin)\s+"
-    r"(?:(?:est[aá]|fue|fuese|ser[aá]|queda|qued[oó]|resulta|se\s+encuentra)\s+)?"
-    r"(?:truncad\w*|truncar|se\s+trunc[oó])"
-)
+def _canonical_truncation_warnings(*, limit: int, total: int) -> set[str]:
+    return {
+        truncation_warning(),
+        truncation_warning(limit=limit),
+        truncation_warning(limit=limit, total=total),
+    }
 
 
-def _is_affirmative_truncation_warning(text: str) -> bool:
-    normalized = " ".join(text.casefold().split())
-    return bool(
-        normalized
-        and _AFFIRMATIVE_TRUNCATION.search(normalized)
-        and not _NEGATED_TRUNCATION.search(normalized)
-    )
+def _exact_int(value: Any, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
 
 
-def _truncation_warning_present(payload: dict[str, Any], limit: int) -> bool:
+def _presentation_truncation_valid(
+    presentation: dict[str, Any], *, limit: int, total: int
+) -> bool:
+    if presentation.get("truncated") is not True:
+        return False
+    if not _exact_int(presentation.get("row_limit"), limit):
+        return False
+    row_count = presentation.get("row_count")
+    if row_count is not None and not _exact_int(row_count, limit):
+        return False
+    reported_total = presentation.get("total_row_count")
+    if reported_total is not None and not _exact_int(reported_total, total):
+        return False
+    notes = presentation.get("limitations")
+    if not isinstance(notes, list):
+        return False
+    allowed = _canonical_truncation_warnings(limit=limit, total=total)
+    truncation_notes = [
+        note for note in notes if isinstance(note, str) and "truncad" in note.casefold()
+    ]
+    return bool(truncation_notes) and all(note in allowed for note in truncation_notes)
+
+
+def _truncation_warning_present(
+    payload: dict[str, Any], *, limit: int, total: int
+) -> bool:
+    has_warning = False
     presentation = payload.get("presentation")
-    if isinstance(presentation, dict):
-        if presentation.get("truncated") is not True:
+    if presentation is not None:
+        if not isinstance(presentation, dict):
             return False
-        if presentation.get("row_limit") != limit:
+        if not _presentation_truncation_valid(presentation, limit=limit, total=total):
             return False
-        notes = presentation.get("limitations")
-        if not isinstance(notes, list):
+        has_warning = True
+    if "warning" in payload:
+        warning = payload.get("warning")
+        allowed = _canonical_truncation_warnings(limit=limit, total=total)
+        if not isinstance(warning, str) or warning not in allowed:
             return False
-        return any(
-            isinstance(note, str) and _is_affirmative_truncation_warning(note)
-            for note in notes
-        )
-    warning = payload.get("warning")
-    return isinstance(warning, str) and _is_affirmative_truncation_warning(warning)
+        has_warning = True
+    return has_warning
 
 
 def _judge_truncated_grouped_pair(
@@ -499,6 +518,12 @@ def _judge_truncated_grouped_pair(
         return _public(False, "truncated_grouped_pair", "malformed")
     if returned != limit or len(produced) != limit:
         return _public(False, "truncated_grouped_pair", "cardinality")
+    returned_field = payload.get("returned_row_count")
+    if returned_field is not None:
+        if not isinstance(returned_field, int) or isinstance(returned_field, bool):
+            return _public(False, "truncated_grouped_pair", "malformed")
+        if returned_field != returned:
+            return _public(False, "truncated_grouped_pair", "cardinality")
     if len(reference) <= limit:
         return _public(False, "truncated_grouped_pair", "not_truncated")
     total = payload.get("total_row_count")
@@ -507,7 +532,7 @@ def _judge_truncated_grouped_pair(
             return _public(False, "truncated_grouped_pair", "malformed")
         if total != len(reference):
             return _public(False, "truncated_grouped_pair", "cardinality")
-    if not _truncation_warning_present(payload, limit):
+    if not _truncation_warning_present(payload, limit=limit, total=len(reference)):
         return _public(False, "truncated_grouped_pair", "missing_warning")
     for index in range(limit):
         ref_key, ref_a, ref_b = reference[index]

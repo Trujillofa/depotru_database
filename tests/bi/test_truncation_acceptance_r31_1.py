@@ -6,7 +6,11 @@ from business_analyzer.bi_acceptance import surfaces
 from business_analyzer.bi_acceptance.catalog import questions
 from business_analyzer.bi_acceptance.compare import judge
 from business_analyzer.bi_acceptance.runner import run_question
-from business_analyzer.core.row_limits import bff_max_row_limit, vanna_display_row_limit
+from business_analyzer.core.row_limits import (
+    bff_max_row_limit,
+    truncation_warning,
+    vanna_display_row_limit,
+)
 
 REFERENCE = [
     {"clave": "C1", "valor_a": 10, "valor_b": 1},
@@ -57,7 +61,7 @@ def _vanna_payload(*, limit: int = 2) -> dict:
         "row_count": limit,
         "returned_row_count": limit,
         "total_row_count": len(REFERENCE),
-        "warning": "La respuesta está truncada: se muestran 2 de 4 filas.",
+        "warning": truncation_warning(limit=limit, total=len(REFERENCE)),
         "rows": [
             {"clave": "C1", "valor_a": 10, "valor_b": 1},
             {"clave": "C2", "valor_a": 20, "valor_b": 2},
@@ -142,6 +146,23 @@ def test_truncated_grouped_pair_rejects_malformed_or_incomplete_answers():
     negated_elided_warning["warning"] = "La respuesta no se truncó"
     cases.append(("missing_warning", negated_elided_warning))
 
+    mixed_engine_warning = _engine_payload()
+    mixed_engine_warning["presentation"]["limitations"].append(
+        "La respuesta no está truncada."
+    )
+    cases.append(("missing_warning", mixed_engine_warning))
+
+    wrong_warning_counts = _vanna_payload()
+    wrong_warning_counts["warning"] = (
+        "La respuesta está truncada: se muestran 100 de 999 filas "
+        "y no representa el conjunto completo."
+    )
+    cases.append(("missing_warning", wrong_warning_counts))
+
+    question_warning = _vanna_payload()
+    question_warning["warning"] = "¿La respuesta está truncada?"
+    cases.append(("missing_warning", question_warning))
+
     for expected, payload in cases:
         judgment = judge("truncated_grouped_pair", REFERENCE, payload)
         assert judgment["passed"] is False
@@ -214,7 +235,7 @@ def test_surface_adapters_preserve_truncated_metadata_when_allowed(monkeypatch):
                 "returned_row_count": 2,
                 "total_row_count": 4,
                 "truncated": True,
-                "warning": "La respuesta está truncada: se muestran 2 de 4 filas.",
+                "warning": truncation_warning(limit=2, total=4),
             },
         ]
     )

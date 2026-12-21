@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from business_analyzer.ai.formatting import format_currency
+from business_analyzer.core.row_limits import truncation_warning
 
 BUSINESS_TIMEZONE = "America/Bogota"
 
@@ -414,9 +415,7 @@ def present_answer(
         response_limit = plan.rank_n if plan is not None else None
     limitations = _limitations(plan, kind)
     if truncated:
-        limitations.append(
-            "La respuesta está truncada y no representa el conjunto completo de filas."
-        )
+        limitations.append(truncation_warning())
     out["presentation"] = {
         "answer": answer,
         "period": _period_presentation(plan),
