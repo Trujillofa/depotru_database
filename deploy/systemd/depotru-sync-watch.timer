@@ -1,0 +1,11 @@
+[Unit]
+Description=Timer: Depotru stock sync watcher
+
+[Timer]
+OnCalendar=*:0/30
+Persistent=true
+RandomizedDelaySec=30
+Unit=depotru-sync-watch.service
+
+[Install]
+WantedBy=timers.target

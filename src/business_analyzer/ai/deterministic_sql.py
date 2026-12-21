@@ -2266,6 +2266,16 @@ def build_query_plan(question: str) -> QueryPlan | None:
     return _parse_question(question).plan
 
 
+def question_has_closed_period(question: str) -> bool:
+    """Return whether the deterministic parser finds a valid closed period."""
+    raw = _fold(question or "")
+    if not raw:
+        return False
+    view = _TokenView(raw.split())
+    periods, _monthly, error = _consume_periods(view)
+    return error is None and bool(periods)
+
+
 def _required_features(plan: QueryPlan) -> frozenset[str]:
     """Every populated plan field must be consumed by the chosen renderer."""
     required: set[str] = {f"metric:{plan.metric}"}

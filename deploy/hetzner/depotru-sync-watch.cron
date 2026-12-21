@@ -1,0 +1,6 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+# Second dead-man watch for archlinux2, independent of archlinux3.
+# archlinux2 watcher runs :00/:30 UTC; archlinux3 checks :10/:40; Hetzner checks :20/:50.
+20,50 * * * * emilio /home/emilio/depotru-watch/run.sh >> /home/emilio/depotru-watch/watch.log 2>&1
