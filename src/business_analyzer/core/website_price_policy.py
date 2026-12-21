@@ -1,7 +1,8 @@
 """J3 ArticulosVenta → Magento list price (IVA-inclusive COP).
 
-Magento storefront stores the customer-facing number. Live 2026-09-10:
-SKU 0010170536 J3 venta 216000 → PDP 257040 = 216000 × 1.19.
+Magento storefront stores the customer-facing number. J3 `AdmLineas` carries
+each product line's IVA percentage (0%, 5%, 19%); use the SKU's own line rate,
+never a global multiplier.
 """
 
 from __future__ import annotations
@@ -9,8 +10,8 @@ from __future__ import annotations
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
-IVA_RATE = Decimal("1.19")
 DRIFT_THRESHOLD = Decimal("1")
+HUNDRED = Decimal("100")
 
 
 def _as_decimal(value: Any) -> Optional[Decimal]:
@@ -22,12 +23,16 @@ def _as_decimal(value: Any) -> Optional[Decimal]:
         return None
 
 
-def target_price(venta: Any) -> Optional[int]:
-    """Return Magento COP list price, or None if the J3 venta must be skipped."""
+def target_price(venta: Any, iva_pct: Any) -> Optional[int]:
+    """Return Magento COP list price for J3 venta + line IVA, or None to skip."""
     amount = _as_decimal(venta)
+    rate = _as_decimal(iva_pct)
     if amount is None or amount <= 0:
         return None
-    return int((amount * IVA_RATE).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if rate is None or rate < 0 or rate > HUNDRED:
+        return None
+    multiplier = Decimal("1") + rate / HUNDRED
+    return int((amount * multiplier).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def should_update(magento_price: Any, target: Any) -> bool:
@@ -44,10 +49,11 @@ def build_price_payload(
     j3_rows: Sequence[Mapping[str, Any]],
     magento_rows: Sequence[Mapping[str, Any]],
 ) -> List[dict]:
-    """Join J3 venta to Magento prices; keep only SKUs that must change.
+    """Join J3 venta + line IVA to Magento prices; keep only SKUs that must change.
 
-    Skips: missing Magento SKU, missing/non-positive J3 venta, SKUs with
-    special_price > 0, rows already within 1 COP of target.
+    Skips: missing Magento SKU, missing/non-positive J3 venta, missing/invalid
+    line IVA percentage, SKUs with special_price > 0, rows already within 1 COP
+    of target.
     """
     magento_by_sku = {}
     for row in magento_rows:
@@ -66,7 +72,8 @@ def build_price_payload(
         special = _as_decimal(magento.get("special_price"))
         if special is not None and special > 0:
             continue
-        wanted = target_price(row.get("venta"))
+        iva_pct = _as_decimal(row.get("iva_pct"))
+        wanted = target_price(row.get("venta"), row.get("iva_pct"))
         if wanted is None:
             continue
         current = magento.get("price")
@@ -77,6 +84,7 @@ def build_price_payload(
             {
                 "sku": sku,
                 "j3_venta": _as_decimal(row.get("venta")),
+                "iva_pct": iva_pct,
                 "magento_price": current_dec,
                 "target": wanted,
                 "delta": wanted - int(current_dec),
@@ -86,14 +94,51 @@ def build_price_payload(
     return payload
 
 
+def verify_price_payload(
+    payload: Sequence[Mapping[str, Any]],
+    magento_rows: Sequence[Mapping[str, Any]],
+) -> dict:
+    """Read back Magento prices and list payload SKUs not at target."""
+    magento_by_sku = {}
+    for row in magento_rows:
+        sku = str(row.get("sku") or "").strip()
+        if sku:
+            magento_by_sku[sku] = row
+
+    verified = 0
+    mismatches: List[dict] = []
+    for item in payload:
+        sku = str(item.get("sku") or "").strip()
+        wanted = _as_decimal(item.get("target"))
+        if wanted is None:
+            continue
+        current_row = magento_by_sku.get(sku)
+        current = _as_decimal(current_row.get("price")) if current_row else None
+        if current is not None and not should_update(current, wanted):
+            verified += 1
+            continue
+        mismatch: dict = {
+            "sku": sku,
+            "expected": int(wanted),
+            "actual": current,
+        }
+        if current is None:
+            mismatch["reason"] = "missing"
+        mismatches.append(mismatch)
+    return {"verified_skus": verified, "mismatches": mismatches}
+
+
 def build_j3_venta_sql(*, j3_database: Optional[str] = None) -> str:
-    """Select SKU + list venta from J3 AdmArticulos."""
+    """Select SKU + list venta + line IVA percentage from J3."""
     from business_analyzer.core.j3system_sales_warehouse import qualified_j3_table
 
     articulos = qualified_j3_table("AdmArticulos", j3_database)
+    lineas = qualified_j3_table("AdmLineas", j3_database)
     return (
-        "SELECT a.ArticulosCodigo AS sku, a.ArticulosVenta AS venta "
+        "SELECT a.ArticulosCodigo AS sku, a.ArticulosVenta AS venta, "
+        "l.LineasPorcentaje AS iva_pct "
         f"FROM {articulos} a "
+        f"LEFT JOIN {lineas} l ON l.LineasID = a.LineasID "
         "WHERE a.ArticulosCodigo IS NOT NULL "
         "AND LTRIM(RTRIM(a.ArticulosCodigo)) <> ''"
     )

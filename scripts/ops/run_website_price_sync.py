@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync Magento list prices from J3 ArticulosVenta × 1.19 IVA.
+"""Sync Magento list prices from J3 ArticulosVenta + each SKU's line IVA.
 
 Default is dry-run (no Magento writes). Pass --apply to write via
 BasePriceStorageInterface over SSH. Never cache:flush.
@@ -38,7 +38,10 @@ DEFAULT_CSV = LOG_DIR / "website_price_sync_dryrun.csv"
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Sync Magento prices from J3 ArticulosVenta × 1.19 (dry-run default)"
+        description=(
+            "Sync Magento prices from J3 ArticulosVenta + AdmLineas line IVA "
+            "(dry-run default)"
+        )
     )
     parser.add_argument(
         "--apply",
@@ -114,7 +117,14 @@ def main(argv: list[str] | None = None) -> int:
     with csv_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["sku", "j3_venta", "magento_price", "target", "delta"],
+            fieldnames=[
+                "sku",
+                "j3_venta",
+                "iva_pct",
+                "magento_price",
+                "target",
+                "delta",
+            ],
         )
         writer.writeheader()
         for row in payload:
@@ -122,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "sku": row.get("sku"),
                     "j3_venta": row.get("j3_venta"),
+                    "iva_pct": row.get("iva_pct"),
                     "magento_price": row.get("magento_price"),
                     "target": row.get("target"),
                     "delta": row.get("delta"),
@@ -138,13 +149,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     result["ts"] = datetime.now(timezone.utc).isoformat()
     result["csv"] = str(csv_path)
-    result["formula"] = "round(AdmArticulos.ArticulosVenta * 1.19)"
+    result["formula"] = (
+        "round(AdmArticulos.ArticulosVenta * " "(1 + AdmLineas.LineasPorcentaje / 100))"
+    )
     result["payload_skus"] = len(payload)
     if payload:
         result["sample"] = [
             {
                 "sku": r["sku"],
                 "j3_venta": str(r.get("j3_venta")),
+                "iva_pct": (
+                    str(r.get("iva_pct")) if r.get("iva_pct") is not None else None
+                ),
                 "magento_price": str(r.get("magento_price")),
                 "target": r.get("target"),
                 "delta": r.get("delta"),
@@ -153,9 +169,11 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     log.info(
-        "done mode=%s updated_skus=%s errors=%s",
+        "done mode=%s updated_skus=%s verified_skus=%s mismatches=%s errors=%s",
         result.get("mode"),
         result.get("updated_skus"),
+        result.get("verified_skus", "-"),
+        len(result.get("mismatches") or []),
         len(result.get("errors") or []),
     )
 
@@ -166,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
     log.info("appended %s", log_path)
 
     errors = result.get("errors") or []
-    if args.apply and errors and result.get("updated_skus", 0) == 0:
+    mismatches = result.get("mismatches") or []
+    if args.apply and (errors or mismatches):
         return 1
     return 0
 

@@ -1,17 +1,15 @@
 [Unit]
-Description=Depotru: Magento list prices from J3 ArticulosVenta x 1.19
+Description=Depotru: Magento list prices from J3 ArticulosVenta + line IVA
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/Projects/depotru_database
-EnvironmentFile=-%h/.config/depotru/website-stock.env
-Environment=PYTHONPATH=src
-Environment=MAGENTO_ENV_PHP=%h/Projects/depositotrujillo.co/config/env.php
-ExecStart=%h/Projects/depotru_database/.venv/bin/python scripts/ops/run_website_price_sync.py --apply
+# Fixed container name + StartPre/StopPost cleanup so a timeout or crash cannot
+# leave a container running into the next timer fire.
+ExecStartPre=-/usr/bin/newgrp docker -c "/usr/bin/docker rm -f depotru-website-price-sync"
+ExecStart=/usr/bin/newgrp docker -c "/usr/bin/docker run --rm --name depotru-website-price-sync --env-file /opt/stacks/depotru/env/website-stock.env -v /opt/stacks/depotru/magento:/opt/magento:ro -v /opt/stacks/depotru/magento/known_hosts:/root/.ssh/known_hosts:ro -v /opt/stacks/depotru/website-sync/reports:/root/business_reports depotru-website-sync:20261219-iva python /app/scripts/ops/run_website_price_sync.py --apply"
+ExecStopPost=-/usr/bin/newgrp docker -c "/usr/bin/docker rm -f depotru-website-price-sync"
 Nice=10
 TimeoutStartSec=900
-
-[Install]
-WantedBy=default.target
+TimeoutStopSec=20
