@@ -1,16 +1,20 @@
-"""SQL generation, cache upgrades, and Database-backed execution.
+"""Deterministic SQL generation and Database-backed execution.
 
-``generate_sql`` must sit on a mixin that precedes OpenAI_Chat in the
-AIVanna MRO so ``super().generate_sql`` still resolves to Vanna.
-``AIVanna`` is late-bound by ``business_analyzer.ai.vanna``.
+Financial SQL comes only from the reviewed deterministic builder. No model
+call and no cached SQL can reach execution. AI remains available for report
+narratives, summaries and charts.
 """
 
 from __future__ import annotations
 
 import os
-import time
 
-from .circuit_breaker import CircuitBreakerError, with_circuit_breaker
+from .deterministic_sql import (
+    DeterministicRefusal,
+    clarification,
+    deterministic_refusal,
+    deterministic_sql,
+)
 
 # Late-bound by business_analyzer.ai.vanna after AIVanna is composed.
 AIVanna = None
@@ -58,472 +62,39 @@ class SqlRuntimeMixin:
 
     def generate_sql(
         self, question: str, allow_llm_to_see_data: bool = True, **kwargs
-    ) -> str:
+    ) -> str | None:
+        """Return reviewed deterministic SQL or raise a typed refusal.
+
+        The model and the old SQL cache are intentionally unreachable here.
         """
-        Generate SQL with circuit breaker and retry logic.
-        """
-        try:
-            self._manager_report_result = None
-            if question:
-                routed = self.route_manager_report_question(question)
-                if routed is not None:
-                    self._manager_report_result = routed
-                    return None
-                if self._is_brand_by_warehouse_question(question):
-                    template = self._brand_sales_by_warehouse_sql_template(question)
-                    if template:
-                        self._query_cache.set(question, template)
-                        return template
-                if self._is_brand_at_warehouse_question(question):
-                    template = self._brand_sales_at_warehouse_sql_template(question)
-                    if template:
-                        self._query_cache.set(question, template)
-                        return template
-                if self._is_brand_by_branch_question(question):
-                    template = self._brand_sales_by_branch_sql_template(question)
-                    if template:
-                        self._query_cache.set(question, template)
-                        return template
-                if self._is_j3system_warehouse_question(question):
-                    template = self._j3system_warehouse_sql_template(question)
-                    if template:
-                        self._query_cache.set(question, template)
-                        return template
+        del allow_llm_to_see_data, kwargs
+        self._clear_manager_report_result()
+        text = (question or "").strip()
+        if text:
+            routed = self.route_manager_report_question(text)
+            if routed is not None:
+                self._set_manager_report_result(routed)
+                return None
 
-            # Always regenerate this deterministic aggregate. Previously cached
-            # versions counted items and cannot be reused for invoice metrics.
-            if self._is_document_type_sales_question(question):
-                template = self._document_type_sales_sql_template(question)
-                self._query_cache.set(question, template)
-                return template
+        sql = deterministic_sql(text)
+        if sql:
+            return sql
 
-            cached = self._query_cache.get(question)
-            if cached:
-                if self._is_year_month_comparison_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "totalactiva" in cached_lower
-                        or "totalventas" in cached_lower
-                        or "ventas_anio_actual" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._year_month_comparison_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_daily_average_by_month_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "ventatotal" in cached_lower
-                        or "sum(total)" in cached_lower
-                        or "sum(totalmasiva)" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._daily_average_by_month_sql_template()
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_vendedor_performance_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "group by vendedorfactura, vendedor_codigo" in cached_lower
-                        or (
-                            "este mes" in (question or "").lower()
-                            and "month(fecha) = month(getdate())" not in cached_lower
-                            and "dateadd(month, -1" in cached_lower
-                        )
-                    )
-                    if needs_upgrade:
-                        template = self._vendedor_performance_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_branch_product_ranking_question(question):
-                    cached_lower = cached.lower()
-                    doc_code = (self._branch_document_code(question) or "fef").lower()
-                    needs_upgrade = (
-                        "marca_proveedor" in cached_lower
-                        or "productos_adicional" in cached_lower
-                        or "group by articulosnombre" not in cached_lower
-                        or f"documentoscodigo = '{doc_code}'" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._branch_product_ranking_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_branch_store_sales_question(question):
-                    cached_lower = cached.lower()
-                    doc_code = (self._branch_document_code(question) or "fef").lower()
-                    needs_upgrade = (
-                        "count(*) as numero_transacciones" in cached_lower
-                        or "marca_proveedor" in cached_lower
-                        or "productos_adicional" in cached_lower
-                        or f"documentoscodigo = '{doc_code}'" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._branch_store_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_last_n_days_sales_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "ventatotal" in cached_lower
-                        or "sum(total)" in cached_lower
-                        or "tabla" in cached_lower
-                        or "sum(totalmasiva)" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._last_n_days_sales_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_credit_vs_cash_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = "diascredito" not in cached_lower
-                    if needs_upgrade:
-                        template = self._credit_vs_cash_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_top_customers_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "count(*) as numero_compras" in cached_lower
-                        or "ganancia_neta" not in cached_lower
-                        or "replace(replace" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._top_customers_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_brand_top_products_question(question):
-                    cached_lower = cached.lower()
-                    brands = self._extract_vendor_brands(question)
-                    needs_upgrade = (
-                        "marca_proveedor" in cached_lower
-                        or "group by articulosnombre" not in cached_lower
-                        or "group by bd.articulosnombre" not in cached_lower
-                        or (brands and "productos_adicional" not in cached_lower)
-                    )
-                    if needs_upgrade:
-                        template = self._brand_top_products_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_generic_top_products_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "group by articulosnombre" not in cached_lower
-                        or "marca_proveedor" in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._generic_top_products_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_brand_monthly_sales_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "totalactiva" in cached_lower
-                        or "totalventas" in cached_lower
-                        or "group by year(fecha)" not in cached_lower
-                    )
-                    if needs_upgrade:
-                        template = self._brand_monthly_sales_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_brand_by_warehouse_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "invimpresionfactura" in cached_lower
-                        or "bd.almacencodigo" not in cached_lower
-                        or "documentoscodigo in ('fed', 'fef', 'fet')" in cached_lower
-                        or (
-                            "from banco_datos" not in cached_lower
-                            and "invventas" in cached_lower
-                        )
-                    )
-                    if needs_upgrade:
-                        template = self._brand_sales_by_warehouse_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_brand_by_branch_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = (
-                        "invimpresionfactura" in cached_lower
-                        or "documentoscodigo in ('fed', 'fef', 'fet')"
-                        not in cached_lower
-                        or (
-                            "from banco_datos" not in cached_lower
-                            and "invventas" in cached_lower
-                        )
-                    )
-                    if needs_upgrade:
-                        template = self._brand_sales_by_branch_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_j3system_warehouse_question(question):
-                    cached_lower = cached.lower()
-                    needs_upgrade = "invimpresionfactura" in cached_lower
-                    if needs_upgrade:
-                        template = self._j3system_warehouse_sql_template(question)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                if self._is_multi_vendor_sales_question(question):
-                    cached_lower = cached.lower()
-                    brands = self._extract_vendor_brands(question)
-                    missing_prefilter = (
-                        not AIVanna._multi_vendor_sql_has_where_prefilter(
-                            cached, brands
-                        )
-                    )
-                    needs_upgrade = (
-                        "productos_adicional" not in cached_lower
-                        or "collate database_default" not in cached_lower
-                        or "totalmasiva" not in cached_lower
-                        or "from banco_datos" not in cached_lower
-                        or missing_prefilter
-                    )
-                    if needs_upgrade:
-                        template = self._multi_vendor_sales_sql_template(brands)
-                        if template:
-                            self._query_cache.set(question, template)
-                            return template
-                return cached
+        refusal = deterministic_refusal(text)
+        if refusal is not None:
+            kind, message = refusal
+            raise DeterministicRefusal(kind, message)
 
-            if self._is_year_month_comparison_question(question):
-                template = self._year_month_comparison_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_daily_average_by_month_question(question):
-                template = self._daily_average_by_month_sql_template()
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_vendedor_performance_question(question):
-                template = self._vendedor_performance_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_branch_product_ranking_question(question):
-                template = self._branch_product_ranking_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_branch_store_sales_question(question):
-                template = self._branch_store_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_last_n_days_sales_question(question):
-                template = self._last_n_days_sales_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_credit_vs_cash_question(question):
-                template = self._credit_vs_cash_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_top_customers_question(question):
-                template = self._top_customers_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_brand_top_products_question(question):
-                template = self._brand_top_products_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_generic_top_products_question(question):
-                template = self._generic_top_products_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_brand_monthly_sales_question(question):
-                template = self._brand_monthly_sales_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_brand_by_warehouse_question(question):
-                template = self._brand_sales_by_warehouse_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_brand_by_branch_question(question):
-                template = self._brand_sales_by_branch_sql_template(question)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            if self._is_multi_vendor_sales_question(question):
-                brands = self._extract_vendor_brands(question)
-                template = self._multi_vendor_sales_sql_template(brands)
-                if template:
-                    self._query_cache.set(question, template)
-                    return template
-            # Apply circuit breaker based on provider
-            decorator = with_circuit_breaker(self.provider)
-            decorated_gen = decorator(super().generate_sql)
-            generated = decorated_gen(
-                question=question, allow_llm_to_see_data=allow_llm_to_see_data, **kwargs
-            )
-            if isinstance(generated, str):
-                normalized = generated.strip().upper()
-                if (
-                    normalized
-                    and "SELECT" not in normalized
-                    and "WITH" not in normalized
-                ):
-                    print(
-                        "⚠️ Model returned non-SQL response; skipping execution for this question."
-                    )
-                    return None
-
-                if self._is_document_type_sales_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._document_type_sales_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_year_month_comparison_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._year_month_comparison_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_daily_average_by_month_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._daily_average_by_month_sql_template()
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_vendedor_performance_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._vendedor_performance_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_branch_product_ranking_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._branch_product_ranking_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_branch_store_sales_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._branch_store_sql_template(question)
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_last_n_days_sales_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._last_n_days_sales_sql_template(question)
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_credit_vs_cash_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._credit_vs_cash_sql_template(question)
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_top_customers_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._top_customers_sql_template(question)
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_brand_top_products_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._brand_top_products_sql_template(question)
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_generic_top_products_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._generic_top_products_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_brand_monthly_sales_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._brand_monthly_sales_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_brand_by_warehouse_question(question):
-                    generated_lower = generated.lower()
-                    if (
-                        "from banco_datos" in generated_lower
-                        or "invimpresionfactura" in generated_lower
-                        or "invventas" in generated_lower
-                    ):
-                        post_candidate = self._brand_sales_by_warehouse_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_brand_by_branch_question(question):
-                    generated_lower = generated.lower()
-                    if (
-                        "from banco_datos" in generated_lower
-                        or "invimpresionfactura" in generated_lower
-                        or "invventas" in generated_lower
-                    ):
-                        post_candidate = self._brand_sales_by_branch_sql_template(
-                            question
-                        )
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_brand_profit_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._brand_profit_sql_template()
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                if self._is_weekday_sales_question(question):
-                    generated_lower = generated.lower()
-                    if "from banco_datos" in generated_lower:
-                        post_candidate = self._weekday_sales_sql_template()
-                        self._query_cache.set(question, post_candidate)
-                        return post_candidate
-                repaired_generated = self._repair_sika_center_customer_sql(generated)
-                repaired_generated = self._repair_common_sql_hallucinations(
-                    repaired_generated
-                )
-                post_candidate = self._ensure_document_exclusion(repaired_generated)
-                self._query_cache.set(question, post_candidate)
-                return post_candidate
-            return generated
-        except CircuitBreakerError as e:
-            print(f"🛑 AI Provider {self.provider.upper()} is currently offline: {e}")
-            return None
-        except Exception as e:
-            print(f"⚠️ Error generating SQL with {self.provider.upper()}: {e}")
-            raise
+        message = clarification(text) or (
+            "No puedo responder esa pregunta con los cálculos soportados. "
+            "Indique un periodo cerrado, una sucursal o una métrica explícita."
+        )
+        raise DeterministicRefusal("unsupported", message)
 
     def run_sql(self, sql: str, **kwargs):
         """Execute SQL via shared Database layer (pooling, timeouts, retry)."""
+        import time
+
         import pandas as pd
 
         from business_analyzer.core.database import QueryError

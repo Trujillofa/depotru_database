@@ -20,7 +20,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from business_analyzer.ai.formatting import coerce_chart_dataframe, format_number
+from business_analyzer.ai.formatting import (
+    coerce_chart_dataframe,
+    format_number,
+    is_identifier_column,
+)
 
 _chart_tls = threading.local()
 
@@ -310,6 +314,8 @@ def _normalize_chart_dtypes(df: pd.DataFrame) -> pd.DataFrame:
         return df
     out = df.copy()
     for col in out.columns:
+        if is_identifier_column(col):
+            continue
         converted = _series_as_numeric(out, col)
         if converted is None or not converted.notna().any():
             continue

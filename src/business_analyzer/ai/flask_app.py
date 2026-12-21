@@ -10,7 +10,6 @@ builds charts from numeric data instead of stale LLM plotly code.
 from __future__ import annotations
 
 import logging
-import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -20,19 +19,18 @@ from flask import Response, jsonify, send_from_directory
 from vanna.legacy.flask import VannaFlaskApp
 from vanna.legacy.flask.assets import html_content, js_content
 
+from business_analyzer.ai.answer_quality import classify_exception, public_message
 from business_analyzer.ai.charts import (
     build_plotly_code,
     build_smart_figure,
     clear_chart_query_context,
     fig_to_browser_json,
-    set_chart_query_context,
 )
 from business_analyzer.ai.formatting import coerce_chart_dataframe
 from business_analyzer.ai.recommended_reports import (
     inject_recommended_reports_ui,
     recommended_reports_payload,
 )
-from business_analyzer.core.config import Config
 
 _MANAGER_REPORT_JS_SNIPPET = (
     'if(n.type==="manager_report"){'
@@ -49,14 +47,6 @@ _MANAGER_REPORT_JS_SNIPPET_E = (
 )
 
 
-def _chart_dataframe(vn, df_display: pd.DataFrame) -> pd.DataFrame:
-    """Resolve numeric chart data from the Vanna instance or formatted display."""
-    raw = getattr(vn, "_last_result_df", None)
-    if raw is not None and not raw.empty:
-        return raw
-    return coerce_chart_dataframe(df_display)
-
-
 def _replace_route_view(flask_app, path: str, methods: list[str], view_func) -> None:
     """Swap the handler for an existing Flask route (keeps endpoint name)."""
     for rule in flask_app.url_map.iter_rules():
@@ -70,10 +60,24 @@ def _replace_route_view(flask_app, path: str, methods: list[str], view_func) -> 
 
 
 def manager_report_download_path(file_path: Optional[str]) -> Optional[str]:
-    """Map an absolute report path to the Flask download URL."""
+    """Map a finished report to an unguessable artifact URL.
+
+    A path that does not exist yet keeps the friendly name so callers can
+    render a label. A file on disk is copied before the URL is returned.
+    """
     if not file_path:
         return None
-    return f"/reports/{Path(file_path).name}"
+    source = Path(file_path)
+    if not source.is_file():
+        return f"/reports/{source.name}"
+    from business_analyzer.ai.bi_artifacts import publish_immutable_report
+
+    published = publish_immutable_report(
+        source, report_type="report", owner=None, request_id=None
+    )
+    artifact_id = published["artifact_id"]
+    token = published["token"]
+    return f"/reports/{artifact_id}?t={token}"
 
 
 def manager_report_status_text(result: Dict[str, Any]) -> str:
@@ -296,6 +300,26 @@ def patched_vanna_js_content() -> str:
         'if(Se(E),E.type!=="sql")return;',
         _MANAGER_REPORT_JS_SNIPPET_E,
     )
+    truncated_js = (
+        'if(R.truncated)Se({type:"text",id:R.id,text:R.warning||'
+        '"La respuesta está truncada y no representa el conjunto completo de filas."});'
+    )
+    patched = patched.replace(
+        'const R=await Pe("run_sql","GET",{id:r});if(Se(R),R.type==="df")',
+        'const R=await Pe("run_sql","GET",{id:r});'
+        + truncated_js
+        + 'if(Se(R),R.type==="df")',
+    )
+    truncated_js_t = (
+        'if(T.truncated)Se({type:"text",id:T.id,text:T.warning||'
+        '"La respuesta está truncada y no representa el conjunto completo de filas."});'
+    )
+    patched = patched.replace(
+        'const T=await Pe("run_sql","GET",{id:E.id});if(Se(T),T.type!=="df")return;',
+        'const T=await Pe("run_sql","GET",{id:E.id});'
+        + truncated_js_t
+        + 'if(Se(T),T.type!=="df")return;',
+    )
     return patched
 
 
@@ -366,12 +390,49 @@ class SmartVannaFlaskApp(VannaFlaskApp):
 
         @requires_auth
         def generate_sql(user):
+            clear_chart_query_context()
             question = flask.request.args.get("question")
             if question is None:
                 return jsonify({"type": "error", "error": "No question provided"})
 
             cache_id = cache.generate_id(question=question)
-            sql = vn.generate_sql(question=question, allow_llm_to_see_data=allow_llm)
+            from business_analyzer.ai.capability import preflight_question
+
+            preflight = preflight_question(question)
+            if preflight is not None:
+                cache.set(id=cache_id, field="question", value=question)
+                return jsonify({**preflight, "id": cache_id})
+
+            try:
+                sql = vn.generate_sql(
+                    question=question, allow_llm_to_see_data=allow_llm
+                )
+            except Exception as exc:  # noqa: BLE001
+                from business_analyzer.ai.answer_quality import (
+                    classify_exception,
+                    public_message,
+                )
+                from business_analyzer.ai.deterministic_sql import DeterministicRefusal
+
+                if isinstance(exc, DeterministicRefusal):
+                    kind = exc.failure_kind
+                    error = exc.message
+                else:
+                    kind = classify_exception(exc)
+                    error = public_message(kind)
+                payload = {
+                    "type": "error",
+                    "id": cache_id,
+                    "ok": False,
+                    "failure_kind": kind,
+                    "error": error,
+                    "sql": None,
+                }
+                provider_failure = getattr(exc, "code", None)
+                if isinstance(provider_failure, str):
+                    payload["provider_failure"] = provider_failure
+                cache.set(id=cache_id, field="question", value=question)
+                return jsonify(payload)
             report_result = (
                 vn.pop_manager_report_result()
                 if hasattr(vn, "pop_manager_report_result")
@@ -383,18 +444,21 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                 return jsonify(manager_report_api_payload(report_result, cache_id))
 
             cache.set(id=cache_id, field="question", value=question)
-            # generate_sql() returns None when the model answers conversationally
-            # instead of producing SQL (e.g. "hello world"). Passing None into
-            # is_sql_valid() raises inside sqlparse and surfaces to the UI as a 500.
             if not sql or not str(sql).strip():
+                from business_analyzer.ai.deterministic_sql import clarification
+
                 return jsonify(
                     {
-                        "type": "text",
+                        "type": "error",
                         "id": cache_id,
-                        "text": (
-                            "No pude convertir esa pregunta en una consulta SQL. "
-                            "Intenta formularla sobre ventas, productos, clientes "
-                            "o inventario."
+                        "ok": False,
+                        "failure_kind": "unsupported",
+                        "sql": None,
+                        "error": clarification(question)
+                        or (
+                            "No puedo responder esa pregunta con los cálculos "
+                            "soportados. Indique un periodo cerrado, una sucursal "
+                            "o una métrica explícita."
                         ),
                     }
                 )
@@ -822,14 +886,23 @@ class SmartVannaFlaskApp(VannaFlaskApp):
 
         @self.flask_app.route("/reports/<path:filename>")
         def serve_manager_report(filename: str):
-            output_dir = Config.ensure_output_dir().resolve()
-            safe_name = Path(filename).name
-            target = (output_dir / safe_name).resolve()
-            if not str(target).startswith(str(output_dir)):
-                return "Forbidden", 403
-            if not target.is_file():
+            from flask import request
+
+            from business_analyzer.ai.bi_artifacts import (
+                friendly_name,
+                resolve_for_token,
+            )
+
+            token = request.args.get("t") or ""
+            try:
+                target = resolve_for_token(Path(filename).name, token)
+            except FileNotFoundError:
                 return "Not found", 404
-            return send_from_directory(output_dir, safe_name)
+            return send_from_directory(
+                target.parent,
+                target.name,
+                download_name=friendly_name(Path(filename).name),
+            )
 
         _replace_route_view(
             self.flask_app, "/api/v0/generate_sql", ["GET"], generate_sql
@@ -897,29 +970,72 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                         }
                     )
 
-                df_display = vn.run_sql(sql=sql)
-                df_raw = _chart_dataframe(vn, df_display)
+                query_result = (
+                    vn.run_sql_result(sql=sql)
+                    if hasattr(vn, "run_sql_result")
+                    else None
+                )
+                if query_result is not None:
+                    df_raw = query_result.raw
+                    df_display = query_result.display
+                else:
+                    df_display = vn.run_sql(sql=sql)
+                    df_raw = None
+                if (df_raw is None or df_raw.empty) and df_display is not None:
+                    df_raw = coerce_chart_dataframe(df_display)
 
                 cache.set(id=id, field="df", value=df_display)
                 cache.set(id=id, field="df_raw", value=df_raw)
                 cache.set(id=id, field="plotly_code", value=None)
 
+                from business_analyzer.core.row_limits import (
+                    truncation_warning,
+                    vanna_display_row_limit,
+                )
+
+                display_limit = vanna_display_row_limit()
+                total_source = (
+                    df_raw if df_raw is not None and not df_raw.empty else df_display
+                )
+                total_rows = len(total_source) if total_source is not None else 0
                 should_chart = chart_enabled and vn.should_generate_chart(
                     df_raw if df_raw is not None and not df_raw.empty else df_display
                 )
+                truncated = bool(total_rows > display_limit)
 
                 return jsonify(
                     {
                         "type": "df",
                         "id": id,
-                        "df": df_display.head(Config.MAX_DISPLAY_ROWS).to_json(
+                        "df": df_display.head(display_limit).to_json(
                             orient="records", date_format="iso"
+                        ),
+                        "df_raw": (
+                            df_raw.head(display_limit).to_json(
+                                orient="records", date_format="iso"
+                            )
+                            if df_raw is not None and not df_raw.empty
+                            else None
+                        ),
+                        "row_limit": display_limit,
+                        "total_row_count": total_rows,
+                        "returned_row_count": min(total_rows, display_limit),
+                        "truncated": truncated,
+                        "warning": (
+                            truncation_warning(limit=display_limit, total=total_rows)
+                            if truncated
+                            else None
                         ),
                         "should_generate_chart": should_chart,
                     }
                 )
             except Exception as exc:
-                return jsonify({"type": "sql_error", "error": str(exc)})
+                return jsonify(
+                    {
+                        "type": "sql_error",
+                        "error": public_message(classify_exception(exc)),
+                    }
+                )
 
         @requires_auth
         @requires_cache(
@@ -935,13 +1051,10 @@ class SmartVannaFlaskApp(VannaFlaskApp):
             df_raw: Optional[pd.DataFrame] = None,
         ):
             chart_instructions = flask.request.args.get("chart_instructions")
-            clear_chart_query_context()
 
             chart_df = df_raw
             if chart_df is None or chart_df.empty:
-                chart_df = _chart_dataframe(vn, df)
-
-            set_chart_query_context(raw_df=chart_df, question=question)
+                chart_df = coerce_chart_dataframe(df)
 
             try:
                 chart_question = question
@@ -983,9 +1096,10 @@ class SmartVannaFlaskApp(VannaFlaskApp):
                     }
                 )
             except Exception as exc:
-                traceback.print_stack()
-                traceback.print_exc()
-                return jsonify({"type": "error", "error": str(exc)})
+                logging.getLogger(__name__).exception("plotly figure failed")
+                return jsonify(
+                    {"type": "error", "error": public_message(classify_exception(exc))}
+                )
 
         _replace_route_view(self.flask_app, "/api/v0/run_sql", ["GET"], run_sql)
         _replace_route_view(

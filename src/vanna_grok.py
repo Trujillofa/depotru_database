@@ -43,11 +43,15 @@ from business_analyzer.ai.charts import (  # noqa: E402
     _normalize_chart_dtypes,
     build_plotly_code,
     build_smart_figure,
+    clear_chart_query_context,
     get_chart_query_context,
     set_chart_query_context,
 )
 from business_analyzer.ai.flask_app import SmartVannaFlaskApp  # noqa: E402
-from business_analyzer.ai.formatting import coerce_chart_dataframe  # noqa: E402
+from business_analyzer.ai.formatting import (  # noqa: E402
+    QueryResult,
+    coerce_chart_dataframe,
+)
 
 
 def clean_sql(sql: str) -> str:
@@ -152,9 +156,8 @@ class EnhancedAIVanna(AIVanna):
         allow_llm_to_see_data: bool = True,
         **kwargs,
     ):
-        prior = getattr(self, "_last_question", None)
+        _, prior = get_chart_query_context()
         effective = self.resolve_question_with_context(question, prior)
-        self._last_question = effective
         set_chart_query_context(question=effective)
         return super().generate_sql(
             question=effective,
@@ -162,25 +165,23 @@ class EnhancedAIVanna(AIVanna):
             **kwargs,
         )
 
-    def run_sql(self, sql: str, **kwargs):
+    def run_sql_result(self, sql: str, **kwargs) -> QueryResult:
+        """Execute SQL and return raw numeric and formatted display frames."""
         self._ensure_project_run_sql()
         df = super().run_sql(sql, **kwargs)
-        if df is not None and not df.empty:
-            normalized_df = _normalize_chart_dtypes(df.copy())
-            self._last_result_df = normalized_df
-            set_chart_query_context(
-                raw_df=normalized_df,
-                question=getattr(self, "_last_question", None),
-            )
-            return format_dataframe(df)
-        self._last_result_df = None
-        set_chart_query_context(raw_df=None)
-        return df
+        if df is None:
+            return QueryResult(raw=None, display=None)
+        if df.empty:
+            return QueryResult(raw=None, display=df)
+        return QueryResult(
+            raw=_normalize_chart_dtypes(df.copy()),
+            display=format_dataframe(df),
+        )
+
+    def run_sql(self, sql: str, **kwargs):
+        return self.run_sql_result(sql, **kwargs).display
 
     def should_generate_chart(self, df: pd.DataFrame) -> bool:
-        raw = getattr(self, "_last_result_df", None)
-        if raw is not None and not raw.empty:
-            return super().should_generate_chart(raw)
         return super().should_generate_chart(df)
 
     def generate_plotly_code(
@@ -191,14 +192,9 @@ class EnhancedAIVanna(AIVanna):
         **kwargs,
     ) -> str:
         tls_df, tls_question = get_chart_query_context()
-        df = tls_df
-        if df is None or df.empty:
-            df = getattr(self, "_last_result_df", None)
-        chart_question = (
-            question or tls_question or getattr(self, "_last_question", None)
-        )
-        if df is not None and not df.empty:
-            code = build_plotly_code(df, question=chart_question)
+        chart_question = question or tls_question
+        if tls_df is not None and not tls_df.empty:
+            code = build_plotly_code(tls_df, question=chart_question)
             if code:
                 return code
         if not getattr(self, "provider", None):
@@ -213,14 +209,8 @@ class EnhancedAIVanna(AIVanna):
         tls_df, tls_question = get_chart_query_context()
         chart_df = tls_df
         if chart_df is None or chart_df.empty:
-            chart_df = getattr(self, "_last_result_df", None)
-        if chart_df is None or chart_df.empty:
             chart_df = coerce_chart_dataframe(df)
-        question = (
-            kwargs.get("question")
-            or tls_question
-            or getattr(self, "_last_question", None)
-        )
+        question = kwargs.get("question") or tls_question
         fig = build_smart_figure(
             chart_df,
             question=question,
@@ -245,6 +235,7 @@ class EnhancedAIVanna(AIVanna):
         - Spanish-optimized output
         """
         try:
+            clear_chart_query_context()
             # Generate SQL (or route to monthly manager report)
             sql = self.generate_sql(question=question, allow_llm_to_see_data=True)
             report_result = self.pop_manager_report_result()
@@ -265,9 +256,9 @@ class EnhancedAIVanna(AIVanna):
             # Clean LLM artifacts from SQL (intermediate_sql prefix bug - GitHub #588)
             sql = clean_sql(sql)
 
-            # Execute query (run_sql returns formatted display; raw kept in _last_result_df)
-            df_display = self.run_sql(sql)
-            raw_df = getattr(self, "_last_result_df", df_display)
+            result = self.run_sql_result(sql)
+            df_display = result.display
+            raw_df = result.raw if result.raw is not None else df_display
 
             if df_display is None or df_display.empty:
                 print("\n⚠️ La consulta no devolvió resultados.\n")
@@ -315,6 +306,11 @@ class EnhancedAIVanna(AIVanna):
             return sql, raw_df, insights
 
         except Exception as e:
+            from business_analyzer.ai.deterministic_sql import DeterministicRefusal
+
+            if isinstance(e, DeterministicRefusal):
+                print(f"\n⚠️ {e.message}\n")
+                return None, pd.DataFrame(), e.message
             print(f"\n❌ Error ejecutando consulta: {e}\n")
             return None, None, None
 

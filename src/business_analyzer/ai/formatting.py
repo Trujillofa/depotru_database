@@ -6,9 +6,35 @@ Contains number formatting utilities for Colombian pesos, percentages, and thous
 
 import locale
 import re
-from typing import Any
+from typing import Any, NamedTuple, Optional
 
 import pandas as pd
+
+
+class QueryResult(NamedTuple):
+    """Raw numeric and human-formatted frames from one SQL execution."""
+
+    raw: Optional[pd.DataFrame]
+    display: Optional[pd.DataFrame]
+
+
+def is_identifier_column(column_name: Any) -> bool:
+    """True for code/rank labels whose leading zeros and text must stay intact."""
+    compact = re.sub(r"[^a-z0-9]", "", str(column_name).lower())
+    return (
+        compact == "clave"
+        or compact.endswith("codigo")
+        or compact.endswith("id")
+        or compact
+        in {
+            "documento",
+            "numerodocumento",
+            "numerofactura",
+            "factura",
+            "referencia",
+        }
+    )
+
 
 # English-to-Spanish weekday translations for SQL DATENAME output
 WEEKDAY_TRANSLATIONS = {
@@ -127,6 +153,8 @@ def format_number(value: Any, column_name: str = "") -> str:
     # Handle nulls first
     if pd.isna(value) or value is None:
         return "-"
+    if is_identifier_column(column_name) and isinstance(value, str):
+        return value.strip()
 
     # Try to convert to number
     try:
@@ -238,7 +266,7 @@ def coerce_chart_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     out = df.copy()
     for col in out.columns:
-        if pd.api.types.is_numeric_dtype(out[col]):
+        if is_identifier_column(col) or pd.api.types.is_numeric_dtype(out[col]):
             continue
         parsed = out[col].map(lambda v: _parse_colombian_display_number(v, col))
         if parsed.map(lambda v: isinstance(v, (int, float)) and not pd.isna(v)).any():

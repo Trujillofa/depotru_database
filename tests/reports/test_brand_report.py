@@ -29,7 +29,6 @@ from business_analyzer.reports.brand_report import (
 class _StubVanna:
     run_sql_is_set = True
     provider = "grok"
-    _last_result_df = None
 
     def generate_sql(self, *args, **kwargs):
         return None

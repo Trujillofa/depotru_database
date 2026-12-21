@@ -508,12 +508,12 @@ class ReportAIInsights:
                 return text
             except Exception as exc:  # noqa: BLE001 - try the next backend
                 logging.getLogger(__name__).warning(
-                    "Narrative backend %s failed: %s", provider, exc
+                    "Narrative backend %s failed type=%s",
+                    provider,
+                    type(exc).__name__,
                 )
-                errors.append(f"{provider}: {exc}")
-        raise RuntimeError(
-            "Ningún proveedor de narrativa respondió: " + "; ".join(errors)
-        )
+                errors.append(provider)
+        raise RuntimeError(f"Ningún proveedor de narrativa respondió ({len(errors)})")
 
     @staticmethod
     def _resolve_backends(primary: str) -> List[str]:
@@ -538,6 +538,8 @@ class ReportAIInsights:
 
             client = Anthropic(api_key=AIConfig.ANTHROPIC_API_KEY)
             return self._call_anthropic(prompt, client=client)
+        if provider == "groq" and os.getenv("BI_GROQ_FAILOVER") == "1":
+            return self._call_groq_failover(prompt)
         if provider in ("grok", "openai", "deepseek", "openrouter", "groq"):
             if self.provider == provider and self.ai_client is not None:
                 return self._call_openai(prompt)
@@ -714,6 +716,11 @@ no inventes hallazgos, problemas de calidad ni cifras que no aparezcan arriba.
     ) -> str:
         """Call OpenAI-compatible API (Grok, OpenAI, DeepSeek, OpenRouter)."""
         client = client or self.ai_client
+        if client is not None and hasattr(client, "with_options"):
+            try:
+                client = client.with_options(max_retries=0)
+            except Exception:
+                logging.getLogger(__name__).warning("AI client retries left unchanged")
         config = config or self.ai_config
         model = (config or {}).get("model")
         if not model:
@@ -734,8 +741,36 @@ no inventes hallazgos, problemas de calidad ni cifras que no aparezcan arriba.
             ],
             temperature=0.7,
             max_tokens=2500,
+            timeout=30,
         )
         return response.choices[0].message.content.strip()
+
+    def _call_groq_failover(self, prompt: str) -> str:
+        """Use the bounded Groq chain. Does not execute SQL."""
+        from business_analyzer.ai.bi_failover import GroqFailover
+
+        if self.provider == "groq" and self.ai_client is not None:
+            client = self.ai_client
+            model = (self.ai_config or {}).get("model")
+        else:
+            client, config, _ = create_ai_client("groq")
+            model = (config or {}).get("model")
+        router = GroqFailover(
+            client,
+            model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            os.getenv("BI_GROQ_ALTERNATE", "openai/gpt-oss-120b"),
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Eres un director de análisis de negocios. "
+                    "No inventes cifras fuera del informe."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+        return router.generate(messages, 0.7, max_tokens=2500, deadline_s=25)
 
     @staticmethod
     def _strip_cli_trailing_offer(text: str) -> str:

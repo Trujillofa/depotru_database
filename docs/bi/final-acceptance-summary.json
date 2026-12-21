@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-16",
+  "merged": false,
+  "deployed": false,
+  "offline_complete": true,
+  "live_failover_match": false,
+  "live_failover_note": "One GroqFailover.generate call on 2026-12-16. Primary forced down. Local SQL rejected as unsafe. sql_executed=false. The earlier multi-model loop is not evidence.",
+  "live_acceptance_100": false,
+  "authenticated_inbox_e2e": false,
+  "authenticated_inbox_e2e_note": "Missing credentials now raise ACCEPTANCE_INCOMPLETE. Offline Playwright covers the assertion failure path.",
+  "manager_data_ms": 79478,
+  "manager_ytd_sql_ms": 35998,
+  "tests": {
+    "database_ci_safe_pytest_passed": 2077,
+    "database_ci_safe_pytest_skipped": 4,
+    "database_ci_safe_pytest_deselected": 36,
+    "inbox_vitest_passed": 26,
+    "playwright_offline_passed": 2,
+    "playwright_live": "not_run"
+  },
+  "report": "docs/bi/final-acceptance-report.md",
+  "status": "docs/bi/production-hardening-status.json",
+  "pull_requests": {
+    "database": "https://github.com/Trujillofa/depotru_database/pull/157",
+    "inbox": "https://github.com/Trujillofa/depotru-inbox/pull/146"
+  },
+  "commits": {
+    "database_reviewed": "4136782f64ccd2a248f9dbd3ad76e74850647590",
+    "inbox_reviewed": "fcc5beceb9f475fa0afeafb3f4c006fd27b6625d",
+    "database_review_fix": "a4dec7fe21173ef33205e15133e7d7b6c4764ca0",
+    "inbox_review_fix": "b89f597f57f31d6dd7a8a8db080f67dda0dfa292"
+  }
+}

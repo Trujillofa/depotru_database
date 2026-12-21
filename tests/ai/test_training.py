@@ -216,8 +216,13 @@ class TestTrainingExamples:
         assert "Use DocumentosCodigo = 'FEF'" in docs
         assert "never TercerosNombres" in docs
 
-    def test_sika_center_runtime_template_uses_branch_document_code(self):
-        """Runtime SQL repair template protects SIKA CENTER branch prompts."""
+    def test_sika_center_runtime_uses_branch_code_and_no_legacy_templates(self):
+        """SIKA CENTER resolves to FEF; loose model-SQL template dispatch is gone."""
+        from business_analyzer.ai.base import AIVanna
+
+        assert AIVanna._branch_document_code("Ventas del Sika Center este año") == "FEF"
+        assert AIVanna._branch_document_code("Ventas de Calle 5") == "FET"
+        assert AIVanna._branch_document_code("Ventas del almacén principal") == "FED"
         source = (
             Path(__file__).parents[2]
             / "src"
@@ -226,43 +231,10 @@ class TestTrainingExamples:
             / "sql_routing.py"
         )
         base_code = source.read_text(encoding="utf-8")
-
-        assert "def _is_sika_center_branch_question" in base_code
-        assert "def _branch_document_code" in base_code
-        assert '"sika center" in lower' in base_code
-        assert "def _branch_store_sql_template" in base_code
-        assert "def _sika_center_branch_sql_template" in base_code
-        assert "def _repair_sika_center_customer_sql" in base_code
         assert "def _prepare_sql_for_execution" in base_code
-        prepare_code = base_code.split("def _prepare_sql_for_execution", 1)[1]
-        prepare_code = prepare_code.split("def _multi_vendor_sales_sql_template", 1)[0]
-        assert "AIVanna._repair_sika_center_customer_sql(sql)" in prepare_code
-        template_code = base_code.split("def _branch_store_sql_template", 1)[1]
-        template_code = template_code.split("def _sika_center_branch_sql_template", 1)[
-            0
-        ]
-
-        assert "DocumentosCodigo = '{doc_code}'" in template_code
-        assert "YEAR(Fecha) = YEAR(GETDATE())" in template_code
-        assert "MONTH(Fecha) = {month_number}" in template_code
-        assert "TercerosNombres" not in template_code
-
-    def test_sika_center_bad_customer_sql_repair_is_wired_before_execution(self):
-        """Stale UI SQL with SIKA as customer must be repaired before run_sql executes."""
-        source = (
-            Path(__file__).parents[2]
-            / "src"
-            / "business_analyzer"
-            / "ai"
-            / "sql_routing.py"
-        )
-        base_code = source.read_text(encoding="utf-8")
-        repair_code = base_code.split("def _repair_sika_center_customer_sql", 1)[1]
-        repair_code = repair_code.split("def _weekday_sales_sql_template", 1)[0]
-
-        assert '"tercerosnombres" in lower' in repair_code
-        assert '"sika" in lower' in repair_code
-        assert "return AIVanna._branch_store_sql_template(sql)" in repair_code
+        assert "_repair_sika_center_customer_sql" not in base_code
+        assert "_is_sika_center_branch_question" not in base_code
+        assert "_weekday_sales_sql_template" not in base_code
 
 
 class TestJ3SystemTraining:

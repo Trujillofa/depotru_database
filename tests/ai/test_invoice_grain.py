@@ -1,28 +1,34 @@
-"""Exercise invoice results with multiple lines and overlapping numbering."""
+"""Invoice totals use document type + number, not line averages."""
 
-import sqlite3
+from datetime import date
 from unittest.mock import MagicMock
 
 import pytest
 
 from business_analyzer.ai.base import AIVanna
 from business_analyzer.ai.bi_api import prepare_ask_sql
-from business_analyzer.ai.training import get_phase1_training_examples
+
+
+def _bare_vanna() -> AIVanna:
+    vn = object.__new__(AIVanna)
+    vn._init_manager_report_context()
+    return vn
 
 
 @pytest.mark.parametrize("prepared", [False, True])
 def test_invoice_count_and_ticket_are_per_type_and_number(prepared):
-    vn = object.__new__(AIVanna)
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
-    vn._query_cache.get.return_value = (
-        "SELECT COUNT(*) AS Numero_Documentos, AVG(TotalMasIva) FROM banco_datos "
-        "WHERE DocumentosCodigo IN ('FED', 'FEF', 'FET')"
-    )
+    vn._query_cache.get.return_value = None
     question = "Ventas por tipo de documento en noviembre de 2025"
     sql = vn.generate_sql(question)
-    vn._query_cache.set.assert_called_with(question, sql)
+    assert sql
+    vn._query_cache.get.assert_not_called()
+    vn._query_cache.set.assert_not_called()
     if prepared:
         sql = prepare_ask_sql(sql)
+    import sqlite3
+
     conn = sqlite3.connect(":memory:")
     try:
         conn.create_function("YEAR", 1, lambda d: int(d[:4]))
@@ -52,13 +58,6 @@ def test_invoice_count_and_ticket_are_per_type_and_number(prepared):
         conn.close()
 
 
-def test_document_training_uses_the_live_template():
-    examples = dict(get_phase1_training_examples())
-    assert examples["Comparación de ventas por tipo de documento"] == (
-        AIVanna._document_type_sales_sql_template()
-    )
-
-
 def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
     from business_analyzer.core import database
 
@@ -81,14 +80,19 @@ def test_readonly_unnamed_aggregate_keeps_all_columns(monkeypatch):
 @pytest.mark.parametrize(
     "branch", ["Almacén principal", "Almacen principal", "sede Almacén"]
 )
-def test_named_store_routes_to_fed_unless_j3_explicit(branch):
+def test_named_store_routes_to_fed_unless_j3_explicit(monkeypatch, branch):
+    monkeypatch.setattr(
+        "business_analyzer.ai.deterministic_sql._business_today",
+        lambda: date(2026, 12, 19),
+    )
     question = f"Ventas por mes de {branch} en 2026"
-    vn = object.__new__(AIVanna)
+    vn = _bare_vanna()
     vn._query_cache = MagicMock()
     vn._query_cache.get.return_value = "SELECT VentaID FROM InvVentas"
+    vn.provider = "groq"
     sql = vn.generate_sql(question)
     assert "DocumentosCodigo = 'FED'" in sql
-    assert "COUNT(DISTINCT NumeroDocumento)" in sql
-    assert "YEAR(Fecha) = 2026" in sql
+    assert "Fecha >= '2026-01-01'" in sql
+    assert "Fecha < '2026-12-20'" in sql
     assert vn._is_j3system_warehouse_question("J3System " + question)
     assert vn._is_j3system_warehouse_question("Ventas por bodega")
