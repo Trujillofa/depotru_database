@@ -91,14 +91,21 @@ def last_log_entry() -> dict | None:
         return None
     last: dict | None = None
     with STOCK_LOG.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, start=1):
             if not line.strip():
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                last = {"_malformed_line": line_no, "_malformed_error": exc.msg}
                 continue
-            if isinstance(entry, dict) and entry.get("mode") != "dry-run":
+            if not isinstance(entry, dict):
+                last = {
+                    "_malformed_line": line_no,
+                    "_malformed_error": f"expected JSON object, got {type(entry).__name__}",
+                }
+                continue
+            if entry.get("mode") != "dry-run":
                 last = entry
     return last
 
@@ -125,6 +132,11 @@ def check() -> list[str]:
     entry = last_log_entry()
     if not entry:
         return ["STOCK SYNC: no readable real stock sync log entry on archlinux2"]
+    if "_malformed_line" in entry:
+        return [
+            f"STOCK SYNC FAILED: malformed log entry at line {entry['_malformed_line']}: "
+            f"{entry['_malformed_error']}"
+        ]
     ts_raw = str(entry.get("ts") or "")
     last_ts: datetime | None
     try:

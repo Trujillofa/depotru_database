@@ -113,6 +113,34 @@ def test_incomplete_log_entry_is_not_healthy(internal_watch, tmp_path):
 
 
 @pytest.mark.unit
+def test_truncated_or_non_object_log_entry_is_not_healthy(internal_watch, tmp_path):
+    mod = internal_watch
+    valid = json.dumps(_entry(mode="apply", ts=datetime.now(timezone.utc).isoformat()))
+    dry_run = json.dumps(
+        _entry(mode="dry-run", ts=datetime.now(timezone.utc).isoformat())
+    )
+    log_path = tmp_path / "sync.log"
+
+    log_path.write_text(valid + '\n{"mode":\n', encoding="utf-8")
+    findings = mod.check()
+    assert any("malformed log entry at line 2" in f for f in findings)
+
+    # A subsequent dry-run must not mask the corrupted entry.
+    log_path.write_text(valid + '\n{"mode":\n' + dry_run + "\n", encoding="utf-8")
+    findings = mod.check()
+    assert any("malformed log entry at line 2" in f for f in findings)
+
+    # Non-dict JSON is also rejected rather than falling back to an earlier entry.
+    log_path.write_text(valid + "\n[1, 2]\n", encoding="utf-8")
+    findings = mod.check()
+    assert any("malformed log entry at line 2" in f for f in findings)
+
+    # A later valid apply entry restores healthy status.
+    log_path.write_text(valid + '\n{"mode":\n' + valid + "\n", encoding="utf-8")
+    assert mod.check() == []
+
+
+@pytest.mark.unit
 def test_failed_alert_is_retried_and_only_success_rate_limits(internal_watch, tmp_path):
     mod = internal_watch
     _write_log(tmp_path / "sync.log", _entry(mode="dry-run"))
