@@ -49,6 +49,32 @@ ORDER BY v.FechaVence, v.Fecha, v.NumeroDocto
 """.strip()
 
 
+def build_cartera_credit_sales_sql() -> str:
+    """Credit sales over the trailing 365 days for one tercero.
+
+    ``v_banco_facturas`` carries invoice-level ``DiasCredito``. Only
+    commercial invoice series are included; ``DiasCredito > 0`` identifies
+    credit sales. The reference date is bound, never interpolated.
+    """
+    from business_analyzer.core.database import qualified_sb_table
+    from depotru_kernel.documents import commercial_invoice_sql_in_list
+
+    sales = qualified_sb_table("v_banco_facturas")
+    codes = commercial_invoice_sql_in_list()
+    return f"""
+SELECT
+    SUM(CASE WHEN f.DiasCredito > 0 THEN f.TotalSinIva ELSE 0 END) AS credit_sales_365,
+    SUM(f.TotalSinIva) AS total_sales_365,
+    COUNT(CASE WHEN f.DiasCredito > 0 THEN 1 END) AS credit_invoice_count_365,
+    COUNT(*) AS invoice_count_365
+FROM {sales} f
+WHERE f.TercerosID = %s
+  AND f.Fecha >= DATEADD(DAY, -364, CAST(%s AS DATE))
+  AND f.Fecha <= CAST(%s AS DATE)
+  AND f.DocumentosCodigo IN ({codes})
+""".strip()
+
+
 def build_cartera_summary_sql(max_rows: int) -> str:
     """Client-grain open-AR summary across ALL tercero, biggest debt first.
 

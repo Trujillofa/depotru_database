@@ -1360,8 +1360,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             name="bi.customer_ar_summary",
             description=(
                 "Open accounts-receivable summary for a TercerosID or customer "
-                "identification/NIT (J3 AdmTerceros + VCarCarteraCliente). "
-                "Read-only; amounts as fixed-point strings."
+                "identification/NIT (J3 AdmTerceros + VCarCarteraCliente): "
+                "every open invoice, current balance, credit days, overdue "
+                "metrics, credit rotation and summary. Read-only; fixed-point strings."
             ),
             scope=ToolScope.BI_INTERNAL,
             handler=customer_ar_summary,
