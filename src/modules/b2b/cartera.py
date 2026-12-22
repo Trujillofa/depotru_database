@@ -605,6 +605,10 @@ def cartera_summary_response(
         buckets = _empty_buckets()
         for key in BUCKET_KEYS:
             buckets[key] = _money(row.get(key))
+        unknown_due_total = row.get(UNKNOWN_DUE_BUCKET)
+        buckets[UNKNOWN_DUE_BUCKET] = _money(
+            unknown_due_total if unknown_due_total is not None else Decimal("0.00")
+        )
         clients.append(
             {
                 "terceros_id": _text(row.get("terceros_id")),
@@ -615,6 +619,8 @@ def cartera_summary_response(
                 "open_total": _money(row.get("open_total")),
                 "buckets": buckets,
                 "documents": int(row.get("documents") or 0),
+                "sin_vencimiento_count": int(row.get("sin_vencimiento_count") or 0),
+                "sin_vencimiento_total": buckets[UNKNOWN_DUE_BUCKET],
             }
         )
     return {
