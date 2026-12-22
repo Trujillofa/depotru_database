@@ -111,6 +111,7 @@ def test_groq_retrieval_budget_is_provider_specific():
             assert isinstance(
                 config["embedding_function"], llm.HashingEmbeddingFunction
             )
+            assert config["collection_metadata"] == llm.collection_metadata(384)
             if "n_results_sql" in expected:
                 assert config["n_results_sql"] == expected["n_results_sql"]
             else:
