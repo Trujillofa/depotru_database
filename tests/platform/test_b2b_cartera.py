@@ -234,6 +234,30 @@ def test_storefront_detail_keeps_original_shape_without_credit_queries(monkeypat
     assert "summary" not in resp
     assert "credit_notes" not in resp
     assert "saldo_neto" not in resp
+    assert set(resp) == {
+        "status",
+        "reason",
+        "currency",
+        "as_of",
+        "terceros_id",
+        "company_name",
+        "identificacion",
+        "ciudad",
+        "cupo_total",
+        "open_total",
+        "buckets",
+        "document_count",
+        "documents",
+    }
+    assert set(resp["buckets"]) == {
+        "corriente",
+        "vencido_30",
+        "vencido_60",
+        "vencido_90",
+        "vencido_120",
+        "vencido_360",
+        "vencido_superior",
+    }
     assert set(resp["documents"][0]) == {
         "documentos_codigo",
         "numero_factura",
@@ -244,6 +268,26 @@ def test_storefront_detail_keeps_original_shape_without_credit_queries(monkeypat
     }
     assert len(db.calls) == 2
     assert all("v_banco_facturas" not in call for call in db.calls)
+
+
+@pytest.mark.unit
+def test_storefront_detail_keeps_missing_due_date_in_current_bucket(monkeypatch):
+    doc = doc_row(Decimal("100000.00"))
+    doc["fecha_vence"] = None
+    client, _db = ok_client(monkeypatch, [[HEADER], [doc]])
+    resp = cartera_detail_response("11460", client, now=NOW)
+
+    assert "summary" not in resp
+    assert "sin_vencimiento" not in resp["buckets"]
+    assert resp["buckets"]["corriente"] == "100000.00"
+    assert set(resp["documents"][0]) == {
+        "documentos_codigo",
+        "numero_factura",
+        "fecha",
+        "fecha_vence",
+        "valor",
+        "saldo",
+    }
 
 
 @pytest.mark.unit
