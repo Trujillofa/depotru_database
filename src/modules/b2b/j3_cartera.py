@@ -108,7 +108,9 @@ def build_cartera_summary_sql(max_rows: int) -> str:
     ``max_rows`` must already be a validated positive int (TOP literal,
     never a bound string). Buckets mirror ``banco_cartera``: corriente
     (not yet due), then 30/60/90/120/360 and >360 days overdue, computed
-    against GETDATE() so the summary is live (no SB snapshot lag).
+    against GETDATE() so the summary is live (no SB snapshot lag). Documents
+    without a due date go to ``sin_vencimiento`` instead of disappearing
+    from the bucket totals.
     """
     view = _view()
     top = int(max_rows)
@@ -120,7 +122,8 @@ SELECT TOP {top}
     MAX(v.TercerosCupoCredito) AS cupo,
     COUNT(*) AS documents,
     SUM(CAST(v.SaldoCartera AS DECIMAL(18, 2))) AS open_total,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) <= 0
+    SUM(CASE WHEN v.FechaVence IS NOT NULL
+                  AND DATEDIFF(DAY, v.FechaVence, GETDATE()) <= 0
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS corriente,
     SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 1 AND 30
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_30,
@@ -133,7 +136,10 @@ SELECT TOP {top}
     SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 121 AND 360
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_360,
     SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) > 360
-             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_superior
+             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_superior,
+    SUM(CASE WHEN v.FechaVence IS NULL
+             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS sin_vencimiento,
+    COUNT(CASE WHEN v.FechaVence IS NULL THEN 1 END) AS sin_vencimiento_count
 FROM {view} v
 WHERE v.SaldoCartera > 0
 GROUP BY v.TercerosID, v.TercerosIdentificacion

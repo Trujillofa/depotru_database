@@ -585,6 +585,8 @@ def summary_row(**over):
         "vencido_120": Decimal("0.00"),
         "vencido_360": Decimal("0.00"),
         "vencido_superior": Decimal("0.00"),
+        "sin_vencimiento": Decimal("0.00"),
+        "sin_vencimiento_count": 0,
     }
     row.update(over)
     return row
@@ -605,6 +607,34 @@ def test_summary_ok_whitelisted_shapes(monkeypatch):
     assert resp["clients"][0]["buckets"]["vencido_30"] == "250000.00"
     safe = round_tripped(resp)
     assert_decimal_safe(safe)
+
+
+@pytest.mark.unit
+def test_summary_unknown_due_bucket_is_accounted(monkeypatch):
+    row = summary_row(
+        open_total=Decimal("450000.00"),
+        sin_vencimiento=Decimal("100000.00"),
+        sin_vencimiento_count=1,
+    )
+    client, _db = ok_client(monkeypatch, [[row]])
+    resp = cartera_summary_response(None, client)
+    account = resp["clients"][0]
+    assert account["buckets"]["sin_vencimiento"] == "100000.00"
+    assert account["sin_vencimiento_count"] == 1
+    assert account["sin_vencimiento_total"] == "100000.00"
+    assert sum(Decimal(v) for v in account["buckets"].values()) == Decimal(
+        account["open_total"]
+    )
+
+
+@pytest.mark.unit
+def test_summary_sql_separates_missing_due_dates():
+    from modules.b2b.j3_cartera import build_cartera_summary_sql
+
+    sql = " ".join(build_cartera_summary_sql(200).split())
+    assert "v.FechaVence IS NULL" in sql
+    assert "AS sin_vencimiento," in sql
+    assert "AS sin_vencimiento_count" in sql
 
 
 @pytest.mark.unit
