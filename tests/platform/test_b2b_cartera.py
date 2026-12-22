@@ -265,6 +265,47 @@ def test_detail_enriched_sales_failure_keeps_invoices_and_logs(monkeypatch, capl
 
 
 @pytest.mark.unit
+def test_detail_credit_notes_failure_hides_net_metrics_and_logs(monkeypatch, caplog):
+    header = dict(HEADER, cupo=Decimal("800.00"))
+    docs = [doc_row(Decimal("1000.00"))]
+    sales = [
+        {
+            "credit_sales_365": Decimal("2000.00"),
+            "total_sales_365": Decimal("3000.00"),
+            "credit_invoice_count_365": 4,
+            "invoice_count_365": 6,
+        }
+    ]
+    client, _db = ok_client(
+        monkeypatch,
+        [[header], docs, sales, RuntimeError("credit notes query failed")],
+    )
+    with caplog.at_level("WARNING", logger="modules.b2b.cartera"):
+        resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    assert resp["status"] == "ok"
+    assert resp["document_count"] == 1
+    assert resp["documents"][0]["saldo"] == "1000.00"
+    assert resp["open_total"] == "1000.00"
+    assert resp["credit_notes"] == []
+    assert resp["notas_credito_estado"] == "no_disponible"
+    assert resp["saldo_neto"] is None
+    summary = resp["summary"]
+    assert summary["notas_credito_estado"] == "no_disponible"
+    assert summary["notas_credito_count"] is None
+    assert summary["notas_credito_total"] is None
+    assert summary["saldo_neto"] is None
+    assert summary["cupo_estado"] == "no_disponible"
+    assert summary["cupo_disponible"] is None
+    assert summary["exceso_cupo"] is None
+    assert summary["utilizacion_cupo_pct"] is None
+    assert summary["rotacion_credito"] is None
+    assert summary["dias_rotacion_credito"] is None
+    assert summary["ventas_credito_365"] == "2000.00"
+    assert "credit-balance query failed" in caplog.text
+
+
+@pytest.mark.unit
 def test_detail_enriched_aux_queries_use_short_readonly_timeout(monkeypatch):
     class TimedDb:
         def __init__(self):
@@ -352,6 +393,29 @@ def test_detail_credit_notes_net_against_open_balance_and_cupo(monkeypatch):
     assert summary["rotacion_credito"] is None
     assert resp["credit_notes"][0]["documentos_codigo"] == "DVE"
     assert resp["credit_notes"][0]["saldo"] == "-6176972.00"
+
+
+@pytest.mark.unit
+def test_detail_missing_due_date_uses_unknown_aging(monkeypatch):
+    doc = doc_row(Decimal("100000.00"))
+    doc["fecha_vence"] = None
+    client, _db = ok_client(monkeypatch, [[HEADER], [doc]])
+    resp = cartera_detail_response("11460", client, now=NOW, include_summary=True)
+
+    document = resp["documents"][0]
+    summary = resp["summary"]
+    assert document["fecha_vence"] == ""
+    assert document["dias_vencido"] is None
+    assert document["estado"] == "sin_vencimiento"
+    assert document["bucket"] == "sin_vencimiento"
+    assert resp["buckets"]["sin_vencimiento"] == "100000.00"
+    assert summary["overdue_document_count"] == 0
+    assert summary["current_document_count"] == 0
+    assert summary["sin_vencimiento_count"] == 1
+    assert summary["sin_vencimiento_total"] == "100000.00"
+    assert summary["overdue_total"] == "0"
+    assert summary["current_total"] == "0"
+    assert summary["open_total"] == "100000.00"
 
 
 @pytest.mark.unit
