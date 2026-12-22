@@ -76,6 +76,7 @@ BUCKET_KEYS: tuple[str, ...] = (
     "vencido_360",
     "vencido_superior",
 )
+UNKNOWN_DUE_BUCKET = "sin_vencimiento"
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +130,7 @@ class J3CarteraClient:
         )
         credit_sales: dict = {}
         credit_notes: list = []
+        credit_notes_available = True
         if include_summary:
             reference = (as_of or _business_today()).isoformat()
             params = (parsed, reference, reference)
@@ -155,6 +157,12 @@ class J3CarteraClient:
                 )
                 if isinstance(note_rows, list):
                     credit_notes = [dict(r) for r in note_rows if isinstance(r, dict)]
+                else:
+                    logger.warning(
+                        "J3 cartera credit-balance query returned unexpected result for terceros_id=%s",
+                        parsed,
+                    )
+                    credit_notes_available = False
             except Exception as exc:  # noqa: BLE001 — never hide AR invoices
                 logger.warning(
                     "J3 cartera credit-balance query failed for terceros_id=%s: %s",
@@ -162,11 +170,13 @@ class J3CarteraClient:
                     exc,
                 )
                 credit_notes = []
+                credit_notes_available = False
         return {
             "header": dict(header_rows[0]),
             "documents": docs,
             "credit_sales": credit_sales,
             "credit_notes": credit_notes,
+            "credit_notes_available": credit_notes_available,
         }
 
     def _summary(self, db: Any, max_rows: int) -> list:
@@ -237,13 +247,13 @@ def _text(value: Any) -> str:
     return " ".join(str(value or "").split()) if value is not None else ""
 
 
-def _bucket_days(due: Any, as_of: date) -> Optional[str]:
-    """Which aging bucket a document's due date lands in (None = current)."""
+def _bucket_days(due: Any, as_of: date) -> str:
+    """Which aging bucket a document's due date lands in."""
     due_date = due if isinstance(due, date) and not isinstance(due, datetime) else None
     if isinstance(due, datetime):
         due_date = due.date()
     if due_date is None:
-        return None
+        return UNKNOWN_DUE_BUCKET
     days = (as_of - due_date).days
     if days <= 0:
         return "corriente"
@@ -358,6 +368,7 @@ def cartera_detail_response(
     header = dict(raw.get("header") or {})
     doc_rows = list(raw.get("documents") or [])
     buckets = _empty_buckets()
+    buckets[UNKNOWN_DUE_BUCKET] = "0.00"
     open_total = Decimal("0")
     total_facturado = Decimal("0")
     total_abonos = Decimal("0")
@@ -370,6 +381,8 @@ def cartera_detail_response(
     weighted_overdue_days = Decimal("0")
     weighted_overdue_base = Decimal("0")
     max_overdue_days = 0
+    unknown_due_count = 0
+    unknown_due_total = Decimal("0")
     documents = []
     for row in doc_rows:
         saldo = _as_decimal(row.get("saldo"))
@@ -377,8 +390,9 @@ def cartera_detail_response(
             continue
         open_total += saldo
         bucket = _bucket_days(row.get("fecha_vence"), as_of)
-        if bucket is None:
-            bucket = "corriente"
+        if bucket == UNKNOWN_DUE_BUCKET:
+            unknown_due_count += 1
+            unknown_due_total += saldo
         bucket_base = _as_decimal(buckets[bucket]) or Decimal("0")
         buckets[bucket] = format_amount(bucket_base + saldo)
         document: dict[str, Any] = {
@@ -400,15 +414,16 @@ def cartera_detail_response(
             fecha = _as_date(row.get("fecha"))
             vence = _as_date(row.get("fecha_vence"))
             term_days = (vence - fecha).days if fecha and vence else None
-            overdue_days = max((as_of - vence).days, 0) if vence else 0
+            is_unknown_due = bucket == UNKNOWN_DUE_BUCKET
+            overdue_days = max((as_of - vence).days, 0) if vence else None
             is_overdue = vence is not None and as_of > vence
             if is_overdue:
                 overdue_count += 1
                 overdue_total += saldo
-                weighted_overdue_days += Decimal(overdue_days) * saldo
+                weighted_overdue_days += Decimal(overdue_days or 0) * saldo
                 weighted_overdue_base += saldo
-                max_overdue_days = max(max_overdue_days, overdue_days)
-            else:
+                max_overdue_days = max(max_overdue_days, overdue_days or 0)
+            elif not is_unknown_due:
                 current_count += 1
                 current_total += saldo
             if term_days is not None:
@@ -418,7 +433,11 @@ def cartera_detail_response(
                 {
                     "dias_credito": term_days,
                     "dias_vencido": overdue_days,
-                    "estado": "vencida" if is_overdue else "corriente",
+                    "estado": (
+                        "vencida"
+                        if is_overdue
+                        else ("sin_vencimiento" if is_unknown_due else "corriente")
+                    ),
                     "bucket": bucket,
                 }
             )
@@ -443,26 +462,30 @@ def cartera_detail_response(
     if not include_summary:
         return result
 
+    credit_notes_available = raw.get("credit_notes_available", True) is not False
     credit_notes = []
     credit_notes_total = Decimal("0")
-    for row in raw.get("credit_notes") or []:
-        if not isinstance(row, dict):
-            continue
-        saldo = _as_decimal(row.get("saldo"))
-        if saldo is None or saldo >= 0:
-            continue
-        credit_notes_total += saldo
-        credit_notes.append(
-            {
-                "documentos_codigo": _text(row.get("documentos_codigo")),
-                "numero_factura": _text(row.get("numero_factura")),
-                "fecha": _iso_date(row.get("fecha")),
-                "fecha_vence": _iso_date(row.get("fecha_vence")),
-                "valor": _money(row.get("valor")),
-                "saldo": _money(row.get("saldo")),
-            }
-        )
-    net_total = open_total + credit_notes_total
+    if credit_notes_available:
+        for row in raw.get("credit_notes") or []:
+            if not isinstance(row, dict):
+                continue
+            saldo = _as_decimal(row.get("saldo"))
+            if saldo is None or saldo >= 0:
+                continue
+            credit_notes_total += saldo
+            credit_notes.append(
+                {
+                    "documentos_codigo": _text(row.get("documentos_codigo")),
+                    "numero_factura": _text(row.get("numero_factura")),
+                    "fecha": _iso_date(row.get("fecha")),
+                    "fecha_vence": _iso_date(row.get("fecha_vence")),
+                    "valor": _money(row.get("valor")),
+                    "saldo": _money(row.get("saldo")),
+                }
+            )
+    net_total: Optional[Decimal] = (
+        open_total + credit_notes_total if credit_notes_available else None
+    )
 
     cupo_dec = _as_decimal(header.get("cupo")) or Decimal("0")
     cupo_disponible: Optional[str] = None
@@ -470,10 +493,13 @@ def cartera_detail_response(
     exceso_cupo: Optional[str] = None
     utilizacion_cupo: Optional[str] = None
     if cupo_dec > 0:
-        cupo_estado = "sobre_cupo" if net_total > cupo_dec else "dentro_cupo"
-        cupo_disponible = _money(max(cupo_dec - net_total, Decimal("0")))
-        exceso_cupo = _money(max(net_total - cupo_dec, Decimal("0")))
-        utilizacion_cupo = _pct(max(net_total, Decimal("0")), cupo_dec)
+        if net_total is None:
+            cupo_estado = "no_disponible"
+        else:
+            cupo_estado = "sobre_cupo" if net_total > cupo_dec else "dentro_cupo"
+            cupo_disponible = _money(max(cupo_dec - net_total, Decimal("0")))
+            exceso_cupo = _money(max(net_total - cupo_dec, Decimal("0")))
+            utilizacion_cupo = _pct(max(net_total, Decimal("0")), cupo_dec)
     else:
         cupo_estado = "sin_cupo"
 
@@ -481,7 +507,7 @@ def cartera_detail_response(
     credit_sales = _as_decimal(credit_sales_row.get("credit_sales_365"))
     rotation: Optional[Decimal] = None
     rotation_days: Optional[Decimal] = None
-    if credit_sales is not None and net_total > 0:
+    if credit_sales is not None and net_total is not None and net_total > 0:
         rotation = credit_sales / net_total
         if rotation > 0:
             rotation_days = Decimal("365") / rotation
@@ -492,9 +518,16 @@ def cartera_detail_response(
         "total_facturado": format_amount(total_facturado),
         "abonos": format_amount(total_abonos),
         "open_total": format_amount(open_total),
-        "notas_credito_count": len(credit_notes),
-        "notas_credito_total": _fixed2(credit_notes_total) or "0.00",
-        "saldo_neto": _fixed2(net_total) or "0.00",
+        "notas_credito_estado": (
+            "disponible" if credit_notes_available else "no_disponible"
+        ),
+        "notas_credito_count": len(credit_notes) if credit_notes_available else None,
+        "notas_credito_total": (
+            (_fixed2(credit_notes_total) or "0.00") if credit_notes_available else None
+        ),
+        "saldo_neto": _fixed2(net_total) if net_total is not None else None,
+        "sin_vencimiento_count": unknown_due_count,
+        "sin_vencimiento_total": format_amount(unknown_due_total),
         "overdue_total": format_amount(overdue_total),
         "current_total": format_amount(current_total),
         "overdue_pct": _pct(overdue_total, open_total),
@@ -538,7 +571,10 @@ def cartera_detail_response(
             "actual; días de rotación = 365 / rotación."
         ),
     }
-    result["saldo_neto"] = _fixed2(net_total) or "0.00"
+    result["notas_credito_estado"] = (
+        "disponible" if credit_notes_available else "no_disponible"
+    )
+    result["saldo_neto"] = _fixed2(net_total) if net_total is not None else None
     result["credit_notes"] = credit_notes
     result["summary"] = summary
     return result
