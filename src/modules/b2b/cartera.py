@@ -368,7 +368,8 @@ def cartera_detail_response(
     header = dict(raw.get("header") or {})
     doc_rows = list(raw.get("documents") or [])
     buckets = _empty_buckets()
-    buckets[UNKNOWN_DUE_BUCKET] = "0.00"
+    if include_summary:
+        buckets[UNKNOWN_DUE_BUCKET] = "0.00"
     open_total = Decimal("0")
     total_facturado = Decimal("0")
     total_abonos = Decimal("0")
@@ -390,6 +391,8 @@ def cartera_detail_response(
             continue
         open_total += saldo
         bucket = _bucket_days(row.get("fecha_vence"), as_of)
+        if bucket == UNKNOWN_DUE_BUCKET and not include_summary:
+            bucket = "corriente"
         if bucket == UNKNOWN_DUE_BUCKET:
             unknown_due_count += 1
             unknown_due_total += saldo
