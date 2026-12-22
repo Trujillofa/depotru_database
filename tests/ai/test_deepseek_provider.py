@@ -107,4 +107,11 @@ def test_groq_retrieval_budget_is_provider_specific():
         ):
             factory.return_value.return_value = (Mock(), {}, "openai")
             engine = llm.LLMMixin()
-            init.assert_called_once_with(engine, config=expected)
+            config = init.call_args.kwargs["config"]
+            assert isinstance(
+                config["embedding_function"], llm.HashingEmbeddingFunction
+            )
+            if "n_results_sql" in expected:
+                assert config["n_results_sql"] == expected["n_results_sql"]
+            else:
+                assert "n_results_sql" not in config

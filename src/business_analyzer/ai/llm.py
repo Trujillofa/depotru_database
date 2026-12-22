@@ -16,6 +16,7 @@ from vanna.legacy.openai import OpenAI_Chat
 
 from business_analyzer.core.config import Config
 
+from .embeddings import HashingEmbeddingFunction
 from .manager_report_routing import ManagerReportMixin
 
 try:
@@ -230,7 +231,11 @@ class LLMMixin:
 
         # 1. ChromaDB for RAG (local, private, fast)
         # Vanna adds SQL examples outside the DDL/documentation budget.
-        retrieval = {"n_results_sql": 2} if self.provider == "groq" else {}
+        # Use deterministic hashing instead of Chroma's default ONNX model so
+        # the service never downloads or keeps local model weights.
+        retrieval = {"embedding_function": HashingEmbeddingFunction()}
+        if self.provider == "groq":
+            retrieval["n_results_sql"] = 2
         ChromaDB_VectorStore.__init__(self, config=retrieval)
 
         # 2. Initialize based on provider type
