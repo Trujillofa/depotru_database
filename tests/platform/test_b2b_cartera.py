@@ -9,7 +9,7 @@ the injected ``now``.
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -35,10 +35,12 @@ class FakeDb:
 
     def __init__(self, queues: list) -> None:
         self.calls: list[str] = []
+        self.params: list[Any] = []
         self._queues = list(queues)
 
     def execute_query(self, sql: str, params: Any = None) -> list:
         self.calls.append(" ".join(sql.split()))
+        self.params.append(params)
         if not self._queues:
             return []
         item = self._queues.pop(0)
@@ -605,6 +607,7 @@ def test_summary_ok_whitelisted_shapes(monkeypatch):
     assert resp["clients"][0]["open_total"] == "350000.00"
     assert resp["clients"][0]["terceros_id"] == "11460"
     assert resp["clients"][0]["buckets"]["vencido_30"] == "250000.00"
+    assert resp["clients"][0]["overdue_total"] == "350000.00"
     safe = round_tripped(resp)
     assert_decimal_safe(safe)
 
@@ -628,13 +631,122 @@ def test_summary_unknown_due_bucket_is_accounted(monkeypatch):
 
 
 @pytest.mark.unit
+def test_summary_unknown_due_only_is_not_overdue(monkeypatch):
+    row = summary_row(
+        documents=1,
+        open_total=Decimal("100000.00"),
+        corriente=Decimal("0.00"),
+        vencido_30=Decimal("0.00"),
+        vencido_60=Decimal("0.00"),
+        vencido_90=Decimal("0.00"),
+        vencido_120=Decimal("0.00"),
+        vencido_360=Decimal("0.00"),
+        vencido_superior=Decimal("0.00"),
+        sin_vencimiento=Decimal("100000.00"),
+        sin_vencimiento_count=1,
+    )
+    client, _db = ok_client(monkeypatch, [[row]])
+    resp = cartera_summary_response(None, client)
+    account = resp["clients"][0]
+    assert account["overdue_total"] == "0.00"
+    assert account["buckets"]["sin_vencimiento"] == "100000.00"
+    assert account["sin_vencimiento_total"] == "100000.00"
+
+
+@pytest.mark.unit
 def test_summary_sql_separates_missing_due_dates():
     from modules.b2b.j3_cartera import build_cartera_summary_sql
 
     sql = " ".join(build_cartera_summary_sql(200).split())
+    assert "GETDATE()" not in sql
+    assert "CAST(%s AS DATE) AS as_of" in sql
+    assert sql.count("%s") == 1
     assert "v.FechaVence IS NULL" in sql
     assert "AS sin_vencimiento," in sql
     assert "AS sin_vencimiento_count" in sql
+
+
+@pytest.mark.unit
+def test_summary_sql_buckets_boundaries_and_totals(monkeypatch):
+    import re
+    import sqlite3
+
+    import business_analyzer.core.j3system_sales_warehouse as warehouse
+    from modules.b2b.j3_cartera import build_cartera_summary_sql
+
+    monkeypatch.setattr(warehouse, "qualified_j3_table", lambda name: name)
+    sql = build_cartera_summary_sql(200)
+    sqlite_sql = re.sub(r"^SELECT TOP \d+", "SELECT", sql, count=1, flags=re.M)
+    sqlite_sql = sqlite_sql.replace("CAST(%s AS DATE)", "date(%s)")
+    sqlite_sql = re.sub(
+        r"DATEDIFF\(DAY,\s*v\.FechaVence,\s*d\.as_of\)",
+        "CAST(julianday(d.as_of) - julianday(v.FechaVence) AS INTEGER)",
+        sqlite_sql,
+    )
+    sqlite_sql = sqlite_sql.replace("%s", "?")
+    sqlite_sql = f"{sqlite_sql} LIMIT 200"
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE VCarCarteraCliente (
+            TercerosID INTEGER,
+            TercerosIdentificacion TEXT,
+            TercerosNombres TEXT,
+            TercerosCupoCredito NUMERIC,
+            FechaVence DATE,
+            SaldoCartera NUMERIC
+        )
+        """
+    )
+    as_of = date(2026, 1, 31)
+    cases = [
+        ("corriente", -5, 1100),
+        ("corriente", 0, 1200),
+        ("vencido_30", 1, 1300),
+        ("vencido_30", 30, 1400),
+        ("vencido_60", 31, 1500),
+        ("vencido_60", 60, 1600),
+        ("vencido_90", 61, 1700),
+        ("vencido_90", 90, 1800),
+        ("vencido_120", 91, 1900),
+        ("vencido_120", 120, 2000),
+        ("vencido_360", 121, 2100),
+        ("vencido_360", 360, 2200),
+        ("vencido_superior", 361, 2300),
+    ]
+    expected = {
+        "corriente": 0,
+        "vencido_30": 0,
+        "vencido_60": 0,
+        "vencido_90": 0,
+        "vencido_120": 0,
+        "vencido_360": 0,
+        "vencido_superior": 0,
+        "sin_vencimiento": 0,
+    }
+    rows = []
+    for bucket, days, amount in cases:
+        expected[bucket] += amount
+        due = (as_of - timedelta(days=days)).isoformat()
+        rows.append((11460, "900123456", "EMPRESA PRUEBA SAS", 5000000, due, amount))
+    expected["sin_vencimiento"] = 2400
+    rows.append((11460, "900123456", "EMPRESA PRUEBA SAS", 5000000, None, 2400))
+    rows.append(
+        (11460, "900123456", "EMPRESA PRUEBA SAS", 5000000, as_of.isoformat(), 0)
+    )
+    rows.append(
+        (11460, "900123456", "EMPRESA PRUEBA SAS", 5000000, as_of.isoformat(), -999)
+    )
+    conn.executemany("INSERT INTO VCarCarteraCliente VALUES (?, ?, ?, ?, ?, ?)", rows)
+    result = conn.execute(sqlite_sql, (as_of.isoformat(),)).fetchone()
+    assert result is not None
+    for key, value in expected.items():
+        assert int(result[key]) == value, key
+    assert int(result["sin_vencimiento_count"]) == 1
+    assert int(result["documents"]) == len(cases) + 1
+    assert int(result["open_total"]) == sum(expected.values())
 
 
 @pytest.mark.unit
@@ -664,6 +776,31 @@ def test_summary_cap_bounds(monkeypatch):
     top_queries = [c for c in db.calls if "TOP " in c]
     assert f"TOP {200}" in top_queries[-2]  # default run = 200 rows
     assert "TOP 50" in top_queries[-1]  # explicit "50"
+
+
+@pytest.mark.unit
+def test_summary_uses_bound_bogota_business_date(monkeypatch):
+    import modules.b2b.cartera as cartera_module
+
+    monkeypatch.setattr(cartera_module, "_business_today", lambda: date(2026, 12, 21))
+    client, db = ok_client(monkeypatch, [[summary_row()], [summary_row()]])
+    resp = cartera_summary_response(None, client)
+    assert resp["status"] == "ok"
+    assert resp["as_of"] == "2026-12-21"
+    assert db.params[-1] == ("2026-12-21",)
+
+    explicit = cartera_summary_response(None, client, now=date(2026, 1, 31))
+    assert explicit["status"] == "ok"
+    assert explicit["as_of"] == "2026-01-31"
+    assert db.params[-1] == ("2026-01-31",)
+
+
+@pytest.mark.unit
+def test_summary_non_list_result_fails_closed(monkeypatch):
+    client, _db = ok_client(monkeypatch, [{"unexpected": "shape"}])
+    resp = cartera_summary_response(None, client)
+    assert resp["status"] == "unavailable"
+    assert resp["reason"] == "j3_unavailable"
 
 
 @pytest.mark.unit
