@@ -12,7 +12,7 @@ from business_analyzer.ai.embeddings import (
     validate_chroma_store,
 )
 
-VERSION = "deterministic-hashing-v3"
+VERSION = "deterministic-hashing-v4"
 
 
 def _vector(ef, text):
@@ -292,3 +292,69 @@ def test_unversioned_legacy_store_is_rejected():
     message = str(exc_info.value)
     assert "version=None" in message
     assert "Rebuild the Chroma store" in message
+
+
+def _cosine(left, right):
+    dot = sum(a * b for a, b in zip(left, right))
+    norm = (sum(a * a for a in left) ** 0.5) * (sum(b * b for b in right) ** 0.5)
+    return dot / norm if norm else 0.0
+
+
+def test_negation_tokens_are_preserved_and_distinguish_opposites():
+    ef = HashingEmbeddingFunction()
+    pairs = [
+        ("ventas con IVA", "ventas sin IVA"),
+        ("clientes con compras", "clientes sin compras"),
+        ("productos no vendidos", "productos vendidos"),
+    ]
+    for positive, negative in pairs:
+        pos = _vector(ef, positive)
+        neg = _vector(ef, negative)
+        _assert_different(ef, positive, negative)
+        assert _cosine(pos, neg) < 0.99, (positive, negative)
+    # Negation is a real token, not an empty/noise token.
+    _assert_different(ef, "sin", "")
+    _assert_different(ef, "no", "")
+
+
+def test_month_year_calendar_phrase_is_not_expanded_as_year_span():
+    ef = HashingEmbeddingFunction()
+    for text in (
+        "ventas mes 5 ano 2024",
+        "ventas mes 5 año 2024",
+        "ventas  mes   5   año   2024",
+    ):
+        _assert_same(ef, text, "ventas mes 5 ano 2024")
+    _assert_different(ef, "ventas mes 5 ano 2024", "ventas mes 60 meses 2024")
+    _assert_different(ef, "ventas mes 5 ano 2024", "ventas mes 5 ano 2023")
+
+
+def test_year_spans_still_expand_to_months():
+    ef = HashingEmbeddingFunction()
+    for phrase, months in (
+        ("dos años", "24 meses"),
+        ("un año", "12 meses"),
+        ("5 anos", "60 meses"),
+        ("5 años", "60 meses"),
+        ("tres anos", "36 meses"),
+        ("ventas de los últimos dos años", "ventas de los últimos 24 meses"),
+    ):
+        _assert_same(ef, phrase, months)
+
+
+def test_opposite_queries_retrieve_their_own_sql_example():
+    store = _Store._build_store()
+    questions = [
+        "Ventas con IVA por mes",
+        "Ventas sin IVA por mes",
+        "Clientes con compras",
+        "Clientes sin compras",
+    ]
+    for index, question in enumerate(questions):
+        store.add_question_sql(
+            question=question,
+            sql=f"SELECT columna_{index} FROM tabla_{index}",
+        )
+    for question in questions:
+        retrieved = store.get_similar_question_sql(question)
+        assert retrieved[0]["question"] == question

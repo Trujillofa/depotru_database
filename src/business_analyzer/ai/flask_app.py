@@ -341,6 +341,11 @@ class SmartVannaFlaskApp(VannaFlaskApp):
             )
         )
 
+        @self.flask_app.route("/health")
+        def health():
+            """Lightweight JSON health check (the catch-all serves HTML)."""
+            return jsonify({"status": "ok"})
+
         @self.flask_app.route("/", defaults={"path": ""})
         @self.flask_app.route("/<path:path>")
         def smart_index(path: str = ""):

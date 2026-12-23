@@ -384,6 +384,13 @@ tests/test_basic.py::TestRepositoryStructure::test_requirements_exists PASSED
 ======================================================================
 ```
 
+## Deterministic embeddings and analyzer health
+
+- The analyzer uses model-free deterministic hashing embeddings (`deterministic-hashing-v4` in `src/business_analyzer/ai/embeddings.py`). Negation tokens (`sin`, `no`) are preserved, calendar phrases such as `mes 5 ano 2024` are not expanded as year spans, and real spans such as `dos años` still normalize to months. Any change to tokenization/hashing requires bumping the version and rebuilding the Chroma store (`~/Projects/depotru_database/chroma.sqlite3` + UUID segment directories) before restarting `business-analyzer.service`; the service validates collection metadata on startup and exits on mismatch.
+- The Vanna Flask app exposes `GET /health` returning JSON `{"status": "ok"}`. The catch-all `/` and other paths still serve the HTML web app.
+- `tests/ai/embedding_paraphrases.py` is a small handcrafted paraphrase set, not an independently sampled/held-out benchmark. Treat its top-1/top-3 numbers as a regression signal for known phrasings, not an unbiased quality estimate.
+- The production service runs under `/home/yderf/Projects/depotru_database/.venv-production` (Python 3.14). The repo-local `.venv` is Python 3.13; run the full suite with the production interpreter (`.../.venv-production/bin/python -m pytest tests`) and use the repo-local venv for targeted compatibility checks if needed.
+
 ## Resources
 
 - [pytest documentation](https://docs.pytest.org/)

@@ -1,4 +1,9 @@
-"""Held-out Spanish BI paraphrase evaluation for hashing retrieval."""
+"""Spanish BI paraphrase evaluation for hashing retrieval.
+
+Note: ``PARAPHRASES`` in ``embedding_paraphrases.py`` is a small handcrafted
+set, not an independently sampled/held-out benchmark; treat its scores as a
+regression signal for known phrasings rather than an unbiased evaluation.
+"""
 
 from business_analyzer.ai.embeddings import HashingEmbeddingFunction
 from business_analyzer.ai.training import (

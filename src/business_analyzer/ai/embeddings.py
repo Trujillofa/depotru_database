@@ -24,7 +24,7 @@ from typing import Any, Sequence
 
 from chromadb.api.types import EmbeddingFunction
 
-_VERSION = "deterministic-hashing-v3"
+_VERSION = "deterministic-hashing-v4"
 _DEFAULT_DIMENSIONS = 384
 EMBEDDING_VERSION_KEY = "embedding_version"
 EMBEDDING_DIMENSIONS_KEY = "embedding_dimensions"
@@ -39,9 +39,9 @@ _STOPWORDS = frozenset(
     contra cual cuales cualquier cuando de del desde donde durante e el ella
     ellas ellos en entre era eres es esa esas ese eso esos
     esto estos fue fueron ha han hasta hay la las le les lo los me mi mis
-    mucho muchos muy nada ni no nos nosotros nuestra nuestras nuestro nuestros
+    mucho muchos muy nada ni nos nosotros nuestra nuestras nuestro nuestros
     o os otra otras otro otros para pero por porque que quien quienes se sea
-    ser si sin sobre solo son su sus te tiene tienen todo todos tu tus un una
+    ser si sobre solo son su sus te tiene tienen todo todos tu tus un una
     unas uno unos y ya
     cuanto cuantos cuanta cuantas
     dame lista listar muestra mostrar
@@ -314,7 +314,12 @@ def _embedding_text(text: Any) -> str:
     return text
 
 
-_YEAR_PHRASE_RE = re.compile(r"\b(un|uno|dos|tres|cuatro|cinco|[1-5])\s+anos?\b")
+# Year spans such as "dos años" or "5 anos" expand to months. A "mes N ano
+# YYYY" calendar phrase is preserved: the negative lookbehind stops "5 ano"
+# in "mes 5 ano 2024" from being read as a 5-year span.
+_YEAR_PHRASE_RE = re.compile(
+    r"(?<!mes )\b(un|uno|dos|tres|cuatro|cinco|[1-5])\s+anos?\b"
+)
 _NUMBER_WORDS = {
     "un": 1,
     "uno": 1,
@@ -331,7 +336,12 @@ _NUMBER_WORDS = {
 
 
 def _expand_time_phrases(normalized: str) -> str:
-    """Normalize simple year spans to months (``dos años`` -> ``24 meses``)."""
+    """Normalize simple year spans to months (``dos años`` -> ``24 meses``).
+
+    Collapse whitespace first so ``mes  5  ano 2024`` is still protected from
+    year-span expansion, and keep month calendar phrases intact.
+    """
+    normalized = re.sub(r"\s+", " ", normalized)
 
     def _replace(match: re.Match[str]) -> str:
         months = _NUMBER_WORDS[match.group(1)] * 12

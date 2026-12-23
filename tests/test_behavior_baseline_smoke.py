@@ -1,4 +1,5 @@
 import ast
+import os
 import runpy
 import subprocess
 import sys
@@ -9,9 +10,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_analyzer_cli_help_surface():
+    # Importing the analyzer validates AI/DB configuration before argparse can
+    # handle --help, so provide hermetic dummy values instead of requiring
+    # real credentials in the developer environment.
+    env = os.environ.copy()
+    env.update(
+        {
+            "AI_PROVIDER": "grok",
+            "GROK_API_KEY": "xai-test-key-for-ci-only",
+            "DB_HOST": "localhost",
+            "DB_NAME": "testdb",
+            "DB_USER": "testuser",
+            "DB_PASSWORD": "testpass",
+        }
+    )
     result = subprocess.run(
         [sys.executable, "-m", "src.business_analyzer_combined", "--help"],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
