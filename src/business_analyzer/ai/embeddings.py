@@ -24,7 +24,7 @@ from typing import Any, Sequence
 
 from chromadb.api.types import EmbeddingFunction
 
-_VERSION = "deterministic-hashing-v5"
+_VERSION = "deterministic-hashing-v6"
 _DEFAULT_DIMENSIONS = 384
 EMBEDDING_VERSION_KEY = "embedding_version"
 EMBEDDING_DIMENSIONS_KEY = "embedding_dimensions"
@@ -316,11 +316,13 @@ def _embedding_text(text: Any) -> str:
 
 # Year spans such as "dos años" or "5 anos" expand to months. Calendar
 # phrases such as "mes 5 ano 2024", "trimestre 2 año 2024", or
-# "semana 3 año 2024" are preserved: when an explicit 4-digit year follows
-# the phrase (optionally separated by whitespace or punctuation), "año" is a
-# calendar label rather than a duration.
+# "semana 3 año 2024" are preserved: when an explicit 1900-2099 year follows
+# the phrase (optionally separated by whitespace/punctuation and "de"/"del"),
+# "año" is a calendar label rather than a duration.
 _YEAR_PHRASE_RE = re.compile(r"\b(un|uno|dos|tres|cuatro|cinco|[1-5])\s+anos?\b")
-_FOLLOWING_YEAR_RE = re.compile(r"(?:\s|[^\w\s])*(?<!\d)\d{4}\b")
+_FOLLOWING_YEAR_RE = re.compile(
+    r"(?:\s|[^\w\s])*(?:(?:de|del)(?:\s|[^\w\s])*)?(?<!\d)(?:19|20)\d{2}\b"
+)
 _NUMBER_WORDS = {
     "un": 1,
     "uno": 1,
@@ -340,9 +342,10 @@ def _expand_time_phrases(normalized: str) -> str:
     """Normalize simple year spans to months (``dos años`` -> ``24 meses``).
 
     Collapse whitespace first, then skip matches followed by an explicit
-    4-digit year (allowing separator punctuation) so calendar phrases such as
-    ``mes 5 año 2024``, ``trimestre 2 año 2024``, or ``semana 3 año 2024``
-    keep their month/quarter/week and year tokens.
+    1900-2099 year (allowing separator punctuation and optional ``de``/``del``)
+    so calendar phrases such as ``mes 5 año 2024``, ``mes 5 año de 2024``,
+    ``trimestre 2 año 2024``, or ``semana 3 año 2024`` keep their
+    month/quarter/week and year tokens.
     """
     normalized = re.sub(r"\s+", " ", normalized)
 

@@ -12,7 +12,7 @@ from business_analyzer.ai.embeddings import (
     validate_chroma_store,
 )
 
-VERSION = "deterministic-hashing-v5"
+VERSION = "deterministic-hashing-v6"
 
 
 def _vector(ef, text):
@@ -119,6 +119,7 @@ def test_name_and_config_round_trip():
         "deterministic-hashing-v2",
         "deterministic-hashing-v3",
         "deterministic-hashing-v4",
+        "deterministic-hashing-v5",
     ],
 )
 def test_build_from_config_rejects_other_embedding_versions(version):
@@ -244,7 +245,7 @@ def test_collection_metadata_persists_across_reopen(tmp_path):
     store.add_documentation("Reglas de negocio: ventas netas")
     validate_chroma_store(store, expected_version=VERSION, expected_dimensions=384)
     assert collection_metadata() == {
-        EMBEDDING_VERSION_KEY: "deterministic-hashing-v5",
+        EMBEDDING_VERSION_KEY: "deterministic-hashing-v6",
         EMBEDDING_DIMENSIONS_KEY: 384,
     }
     for collection in (
@@ -295,6 +296,16 @@ def test_incompatible_embedding_metadata_is_rejected():
     with pytest.raises(ValueError, match="incompatible embeddings") as exc_info:
         validate_chroma_store(store, expected_version=VERSION, expected_dimensions=384)
     assert "deterministic-hashing-v4" in str(exc_info.value)
+
+    store.sql_collection.modify(
+        metadata={
+            EMBEDDING_VERSION_KEY: "deterministic-hashing-v5",
+            EMBEDDING_DIMENSIONS_KEY: 384,
+        }
+    )
+    with pytest.raises(ValueError, match="incompatible embeddings") as exc_info:
+        validate_chroma_store(store, expected_version=VERSION, expected_dimensions=384)
+    assert "deterministic-hashing-v5" in str(exc_info.value)
 
     store.sql_collection.modify(
         metadata={
@@ -368,6 +379,21 @@ def test_negation_tokens_are_preserved_and_distinguish_opposites():
             "ventas mes 60 meses 2024",
         ),
         (
+            "ventas mes 5 año de 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas mes 5 año del 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas trimestre 2 año de 2024",
+            "ventas trimestre 2 ano 2024",
+            "ventas trimestre 24 meses 2024",
+        ),
+        (
             "ventas trimestre 2 año 2024",
             "ventas trimestre 2 ano 2024",
             "ventas trimestre 24 meses 2024",
@@ -408,6 +434,8 @@ def test_year_spans_still_expand_to_months():
         ("tres anos", "36 meses"),
         ("ventas de los últimos dos años", "ventas de los últimos 24 meses"),
         ("ventas por mes 2 años", "ventas por mes 24 meses"),
+        ("2 años 1500 unidades", "24 meses 1500 unidades"),
+        ("2 años 1899 unidades", "24 meses 1899 unidades"),
     ):
         _assert_same(ef, phrase, months)
 
