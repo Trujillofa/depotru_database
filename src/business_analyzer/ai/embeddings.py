@@ -24,7 +24,7 @@ from typing import Any, Sequence
 
 from chromadb.api.types import EmbeddingFunction
 
-_VERSION = "deterministic-hashing-v4"
+_VERSION = "deterministic-hashing-v5"
 _DEFAULT_DIMENSIONS = 384
 EMBEDDING_VERSION_KEY = "embedding_version"
 EMBEDDING_DIMENSIONS_KEY = "embedding_dimensions"
@@ -314,12 +314,13 @@ def _embedding_text(text: Any) -> str:
     return text
 
 
-# Year spans such as "dos años" or "5 anos" expand to months. A "mes N ano
-# YYYY" calendar phrase is preserved: the negative lookbehind stops "5 ano"
-# in "mes 5 ano 2024" from being read as a 5-year span.
-_YEAR_PHRASE_RE = re.compile(
-    r"(?<!mes )\b(un|uno|dos|tres|cuatro|cinco|[1-5])\s+anos?\b"
-)
+# Year spans such as "dos años" or "5 anos" expand to months. Calendar
+# phrases such as "mes 5 ano 2024", "trimestre 2 año 2024", or
+# "semana 3 año 2024" are preserved: when an explicit 4-digit year follows
+# the phrase (optionally separated by whitespace or punctuation), "año" is a
+# calendar label rather than a duration.
+_YEAR_PHRASE_RE = re.compile(r"\b(un|uno|dos|tres|cuatro|cinco|[1-5])\s+anos?\b")
+_FOLLOWING_YEAR_RE = re.compile(r"(?:\s|[^\w\s])*(?<!\d)\d{4}\b")
 _NUMBER_WORDS = {
     "un": 1,
     "uno": 1,
@@ -338,12 +339,16 @@ _NUMBER_WORDS = {
 def _expand_time_phrases(normalized: str) -> str:
     """Normalize simple year spans to months (``dos años`` -> ``24 meses``).
 
-    Collapse whitespace first so ``mes  5  ano 2024`` is still protected from
-    year-span expansion, and keep month calendar phrases intact.
+    Collapse whitespace first, then skip matches followed by an explicit
+    4-digit year (allowing separator punctuation) so calendar phrases such as
+    ``mes 5 año 2024``, ``trimestre 2 año 2024``, or ``semana 3 año 2024``
+    keep their month/quarter/week and year tokens.
     """
     normalized = re.sub(r"\s+", " ", normalized)
 
     def _replace(match: re.Match[str]) -> str:
+        if _FOLLOWING_YEAR_RE.match(normalized, match.end()):
+            return match.group(0)
         months = _NUMBER_WORDS[match.group(1)] * 12
         return f"{months} meses"
 

@@ -12,7 +12,7 @@ from business_analyzer.ai.embeddings import (
     validate_chroma_store,
 )
 
-VERSION = "deterministic-hashing-v4"
+VERSION = "deterministic-hashing-v5"
 
 
 def _vector(ef, text):
@@ -113,10 +113,18 @@ def test_name_and_config_round_trip():
     )
 
 
-def test_build_from_config_rejects_other_embedding_versions():
+@pytest.mark.parametrize(
+    "version",
+    [
+        "deterministic-hashing-v2",
+        "deterministic-hashing-v3",
+        "deterministic-hashing-v4",
+    ],
+)
+def test_build_from_config_rejects_other_embedding_versions(version):
     with pytest.raises(ValueError, match="Unsupported embedding version"):
         HashingEmbeddingFunction.build_from_config(
-            {"dimensions": 384, "version": "deterministic-hashing-v2"}
+            {"dimensions": 384, "version": version}
         )
 
 
@@ -235,6 +243,10 @@ def test_collection_metadata_persists_across_reopen(tmp_path):
     store.add_ddl("CREATE TABLE ventas (fecha DATE, total DECIMAL)")
     store.add_documentation("Reglas de negocio: ventas netas")
     validate_chroma_store(store, expected_version=VERSION, expected_dimensions=384)
+    assert collection_metadata() == {
+        EMBEDDING_VERSION_KEY: "deterministic-hashing-v5",
+        EMBEDDING_DIMENSIONS_KEY: 384,
+    }
     for collection in (
         store.documentation_collection,
         store.ddl_collection,
@@ -273,6 +285,16 @@ def test_incompatible_embedding_metadata_is_rejected():
     message = str(exc_info.value)
     assert "sql" in message
     assert "deterministic-hashing-v2" in message
+
+    store.sql_collection.modify(
+        metadata={
+            EMBEDDING_VERSION_KEY: "deterministic-hashing-v4",
+            EMBEDDING_DIMENSIONS_KEY: 384,
+        }
+    )
+    with pytest.raises(ValueError, match="incompatible embeddings") as exc_info:
+        validate_chroma_store(store, expected_version=VERSION, expected_dimensions=384)
+    assert "deterministic-hashing-v4" in str(exc_info.value)
 
     store.sql_collection.modify(
         metadata={
@@ -317,16 +339,63 @@ def test_negation_tokens_are_preserved_and_distinguish_opposites():
     _assert_different(ef, "no", "")
 
 
-def test_month_year_calendar_phrase_is_not_expanded_as_year_span():
+@pytest.mark.parametrize(
+    ("phrase", "calendar", "expanded"),
+    [
+        (
+            "ventas mes 5 ano 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas mes 5 año 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas  mes   5   año   2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas mes de 5 año 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas mes: 5 año 2024",
+            "ventas mes 5 ano 2024",
+            "ventas mes 60 meses 2024",
+        ),
+        (
+            "ventas trimestre 2 año 2024",
+            "ventas trimestre 2 ano 2024",
+            "ventas trimestre 24 meses 2024",
+        ),
+        (
+            "ventas trimestre 2 año, 2024",
+            "ventas trimestre 2 ano 2024",
+            "ventas trimestre 24 meses 2024",
+        ),
+        (
+            "ventas semana 3 año 2024",
+            "ventas semana 3 ano 2024",
+            "ventas semana 36 meses 2024",
+        ),
+        (
+            "ventas semana 3 año - 2024",
+            "ventas semana 3 ano 2024",
+            "ventas semana 36 meses 2024",
+        ),
+    ],
+)
+def test_calendar_phrases_with_explicit_year_are_not_expanded(
+    phrase, calendar, expanded
+):
     ef = HashingEmbeddingFunction()
-    for text in (
-        "ventas mes 5 ano 2024",
-        "ventas mes 5 año 2024",
-        "ventas  mes   5   año   2024",
-    ):
-        _assert_same(ef, text, "ventas mes 5 ano 2024")
-    _assert_different(ef, "ventas mes 5 ano 2024", "ventas mes 60 meses 2024")
-    _assert_different(ef, "ventas mes 5 ano 2024", "ventas mes 5 ano 2023")
+    _assert_same(ef, phrase, calendar)
+    _assert_different(ef, phrase, expanded)
+    _assert_different(ef, phrase, calendar.replace("2024", "2023"))
 
 
 def test_year_spans_still_expand_to_months():
@@ -338,6 +407,7 @@ def test_year_spans_still_expand_to_months():
         ("5 años", "60 meses"),
         ("tres anos", "36 meses"),
         ("ventas de los últimos dos años", "ventas de los últimos 24 meses"),
+        ("ventas por mes 2 años", "ventas por mes 24 meses"),
     ):
         _assert_same(ef, phrase, months)
 
