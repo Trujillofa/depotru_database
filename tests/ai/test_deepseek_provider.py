@@ -106,7 +106,7 @@ def test_groq_retrieval_budget_is_provider_specific():
             patch.object(llm.OpenAI_Chat, "__init__", return_value=None),
         ):
             factory.return_value.return_value = (Mock(), {}, "openai")
-            engine = llm.LLMMixin()
+            llm.LLMMixin()
             config = init.call_args.kwargs["config"]
             assert isinstance(
                 config["embedding_function"], llm.HashingEmbeddingFunction
