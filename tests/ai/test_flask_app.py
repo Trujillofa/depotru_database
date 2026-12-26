@@ -76,6 +76,19 @@ def many_row_flask_client():
 
 
 class TestSmartVannaFlaskApp:
+    def test_health_endpoint_returns_json_status(self, flask_client):
+        client, _app = flask_client
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert response.is_json
+        assert response.get_json() == {"status": "ok"}
+
+    def test_root_still_serves_html(self, flask_client):
+        client, _app = flask_client
+        response = client.get("/")
+        assert response.status_code == 200
+        assert not response.is_json
+
     def test_run_sql_returns_up_to_max_display_rows(self, many_row_flask_client):
         client, app = many_row_flask_client
         cache_id = app.cache.generate_id(question="productos euroceramica")

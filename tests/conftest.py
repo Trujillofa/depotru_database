@@ -230,6 +230,36 @@ def _sanitize_real_config_secrets():
     real_config.ANTHROPIC_API_KEY = None
 
 
+def _install_in_memory_default_chroma():
+    """Keep tests from creating a persistent Chroma store in the repo root.
+
+    Some scripts instantiate ``AIVanna()`` at import time with Vanna's default
+    persistent path ``"."``. Tests that do not supply an explicit path/client
+    are redirected to an in-memory client; explicit configurations (such as
+    storage tests using ``tmp_path``) are left unchanged.
+    """
+    try:
+        from vanna.legacy.chromadb.chromadb_vector import ChromaDB_VectorStore
+    except ImportError:
+        return
+    current = ChromaDB_VectorStore.__init__
+    if getattr(current, "_depotru_in_memory_default", False):
+        return
+    original = current
+
+    def _init(self, config=None):
+        config = {} if config is None else dict(config)
+        if (
+            not config.get("path")
+            and config.get("client", "persistent") == "persistent"
+        ):
+            config["client"] = "in-memory"
+        original(self, config=config)
+
+    setattr(_init, "_depotru_in_memory_default", True)
+    ChromaDB_VectorStore.__init__ = _init
+
+
 def pytest_configure(config):
     """Register custom markers and sanitize real Config when available."""
     config.addinivalue_line("markers", "unit: Unit tests")
@@ -241,6 +271,7 @@ def pytest_configure(config):
         "markers", "requires_db: Tests that require database connection"
     )
     config.addinivalue_line("markers", "requires_api: Tests that require API keys")
+    _install_in_memory_default_chroma()
     _sanitize_real_config_secrets()
     isolate_dotenv_from_test_environ()
 
