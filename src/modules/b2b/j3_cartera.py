@@ -108,7 +108,9 @@ def build_cartera_summary_sql(max_rows: int) -> str:
     ``max_rows`` must already be a validated positive int (TOP literal,
     never a bound string). Buckets mirror ``banco_cartera``: corriente
     (not yet due), then 30/60/90/120/360 and >360 days overdue, computed
-    against GETDATE() so the summary is live (no SB snapshot lag).
+    against the bound Bogotá business date (the response ``as_of``) so bucket
+    boundaries cannot drift around midnight. Documents without a due date go
+    to ``sin_vencimiento`` instead of disappearing from the bucket totals.
     """
     view = _view()
     top = int(max_rows)
@@ -120,21 +122,25 @@ SELECT TOP {top}
     MAX(v.TercerosCupoCredito) AS cupo,
     COUNT(*) AS documents,
     SUM(CAST(v.SaldoCartera AS DECIMAL(18, 2))) AS open_total,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) <= 0
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) <= 0
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS corriente,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 1 AND 30
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) BETWEEN 1 AND 30
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_30,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 31 AND 60
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) BETWEEN 31 AND 60
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_60,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 61 AND 90
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) BETWEEN 61 AND 90
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_90,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 91 AND 120
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) BETWEEN 91 AND 120
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_120,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) BETWEEN 121 AND 360
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) BETWEEN 121 AND 360
              THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_360,
-    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, GETDATE()) > 360
-             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_superior
+    SUM(CASE WHEN DATEDIFF(DAY, v.FechaVence, d.as_of) > 360
+             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS vencido_superior,
+    SUM(CASE WHEN v.FechaVence IS NULL
+             THEN CAST(v.SaldoCartera AS DECIMAL(18, 2)) ELSE 0 END) AS sin_vencimiento,
+    COUNT(CASE WHEN v.FechaVence IS NULL THEN 1 END) AS sin_vencimiento_count
 FROM {view} v
+CROSS JOIN (SELECT CAST(%s AS DATE) AS as_of) d
 WHERE v.SaldoCartera > 0
 GROUP BY v.TercerosID, v.TercerosIdentificacion
 ORDER BY open_total DESC

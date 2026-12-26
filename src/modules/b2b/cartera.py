@@ -106,8 +106,9 @@ class J3CarteraClient:
         )
         return result
 
-    def cartera_summary(self, max_rows: int) -> list:
-        rows: list = self._run("j3_unavailable", self._summary, int(max_rows))
+    def cartera_summary(self, max_rows: int, *, now: Optional[date] = None) -> list:
+        as_of = now.date() if isinstance(now, datetime) else (now or _business_today())
+        rows: list = self._run("j3_unavailable", self._summary, int(max_rows), as_of)
         return rows
 
     # -- internals ----------------------------------------------------------
@@ -179,10 +180,11 @@ class J3CarteraClient:
             "credit_notes_available": credit_notes_available,
         }
 
-    def _summary(self, db: Any, max_rows: int) -> list:
-        rows = db.execute_query(build_cartera_summary_sql(int(max_rows)))
+    def _summary(self, db: Any, max_rows: int, as_of: Optional[date] = None) -> list:
+        reference = (as_of or _business_today()).isoformat()
+        rows = db.execute_query(build_cartera_summary_sql(int(max_rows)), (reference,))
         if not isinstance(rows, list):
-            return []
+            raise ErpUnavailableError("j3_unavailable")
         return [dict(r) for r in rows if isinstance(r, dict)]
 
     def _run(self, unknown_reason: str, fn: Callable[..., Any], *args: Any) -> Any:
@@ -586,13 +588,21 @@ def cartera_detail_response(
 def cartera_summary_response(
     max_rows: Any,
     erp: Any,
+    *,
+    now: Optional[datetime | date] = None,
 ) -> dict:
     """All open accounts, biggest debt first, for the platform-admin view."""
     cap = _parse_max_rows(max_rows)
     if cap is None:
         return _unavailable("invalid_max_rows")
+    if isinstance(now, datetime):
+        as_of = now.date()
+    elif isinstance(now, date):
+        as_of = now
+    else:
+        as_of = _business_today()
     try:
-        rows = erp.cartera_summary(cap)
+        rows = erp.cartera_summary(cap, now=as_of)
     except ErpUnavailableError as exc:
         return _fail(exc)
     except ErpTimeoutError as exc:
@@ -605,6 +615,18 @@ def cartera_summary_response(
         buckets = _empty_buckets()
         for key in BUCKET_KEYS:
             buckets[key] = _money(row.get(key))
+        unknown_due_total = row.get(UNKNOWN_DUE_BUCKET)
+        buckets[UNKNOWN_DUE_BUCKET] = _money(
+            unknown_due_total if unknown_due_total is not None else Decimal("0.00")
+        )
+        overdue_total = sum(
+            (
+                dec
+                for dec in (_as_decimal(buckets[key]) for key in BUCKET_KEYS[1:])
+                if dec is not None
+            ),
+            Decimal("0"),
+        )
         clients.append(
             {
                 "terceros_id": _text(row.get("terceros_id")),
@@ -614,14 +636,17 @@ def cartera_summary_response(
                 "cupo_total": _money(row.get("cupo")),
                 "open_total": _money(row.get("open_total")),
                 "buckets": buckets,
+                "overdue_total": _fixed2(overdue_total) or "0.00",
                 "documents": int(row.get("documents") or 0),
+                "sin_vencimiento_count": int(row.get("sin_vencimiento_count") or 0),
+                "sin_vencimiento_total": buckets[UNKNOWN_DUE_BUCKET],
             }
         )
     return {
         "status": "ok",
         "reason": None,
         "currency": "COP",
-        "as_of": _business_today().isoformat(),
+        "as_of": as_of.isoformat(),
         "open_total": format_amount(
             sum(
                 (
